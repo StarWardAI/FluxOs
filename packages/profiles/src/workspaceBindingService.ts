@@ -24,6 +24,8 @@ export interface WorkspaceBindingRecord {
   verifiedAt?: number
   sourceHint?: WorkspaceSourceHint
   state: WorkspaceBindingState
+  /** The user trusted this exact digest of the folder's executable project settings (MCP servers). */
+  projectSettingsTrust?: { digest: string; trustedAt: number }
   createdAt: number
   updatedAt: number
 }
@@ -58,7 +60,9 @@ function validStore(value: unknown): value is WorkspaceBindingStoreFile {
       && typeof workspace.displayName === 'string'
       && typeof workspace.createdAt === 'number'
       && typeof workspace.updatedAt === 'number'
-      && ['unbound', 'candidate', 'bound', 'mismatch', 'unavailable'].includes(String(workspace.state)))
+      && ['unbound', 'candidate', 'bound', 'mismatch', 'unavailable'].includes(String(workspace.state))
+      && (workspace.projectSettingsTrust === undefined
+        || typeof workspace.projectSettingsTrust?.digest === 'string' && typeof workspace.projectSettingsTrust.trustedAt === 'number'))
 }
 
 function samePath(left: string, right: string): boolean {
@@ -205,6 +209,15 @@ export class WorkspaceBindingService {
     workspace.boundAt = timestamp
     workspace.verifiedAt = timestamp
     workspace.state = 'bound'
+    workspace.updatedAt = timestamp
+    this.persist()
+    return cloneRecord(workspace)
+  }
+
+  trustProjectSettings(workspaceId: string, digest: string): WorkspaceBindingRecord {
+    const workspace = this.requireWorkspace(workspaceId)
+    const timestamp = this.now()
+    workspace.projectSettingsTrust = { digest, trustedAt: timestamp }
     workspace.updatedAt = timestamp
     this.persist()
     return cloneRecord(workspace)

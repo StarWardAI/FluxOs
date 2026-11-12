@@ -73,4 +73,14 @@ describe('WorkspaceBindingService', () => {
     writeFileSync(join(different, '.git', 'HEAD'), 'ref: refs/heads/other\n')
     expect(service.verify(bound.id, different)).toMatchObject({ state: 'mismatch' })
   })
+
+  it('persists trust in project settings by digest', () => {
+    const { workspace, layout, service } = setup()
+    const bound = service.ensureBound(workspace)
+    expect(bound.projectSettingsTrust).toBeUndefined()
+    expect(service.trustProjectSettings(bound.id, 'digest-1').projectSettingsTrust).toEqual({ digest: 'digest-1', trustedAt: expect.any(Number) })
+    const reloaded = new WorkspaceBindingService(layout, () => 500)
+    expect(reloaded.get(bound.id)?.projectSettingsTrust?.digest).toBe('digest-1')
+    expect(() => service.trustProjectSettings('missing', 'x')).toThrow()
+  })
 })

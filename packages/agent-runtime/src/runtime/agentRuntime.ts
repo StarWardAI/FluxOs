@@ -43,6 +43,8 @@ export interface CreateAgentRuntimeOptions {
   shell?: string
   connectMcp?: boolean
   mcpServers?: string[]
+  /** Digest of the workspace's project MCP settings that the user trusted; other project servers do not start. */
+  trustedProjectMcpDigest?: string | null
   registerSkills?: (skillRuntime: SkillRuntime) => void
   profile?: FluxAgentProfile
   surfaceSystemPrompt?: string
@@ -255,7 +257,7 @@ export function createAgentRuntime(options: CreateAgentRuntimeOptions): AgentRun
   if (childController) engine.setChildAgentController(childController)
 
   if (options.connectMcp === true) {
-    const mcpSettings = loadMcpSettings(options.workspacePath)
+    const mcpSettings = loadMcpSettings(options.workspacePath, options.trustedProjectMcpDigest ?? null)
     const selected = new Set(options.mcpServers || ['all'])
     const servers = Object.entries(mcpSettings.mcpServers).filter(([name, config]) =>
       config.enabled && (selected.has('all') || selected.has(name))
