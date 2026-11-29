@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { mkdirSync, readFileSync } from 'node:fs'
+import { lstatSync, mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { writeFileAtomicSync } from '@fluxos/platform/fileIO'
 import type { WebFetchResponse } from '@fluxos/contracts/toolExecutor'
@@ -7,11 +7,21 @@ import type { WebFetchResponse } from '@fluxos/contracts/toolExecutor'
 interface StoredSource { id: string; url: string; title: string; retrievedAt: string; text: string; truncated: boolean }
 export class WebSourceStore {
   private readonly memory = new Map<string, StoredSource>()
-  constructor(private readonly directory?: string) { if (directory) mkdirSync(directory, { recursive: true }) }
+  private directoryReady = false
+  constructor(private readonly directory?: string) {}
   save(source: Omit<StoredSource, 'id'>): StoredSource {
     const id = 'web-' + createHash('sha256').update(source.url + '\0' + source.text).digest('hex').slice(0, 32)
     const record = { ...source, id }
-    if (this.directory) writeFileAtomicSync(join(this.directory, id + '.json'), JSON.stringify(record), 0o600)
+    if (this.directory) {
+      if (!this.directoryReady) {
+        mkdirSync(this.directory, { recursive: true })
+        if (lstatSync(this.directory).isSymbolicLink()) {
+          throw new Error('Refusing to store web sources through a symlinked directory')
+        }
+        this.directoryReady = true
+      }
+      writeFileAtomicSync(join(this.directory, id + '.json'), JSON.stringify(record), 0o600)
+    }
     this.memory.set(id, record)
     while (this.memory.size > 64) this.memory.delete(this.memory.keys().next().value!)
     return record

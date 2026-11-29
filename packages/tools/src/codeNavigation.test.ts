@@ -147,4 +147,21 @@ describe('real semantic navigation', () => {
     for (const result of await Promise.all([first, second])) expect(result).toMatchObject({ success: false, errorKind: 'abort' })
     expect((await service.run(root, request)).success).toBe(true)
   })
+
+  it('resolves newly added imported modules on a warm LanguageService when tsconfig uses explicit files', async () => {
+    const { root, executor } = fixture()
+    writeFileSync(join(root, 'tsconfig.json'), JSON.stringify({
+      compilerOptions: { target: 'ES2022', module: 'ESNext', moduleResolution: 'bundler', strict: true },
+      files: ['entry.ts'],
+    }))
+    writeFileSync(join(root, 'entry.ts'), 'export const initial = 1\n')
+    const warm = await executor.navigateCode({ operation: 'diagnostics', path: join(root, 'entry.ts') })
+    expect(warm.success, warm.error).toBe(true)
+
+    writeFileSync(join(root, 'helper.ts'), 'export function addedHelper(): number { return 42 }\n')
+    writeFileSync(join(root, 'entry.ts'), 'import { addedHelper } from "./helper"\nexport const value = addedHelper()\n')
+    const second = await executor.navigateCode({ operation: 'definition', path: join(root, 'entry.ts'), line: 2, column: 22 })
+    expect(second.success, second.error).toBe(true)
+    expect(second.data!.locations.some(loc => loc.path.endsWith('helper.ts'))).toBe(true)
+  })
 })

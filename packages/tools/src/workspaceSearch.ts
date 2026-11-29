@@ -107,7 +107,7 @@ export class WorkspaceSearch {
       if (options.fixedStrings) args.push('--fixed-strings')
       if (options.multiline) args.push('--multiline', '--multiline-dotall')
       if (options.fileType) args.push('--type', options.fileType)
-      else if (filePattern && !filePattern.includes('/')) args.push('--type-add', `fluxagent:${filePattern}`, '--type', 'fluxagent')
+      else if (filePattern && !/[\\/:]/.test(filePattern)) args.push('--type-add', `fluxagent:${filePattern}`, '--type', 'fluxagent')
       if (outputMode === 'content') args.push('-B', String(before), '-A', String(after))
       args.push('--', pattern, target)
       const captured = await this.capture(args, cwd, options.signal)

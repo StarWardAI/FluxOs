@@ -55,7 +55,7 @@ export function resolvePath(basePath: string, relativePath: string): string {
   // Strip leading `/` or `./` — AI models often prefix relative paths with
   // these on Windows.
   const normalizedRelative = relativePath.replace(/\\/g, '/').replace(/^\.?\/+/, '')
-  const resolvedPath = `${normalizedBase}/${normalizedRelative}`
+  const resolvedPath = normalizedBase === '/' ? `/${normalizedRelative}` : `${normalizedBase}/${normalizedRelative}`
   const normalizedResolved = normalizePath(resolvedPath)
   return normalizedResolved
 }

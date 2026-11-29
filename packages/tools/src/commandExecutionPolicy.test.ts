@@ -20,6 +20,9 @@ describe('shouldAutoBackgroundCommand', () => {
     'node --version',
     'npm list',
     'rg --files',
+    'echo "make sure this stays foreground"',
+    'git commit -m "cargo test passed"',
+    'python -c "print(\'npm run dev\')"',
   ])('keeps bounded command in the foreground: %s', command => {
     expect(shouldAutoBackgroundCommand(command)).toBe(false)
   })

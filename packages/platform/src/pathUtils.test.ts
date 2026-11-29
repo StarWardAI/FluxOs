@@ -37,4 +37,9 @@ describe('resolvePath', () => {
   it('keeps model-style leading slashes relative on Windows', () => {
     expect(resolvePath('C:/workspace/project', '/src/app.ts')).toBe('C:/workspace/project/src/app.ts')
   })
+
+  it('resolves relative paths against a POSIX root workspace without generating UNC double slashes', () => {
+    expect(resolvePath('/', 'tmp/file.txt')).toBe('/tmp/file.txt')
+    expect(resolvePath('/', './nested/file.txt')).toBe('/nested/file.txt')
+  })
 })

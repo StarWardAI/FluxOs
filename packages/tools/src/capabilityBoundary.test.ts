@@ -33,8 +33,10 @@ describe('CapabilityBoundary', () => {
   it('blocks symlink and junction escapes for existing and missing targets', () => withDirectories((workspace, outside) => {
     writeFileSync(join(outside, 'secret.txt'), 'outside', 'utf-8')
     const linkPath = join(workspace, 'linked')
+    const danglingFileLink = join(workspace, 'dangling-outside.txt')
     try {
       symlinkSync(outside, linkPath, process.platform === 'win32' ? 'junction' : 'dir')
+      symlinkSync(join('..', '..', outside.split(/[\\/]/).pop()!, 'new-outside.txt'), danglingFileLink)
     } catch {
       return
     }
@@ -42,6 +44,15 @@ describe('CapabilityBoundary', () => {
     const boundary = new CapabilityBoundary(workspace)
     expect(() => boundary.resolvePath(join(linkPath, 'secret.txt'))).toThrow(CapabilityViolationError)
     expect(() => boundary.resolvePath(join(linkPath, 'missing.txt'), 'write')).toThrow(CapabilityViolationError)
+    expect(() => boundary.resolvePath(danglingFileLink, 'write')).toThrow(CapabilityViolationError)
+  }))
+
+  it('blocks direct file writes into .git metadata unless danger-full-access is enabled', () => withDirectories((workspace) => {
+    const boundary = new CapabilityBoundary(workspace, 'workspace-write')
+    expect(() => boundary.resolvePath('.git/config', 'write')).toThrow(CapabilityViolationError)
+    expect(() => boundary.resolvePath('.git/hooks/pre-commit', 'write')).toThrow(CapabilityViolationError)
+    expect(boundary.resolvePath('.git/config', 'read')).toBe(resolve(boundary.workspaceRoot, '.git/config'))
+    expect(boundary.resolvePath('.github/workflows/ci.yml', 'write')).toBe(resolve(boundary.workspaceRoot, '.github/workflows/ci.yml'))
   }))
 
   it('blocks all writes and commands in read-only mode', () => withDirectories((workspace) => {

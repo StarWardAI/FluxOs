@@ -1,6 +1,8 @@
-import { existsSync, realpathSync } from 'node:fs'
+import { lstatSync, readlinkSync, realpathSync } from 'node:fs'
 import { basename, dirname, isAbsolute, parse, relative, resolve, sep } from 'node:path'
 import type { CapabilityProfile } from '@fluxos/contracts/agentTypes'
+
+const PROTECTED_VCS_DIRS = new Set(['.git', '.hg', '.svn'])
 
 export type FilesystemAccess = 'read' | 'write'
 
@@ -31,19 +33,49 @@ function resolveInputPath(workspaceRoot: string, inputPath: string): string {
   return isAbsolute(value) ? resolve(value) : resolve(workspaceRoot, value)
 }
 
-function canonicalizeWithExistingAncestor(inputPath: string): string {
+function canonicalizeEffectiveTarget(inputPath: string, depth = 0): string {
+  if (depth > 40) throw new Error(`Symlink recursion limit exceeded: ${inputPath}`)
   let cursor = resolve(inputPath)
   const missingSegments: string[] = []
 
-  while (!existsSync(cursor)) {
-    const parent = dirname(cursor)
-    if (parent === cursor) return resolve(cursor, ...missingSegments)
-    missingSegments.unshift(basename(cursor))
-    cursor = parent
+  while (true) {
+    try {
+      const stat = lstatSync(cursor)
+      if (stat.isSymbolicLink()) {
+        const linkTarget = readlinkSync(cursor)
+        const resolvedTarget = resolve(dirname(cursor), linkTarget)
+        const canonicalTarget = canonicalizeEffectiveTarget(resolvedTarget, depth + 1)
+        return resolve(canonicalTarget, ...missingSegments)
+      }
+      break
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error
+      const parent = dirname(cursor)
+      if (parent === cursor) return resolve(cursor, ...missingSegments)
+      missingSegments.unshift(basename(cursor))
+      cursor = parent
+    }
   }
 
   const canonicalAncestor = realpathSync.native(cursor)
   return resolve(canonicalAncestor, ...missingSegments)
+}
+
+function canonicalizeExistingRealAncestor(inputPath: string): string {
+  let cursor = resolve(inputPath)
+  const trailingSegments: string[] = []
+
+  while (true) {
+    try {
+      return resolve(realpathSync.native(cursor), ...trailingSegments)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error
+      const parent = dirname(cursor)
+      if (parent === cursor) return resolve(cursor, ...trailingSegments)
+      trailingSegments.unshift(basename(cursor))
+      cursor = parent
+    }
+  }
 }
 
 function isContainedBy(root: string, target: string): boolean {
@@ -66,7 +98,7 @@ export class CapabilityBoundary {
   private profile: CapabilityProfile
 
   constructor(workspacePath: string, profile: CapabilityProfile = 'workspace-write') {
-    this.workspaceRoot = canonicalizeWithExistingAncestor(resolve(workspacePath))
+    this.workspaceRoot = canonicalizeEffectiveTarget(resolve(workspacePath))
     this.profile = profile
   }
 
@@ -87,9 +119,18 @@ export class CapabilityBoundary {
       throw new CapabilityViolationError(this.profile, access, resolvedPath)
     }
 
-    const canonicalPath = canonicalizeWithExistingAncestor(resolvedPath)
-    if (this.profile !== 'danger-full-access' && !isContainedBy(this.workspaceRoot, canonicalPath)) {
-      throw new CapabilityViolationError(this.profile, access, canonicalPath)
+    const effectiveTarget = canonicalizeEffectiveTarget(resolvedPath)
+    const canonicalPath = canonicalizeExistingRealAncestor(resolvedPath)
+    if (this.profile !== 'danger-full-access' && (!isContainedBy(this.workspaceRoot, effectiveTarget) || !isContainedBy(this.workspaceRoot, canonicalPath))) {
+      throw new CapabilityViolationError(this.profile, access, effectiveTarget)
+    }
+    if (access === 'write' && this.profile !== 'danger-full-access') {
+      for (const target of [effectiveTarget, canonicalPath]) {
+        const rel = relative(this.workspaceRoot, target)
+        if (rel && rel.split(sep).some(segment => PROTECTED_VCS_DIRS.has(segment.toLowerCase()))) {
+          throw new CapabilityViolationError(this.profile, access, target)
+        }
+      }
     }
     return canonicalPath
   }

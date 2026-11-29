@@ -118,7 +118,12 @@ export function createProcessTerminator(pid: number | undefined, rootExited: () 
         error: 'Root already exited; descendants cannot be identified safely by taskkill',
       }
       const captured = await initial
-      if (captured && 'error' in captured) return { status: 'unknown', scope: 'owned_group_and_observed_descendants', escalated: false, error: captured.error }
+      if (captured && 'error' in captured) {
+        if (rootExited()) {
+          return { status: 'unknown', scope: 'owned_group_and_observed_descendants', escalated: false, error: captured.error }
+        }
+        return terminateOwnedProcess(pid)
+      }
       return terminateOwnedProcess(pid, { initial: captured?.table })
     })().then(receipt => {
       // Concurrent requests share one attempt. Failed confirmation may be retried

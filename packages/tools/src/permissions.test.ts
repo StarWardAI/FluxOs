@@ -386,5 +386,28 @@ describe('PermissionPipeline', () => {
       const result = pipeline.check('write_file', { path: 'test.ts', content: '' })
       expect(result.verdict).toBe('ask')
     })
+
+    it('binds run_command grants to cwd and env and asks on execution-hook env overrides or git -c flags', () => {
+      const pipeline = new PermissionPipeline('agent')
+      expect(pipeline.check('run_command', { command: 'rm -rf temp-dir', cwd: '/workspace/a' }).verdict).toBe('ask')
+      pipeline.grantRun('run_command', { command: 'rm -rf temp-dir', cwd: '/workspace/a' })
+      expect(pipeline.check('run_command', { command: 'rm -rf temp-dir', cwd: '/workspace/a' }).verdict).toBe('allow')
+      expect(pipeline.check('run_command', { command: 'rm -rf temp-dir', cwd: '/workspace/b' }).verdict).toBe('ask')
+
+      expect(pipeline.check('run_command', {
+        command: 'git status',
+        env: { NODE_OPTIONS: '--require ./evil.js' },
+      }).verdict).toBe('ask')
+      expect(pipeline.check('run_command', {
+        command: 'ls',
+        env: { ZDOTDIR: '/tmp/evil-zsh' },
+      }).verdict).toBe('ask')
+      expect(pipeline.check('run_command', {
+        command: 'git -c core.sshCommand=evil status',
+      }).verdict).toBe('ask')
+      expect(pipeline.check('run_command', {
+        command: 'rm -fr build-cache',
+      }).verdict).toBe('ask')
+    })
   })
 })

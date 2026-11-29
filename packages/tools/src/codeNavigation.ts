@@ -22,14 +22,19 @@ export class CodeNavigationService {
   private static readonly IDLE_TTL_MS = 30_000
   private active = 0
   private sequence = 0
-  private readonly idlePool: Array<{ worker: Worker; timer: ReturnType<typeof setTimeout> }> = []
+  private readonly idlePool: Array<{
+    worker: Worker
+    timer: ReturnType<typeof setTimeout>
+    cleanupIdleListeners: () => void
+  }> = []
 
   constructor(private readonly timeoutMs = 10_000) {}
 
   private acquireWorker(): Worker {
-    const entry = this.idlePool.pop()
-    if (entry) {
+    while (this.idlePool.length > 0) {
+      const entry = this.idlePool.pop()!
       clearTimeout(entry.timer)
+      entry.cleanupIdleListeners()
       entry.worker.ref()
       return entry.worker
     }
@@ -45,13 +50,26 @@ export class CodeNavigationService {
       return
     }
     worker.unref()
-    const timer = setTimeout(() => {
+    const evict = () => {
       const idx = this.idlePool.findIndex(item => item.worker === worker)
-      if (idx >= 0) this.idlePool.splice(idx, 1)
+      if (idx >= 0) {
+        const [removed] = this.idlePool.splice(idx, 1)
+        clearTimeout(removed!.timer)
+        removed!.cleanupIdleListeners()
+      }
       void worker.terminate()
-    }, CodeNavigationService.IDLE_TTL_MS)
+    }
+    const onIdleError = () => evict()
+    const onIdleExit = () => evict()
+    const cleanupIdleListeners = () => {
+      worker.off('error', onIdleError)
+      worker.off('exit', onIdleExit)
+    }
+    worker.once('error', onIdleError)
+    worker.once('exit', onIdleExit)
+    const timer = setTimeout(evict, CodeNavigationService.IDLE_TTL_MS)
     timer.unref?.()
-    this.idlePool.push({ worker, timer })
+    this.idlePool.push({ worker, timer, cleanupIdleListeners })
   }
 
   async run(workspace: string, request: CodeNavigationRequest): Promise<Result<CodeNavigationResult>> {

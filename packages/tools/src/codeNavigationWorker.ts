@@ -20,8 +20,10 @@ const require = createRequire(import.meta.url)
 interface Source { text: string; version: string; signature: string; size: number }
 
 const MAX_CACHED_FILES = 4096
+const MAX_CACHED_BYTES = 64 * 1024 * 1024
 const MAX_CACHED_SERVICES = 4
 const fileContentCache = new Map<string, Source>()
+let fileContentCacheBytes = 0
 const sharedDocumentRegistry = ts.createDocumentRegistry(ts.sys.useCaseSensitiveFileNames)
 
 interface CachedLanguageServiceEntry {
@@ -70,7 +72,9 @@ function obtainLanguageService(
     getScriptFileNames: () => entry.files,
     getScriptVersion: file => {
       const canonical = entry.sources.path(file)
-      return canonical ? entry.sources.sources.get(canonical)?.version ?? '0' : '0'
+      if (!canonical) return '0'
+      if (!entry.sources.sources.has(canonical)) entry.sources.readFile(file)
+      return entry.sources.sources.get(canonical)?.version ?? '0'
     },
     getScriptSnapshot: file => {
       const text = entry.sources.readFile(file)
@@ -147,10 +151,24 @@ class ProjectSources {
       const record: Source = { text, version: hash(bytes), signature: beforeSig, size: bytes.length }
       this.bytes += bytes.length
       this.sources.set(canonical, record)
-      if (fileContentCache.size >= MAX_CACHED_FILES) {
-        fileContentCache.delete(fileContentCache.keys().next().value!)
+      const existingCached = fileContentCache.get(canonical)
+      if (existingCached) {
+        fileContentCacheBytes = Math.max(0, fileContentCacheBytes - existingCached.size)
+        fileContentCache.delete(canonical)
       }
-      fileContentCache.set(canonical, record)
+      while (
+        fileContentCache.size > 0 &&
+        (fileContentCache.size >= MAX_CACHED_FILES || fileContentCacheBytes + record.size > MAX_CACHED_BYTES)
+      ) {
+        const oldestKey = fileContentCache.keys().next().value!
+        const oldest = fileContentCache.get(oldestKey)
+        fileContentCache.delete(oldestKey)
+        if (oldest) fileContentCacheBytes = Math.max(0, fileContentCacheBytes - oldest.size)
+      }
+      if (record.size <= MAX_CACHED_BYTES) {
+        fileContentCache.set(canonical, record)
+        fileContentCacheBytes += record.size
+      }
       return text
     } finally { if (fd !== undefined) closeSync(fd) }
   }

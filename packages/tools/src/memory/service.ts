@@ -22,6 +22,7 @@ import type {
   MemoryUpdateResponse,
 } from '@fluxos/contracts/memoryTypes'
 import { FLUXAGENT_RULE_FILES, loadAllMemoryGroups } from './loaders'
+import { sanitizeMemoryText } from './sanitizer'
 import { MemoryWriter } from './writer'
 import { LongTermMemory } from './longTerm'
 import { ContinuumStore, ContinuumMaintenance } from './continuum'
@@ -136,8 +137,13 @@ function renderInjection(groups: MemoryGroup[], budgetTokens: number): {
 
   for (const group of orderedGroups) {
     if (truncated) break
-    const escapedSource = group.source.replace(/"/g, '&quot;')
-    const escapedLabel = group.label.replace(/"/g, '&quot;')
+    const escapeXmlAttr = (val: string) => sanitizeMemoryText(val, { maxLength: 240 })
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+    const escapedSource = escapeXmlAttr(group.source)
+    const escapedLabel = escapeXmlAttr(group.label)
     const groupOpen = `<group label="${escapedLabel}" source="${escapedSource}" loader="${group.loader}">`
     const groupClose = '</group>'
     lines.push(groupOpen)

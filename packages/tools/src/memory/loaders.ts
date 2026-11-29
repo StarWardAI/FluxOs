@@ -23,6 +23,7 @@ import { sanitizeMemoryText } from './sanitizer'
 
 interface LoaderContext {
   workspacePath: string
+  allowedRoots: string[]
   warnings: string[]
 }
 
@@ -50,15 +51,24 @@ function toRelative(workspacePath: string, absPath: string): string {
   return rel.startsWith('..') ? absPath.replace(/\\/g, '/') : rel
 }
 
+function isContainedInAllowedRoots(realTarget: string, allowedRoots: readonly string[]): boolean {
+  return allowedRoots.some(root => {
+    const rel = path.relative(root, realTarget)
+    return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel))
+  })
+}
+
 function readTextFileSafe(absPath: string, ctx: LoaderContext, maxBytes = FILE_BYTES_MAX): string | null {
   try {
-    const stat = fs.statSync(absPath)
-    if (!stat.isFile()) return null
+    const stat = fs.lstatSync(absPath)
+    if (stat.isSymbolicLink() || !stat.isFile()) return null
+    const realPath = fs.realpathSync(absPath)
+    if (!isContainedInAllowedRoots(realPath, ctx.allowedRoots)) return null
     if (stat.size > maxBytes) {
       ctx.warnings.push(`Skipped ${toRelative(ctx.workspacePath, absPath)}: file exceeds ${maxBytes} bytes`)
       return null
     }
-    return fs.readFileSync(absPath, 'utf-8')
+    return fs.readFileSync(realPath, 'utf-8')
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code
     if (code && code !== 'ENOENT' && code !== 'ENOTDIR') {
@@ -209,10 +219,13 @@ function loadRuleDirectory(
   ctx: LoaderContext,
 ): MemoryGroup[] {
   let entries: fs.Dirent[]
+  let realDirPath: string
   try {
-    const stat = fs.statSync(absDirPath)
-    if (!stat.isDirectory()) return []
-    entries = fs.readdirSync(absDirPath, { withFileTypes: true })
+    const stat = fs.lstatSync(absDirPath)
+    if (stat.isSymbolicLink() || !stat.isDirectory()) return []
+    realDirPath = fs.realpathSync(absDirPath)
+    if (!isContainedInAllowedRoots(realDirPath, ctx.allowedRoots)) return []
+    entries = fs.readdirSync(realDirPath, { withFileTypes: true })
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code
     if (code && code !== 'ENOENT' && code !== 'ENOTDIR') {
@@ -223,11 +236,11 @@ function loadRuleDirectory(
 
   const groups: MemoryGroup[] = []
   for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
-    if (!entry.isFile()) continue
+    if (entry.isSymbolicLink() || !entry.isFile()) continue
     if (!fileExtensions.some(ext => entry.name.toLowerCase().endsWith(ext))) continue
 
     const group = loadMarkdownRuleFile(
-      path.join(absDirPath, entry.name),
+      path.join(realDirPath, entry.name),
       `${groupLabel} - ${entry.name}`,
       loaderName,
       [],
@@ -315,7 +328,12 @@ export function loadAllMemoryGroups(
   warnings: string[]
   loadersAttempted: string[]
 } {
-  const ctx: LoaderContext = { workspacePath, warnings: [] }
+  const allowedRoots = [workspacePath, options.privateMemoryRoot, options.globalMemoryRoot]
+    .filter((root): root is string => Boolean(root))
+    .map(root => {
+      try { return fs.realpathSync(path.resolve(root)) } catch { return path.resolve(root) }
+    })
+  const ctx: LoaderContext = { workspacePath, allowedRoots, warnings: [] }
   const groups: MemoryGroup[] = []
   const loadersAttempted: string[] = []
 

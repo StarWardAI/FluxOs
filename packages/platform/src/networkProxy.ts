@@ -184,13 +184,28 @@ export async function closeNetworkDispatcher(): Promise<void> {
 
 function bypassesProxy(url: URL, noProxy: string): boolean {
   if (noProxy.trim() === '*') return true
-  const hostname = url.hostname.toLowerCase()
+  const hostname = url.hostname.toLowerCase().replace(/^\[|\]$/g, '')
   const port = Number(url.port) || (url.protocol === 'https:' ? 443 : 80)
-  return noProxy.split(/[,\s]+/).some(entry => {
+  return noProxy.split(/[,\s]+/).some(rawEntry => {
+    const entry = rawEntry.trim()
     if (!entry) return false
-    const parts = entry.match(/^(.+):(\d+)$/)
-    if (parts && Number(parts[2]) !== port) return false
-    const host = (parts ? parts[1]! : entry).replace(/^\*?\./, '').toLowerCase()
+    if (entry === '*') return true
+    let rawHost = entry
+    let entryPort: number | undefined
+    const bracketed = entry.match(/^\[([^\]]+)\](?::(\d+))?$/)
+    if (bracketed) {
+      rawHost = bracketed[1]!
+      if (bracketed[2]) entryPort = Number(bracketed[2])
+    } else if (entry.indexOf(':') === entry.lastIndexOf(':')) {
+      const parts = entry.match(/^(.+):(\d+)$/)
+      if (parts) {
+        rawHost = parts[1]!
+        entryPort = Number(parts[2])
+      }
+    }
+    if (entryPort !== undefined && entryPort !== port) return false
+    const host = rawHost.replace(/^\[|\]$/g, '').replace(/^\*?\./, '').toLowerCase()
+    if (!host) return false
     return hostname === host || hostname.endsWith(`.${host}`)
   })
 }

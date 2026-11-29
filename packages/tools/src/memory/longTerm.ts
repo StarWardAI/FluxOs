@@ -196,7 +196,14 @@ At most ${Math.min(8, Math.max(1, Math.floor(policy.maxOutputTokens / 600)))} me
     const batch = live.filter(hit => hit.conversationId === live[0]?.conversationId)
     if (!batch.length) return false
     const prompt = header + JSON.stringify(batch.map((hit, index) => ({ ...hit, id: `S${index + 1}` })))
-    if (prompt.length > policy.maxInputCharacters) throw new Error('Memory input budget exceeded')
+    if (prompt.length > policy.maxInputCharacters) {
+      this.mutate(state => {
+        const maint = state.maintenance[this.projectId] ??= {}
+        maint.lastError = 'Memory input budget exceeded'
+        maint.batchLimit = Math.max(1200, Math.floor(batchBudget / 2))
+      })
+      throw new Error('Memory input budget exceeded')
+    }
     const token = randomUUID()
     const claimed = this.mutate(state => {
       if (state.lease && state.lease.until > this.now()) return false

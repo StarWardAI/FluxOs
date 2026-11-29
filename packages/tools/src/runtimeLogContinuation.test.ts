@@ -98,3 +98,26 @@ it('recovers pipe-terminal output from retained rotated segments even when the b
     expect(await executor.ptyGetBuffer('retained', 2)).toMatchObject({ success: true, data: 'C', omittedBytes: 0 })
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
+
+it('does not split multibyte UTF-8 characters across readRuntimeLog page boundaries', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'flux-log-multibyte-page-'))
+  try {
+    const logPath = join(root, 'emoji.log')
+    const payload = 'abc😀def🚀ghi\n'
+    writeFileSync(logPath, payload, 'utf8')
+    let offset = 0
+    let combined = ''
+    for (;;) {
+      // 'abc' is 3 bytes and '😀' is 4 bytes, so maxBytes=5 lands mid-emoji
+      const page = readRuntimeLog(logPath, offset, 5)
+      expect(page.content).not.toContain('\ufffd')
+      combined += page.content
+      expect(page.nextOffset).toBeGreaterThan(offset)
+      offset = page.nextOffset
+      if (page.eof) break
+    }
+    expect(combined).toBe(payload)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})

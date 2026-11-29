@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto'
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 
@@ -37,9 +38,9 @@ export class AtomicJsonStore<T> {
 
   save(value: T): void {
     mkdirSync(dirname(this.filePath), { recursive: true, mode: 0o700 })
-    const temporaryPath = `${this.filePath}.${process.pid}.${Date.now()}.tmp`
+    const temporaryPath = `${this.filePath}.${process.pid}.${Date.now()}.${randomBytes(6).toString('hex')}.tmp`
     try {
-      writeFileSync(temporaryPath, `${JSON.stringify(value, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
+      writeFileSync(temporaryPath, `${JSON.stringify(value, null, 2)}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
       renameSync(temporaryPath, this.filePath)
     } finally {
       try { rmSync(temporaryPath, { force: true }) } catch {}

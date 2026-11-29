@@ -40,12 +40,15 @@ async function runGit(
     return { ok: false, stdout: '', stderr: '', exitCode: 1, error: 'Safe process execution is unavailable' }
   }
   try {
-    const env = options.access === 'read' ? {
+    const baseEnv: Record<string, string> = {
       ...options.env,
-      // Reading a repository must not execute its configured filesystem monitor.
-      GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.fsmonitor', GIT_CONFIG_VALUE_0: 'false',
-      GIT_OPTIONAL_LOCKS: '0',
-    } : options.env || {}
+      // Repository config must not execute untrusted fsmonitor commands, and path arguments after `--` are literal paths.
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'core.fsmonitor',
+      GIT_CONFIG_VALUE_0: 'false',
+      GIT_LITERAL_PATHSPECS: '1',
+    }
+    const env = options.access === 'read' ? { ...baseEnv, GIT_OPTIONAL_LOCKS: '0' } : baseEnv
     const result = await runProcess('git', args, workspacePath, env, options.timeout || 10_000)
     return {
       ok: result.success && result.data?.exitCode === 0,
@@ -185,6 +188,9 @@ function normalizeWorkspacePaths(workspacePath: string, filePaths: string[]): st
   return [...new Set(filePaths.map(filePath => {
     if (typeof filePath !== 'string' || !filePath.trim() || filePath.length > MAX_GIT_PATH_LENGTH || /[\u0000-\u001f\u007f]/.test(filePath)) {
       throw new Error(`Invalid Git path: expected 1-${MAX_GIT_PATH_LENGTH} printable characters`)
+    }
+    if (filePath.trim().startsWith(':')) {
+      throw new Error(`Git pathspec magic is not allowed: ${filePath}`)
     }
     const absolutePath = isAbsolute(filePath) ? resolve(filePath) : resolve(workspaceRoot, filePath)
     const relativePath = relative(workspaceRoot, absolutePath)

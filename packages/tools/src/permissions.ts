@@ -25,16 +25,17 @@ const DENY_COMMAND_PATTERNS: CommandPattern[] = [
 ]
 
 const ASK_COMMAND_PATTERNS: CommandPattern[] = [
-  { pattern: /\bgit\s+push\s+.*--force/, verdict: 'ask', reason: 'High-risk: force push may overwrite remote history' },
-  { pattern: /\bgit\s+push\b/, verdict: 'ask', reason: 'External action: pushes local changes to a remote repository' },
-  { pattern: /\bgit\s+commit\b/, verdict: 'ask', reason: 'Repository state change: use git_commit for isolated, auditable commits' },
-  { pattern: /\bgit\s+(?:switch|checkout|merge|rebase|stash|restore)\b/, verdict: 'ask', reason: 'Repository state change: raw Git command may change the working tree or history' },
-  { pattern: /\bgit\s+reset\b/, verdict: 'ask', reason: 'Repository state change: reset may alter the index, working tree, or history' },
-  { pattern: /\bgit\s+branch\b[^\r\n]*(?:-[dD]|--delete)\b/, verdict: 'ask', reason: 'Repository state change: deletes a Git branch' },
-  { pattern: /\bgit\s+reset\s+--hard/, verdict: 'ask', reason: 'High-risk: discards uncommitted changes' },
-  { pattern: /\bgit\s+clean\s+-[a-z]*f/, verdict: 'ask', reason: 'High-risk: removes untracked files' },
+  { pattern: /\bgit\s+(?:\S+\s+)*(?:-c|--config-env(?:=|\s))\b/i, verdict: 'ask', reason: 'High-risk: inline Git configuration override may execute external helpers' },
+  { pattern: /\bgit\s+(?:\S+\s+)*push\s+.*(?:-f\b|--force)/, verdict: 'ask', reason: 'High-risk: force push may overwrite remote history' },
+  { pattern: /\bgit\s+(?:\S+\s+)*push\b/, verdict: 'ask', reason: 'External action: pushes local changes to a remote repository' },
+  { pattern: /\bgit\s+(?:\S+\s+)*commit\b/, verdict: 'ask', reason: 'Repository state change: use git_commit for isolated, auditable commits' },
+  { pattern: /\bgit\s+(?:\S+\s+)*(?:switch|checkout|merge|rebase|stash|restore)\b/, verdict: 'ask', reason: 'Repository state change: raw Git command may change the working tree or history' },
+  { pattern: /\bgit\s+(?:\S+\s+)*reset\s+--hard/, verdict: 'ask', reason: 'High-risk: discards uncommitted changes' },
+  { pattern: /\bgit\s+(?:\S+\s+)*reset\b/, verdict: 'ask', reason: 'Repository state change: reset may alter the index, working tree, or history' },
+  { pattern: /\bgit\s+(?:\S+\s+)*branch\b[^\r\n]*(?:-[dD]|--delete)\b/, verdict: 'ask', reason: 'Repository state change: deletes a Git branch' },
+  { pattern: /\bgit\s+(?:\S+\s+)*clean\s+-[a-z]*f/, verdict: 'ask', reason: 'High-risk: removes untracked files' },
   { pattern: /\bchmod\s+-R\s+777/, verdict: 'ask', reason: 'High-risk: world-writable permissions' },
-  { pattern: /\brm\s+-rf\b/, verdict: 'ask', reason: 'High-risk: recursive force delete' },
+  { pattern: /\brm\s+(?=[^\r\n;&|]*(?:-[a-z]*r|--recursive))(?=[^\r\n;&|]*(?:-[a-z]*f|--force))/, verdict: 'ask', reason: 'High-risk: recursive force delete' },
   { pattern: /\bDROP\s+(TABLE|DATABASE)/i, verdict: 'ask', reason: 'High-risk: drops database objects' },
   { pattern: /\bTRUNCATE\s+TABLE/i, verdict: 'ask', reason: 'High-risk: truncates table data' },
   { pattern: /\bnpm\s+publish\b/, verdict: 'ask', reason: 'High-risk: publishes package to registry' },
@@ -43,6 +44,8 @@ const ASK_COMMAND_PATTERNS: CommandPattern[] = [
   { pattern: /\b(?:ssh|scp|sftp|rsync)\b/i, verdict: 'ask', reason: 'External action: connects to a remote system' },
   { pattern: /(?:\$(?:env:)?(?:HOME|USERPROFILE|APPDATA|LOCALAPPDATA|TEMP|TMP)\b|\$\{(?:HOME|USERPROFILE|APPDATA|LOCALAPPDATA|TEMP|TMP)\}|%(?:USERPROFILE|APPDATA|LOCALAPPDATA|TEMP|TMP)%|(?:^|\s)~[\\/])/i, verdict: 'ask', reason: 'Dynamic path: command may access files outside the active workspace' },
 ]
+
+const SENSITIVE_EXEC_ENV_PATTERN = /^(?:NODE_OPTIONS|PYTHONPATH|PYTHONSTARTUP|RUBYOPT|PERL5OPT|JAVA_TOOL_OPTIONS|ZDOTDIR|BASH_ENV|ENV|LD_PRELOAD|LD_LIBRARY_PATH|DYLD_[A-Z0-9_]+|GIT_SSH_COMMAND|GIT_SSH|GIT_EXEC_PATH|GIT_CONFIG_[A-Z0-9_]+|GIT_EXTERNAL_DIFF|PATH|COMSPEC|SHELL)$/i
 
 const SESSION_GRANT_GROUPS = new Map<string, string>([
   ['write_file', 'file-write'],
@@ -128,6 +131,9 @@ export class PermissionPipeline {
     }
 
     if (toolName === 'run_command' || toolName === 'write_terminal') {
+      if (this.approvalPolicy !== 'full' && toolName === 'run_command' && hasSensitiveCommandEnv(args.env)) {
+        return decide({ verdict: 'ask', reason: 'Environment override alters interpreter, shell, or Git execution hooks' })
+      }
       const askResult = this.checkAskCommandPatterns(args)
       if (askResult) return decide(askResult)
     }
@@ -269,7 +275,11 @@ export class PermissionPipeline {
 
   private computeFingerprint(toolName: string, args: Record<string, unknown>): string {
     if (toolName === 'run_command') {
-      return createHash('sha256').update((args.command as string || '').trim()).digest('hex')
+      return createHash('sha256').update(stableSerialize({
+        command: (args.command as string || '').trim(),
+        cwd: typeof args.cwd === 'string' ? args.cwd.trim() : '',
+        env: args.env ?? null,
+      })).digest('hex')
     }
     if (toolName === 'delete_file') {
       return createHash('sha256').update(args.path as string || '').digest('hex')
@@ -311,6 +321,21 @@ export class PermissionPipeline {
 function permissionGrantGroup(toolName: string, args: Record<string, unknown>, context: ToolPermissionContext): string | undefined {
   return (context.trustedHostTool ? computerPermissionGrantGroup(toolName, args) || browserPermissionGrantGroup(toolName) : undefined)
     || SESSION_GRANT_GROUPS.get(toolName)
+}
+
+function hasSensitiveCommandEnv(envValue: unknown): boolean {
+  if (!envValue) return false
+  if (Array.isArray(envValue)) {
+    return envValue.some(entry => {
+      if (!entry || typeof entry !== 'object') return false
+      const name = typeof (entry as { name?: unknown }).name === 'string' ? (entry as { name: string }).name.trim() : ''
+      return Boolean(name && SENSITIVE_EXEC_ENV_PATTERN.test(name))
+    })
+  }
+  if (typeof envValue === 'object') {
+    return Object.keys(envValue as Record<string, unknown>).some(key => SENSITIVE_EXEC_ENV_PATTERN.test(key.trim()))
+  }
+  return false
 }
 
 function stableSerialize(value: unknown): string {

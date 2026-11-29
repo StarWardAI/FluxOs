@@ -1253,5 +1253,53 @@ describe('NodeToolExecutor webSearch', () => {
     }
   }))
 
+  it('rejects writing or deleting the workspace root directory itself and avoids creating .fluxagent in read-only mode', async () => withWorkspace(async ({ workspace }) => {
+    const roExecutor = new NodeToolExecutor(workspace, { capabilityProfile: 'read-only' })
+    expect(existsSync(join(workspace, '.fluxagent'))).toBe(false)
+    expect((await roExecutor.writeFile('a.txt', 'nope')).success).toBe(false)
+    expect(existsSync(join(workspace, '.fluxagent'))).toBe(false)
 
+    const executor = new NodeToolExecutor(workspace)
+    expect((await executor.writeFile('.', 'overwrite')).success).toBe(false)
+    expect((await executor.deleteFile('.')).success).toBe(false)
+  }))
+
+  it('supports case-only file renames without deleting the source file on case-insensitive filesystems', async () => withWorkspace(async ({ workspace }) => {
+    const executor = new NodeToolExecutor(workspace)
+    await executor.writeFile('sampleCase.ts', 'export const ok = true\n')
+    const moved = await executor.moveFile('sampleCase.ts', 'SampleCase.ts')
+    expect(moved.success, moved.error).toBe(true)
+    expect(readFileSync(join(workspace, 'SampleCase.ts'), 'utf-8')).toBe('export const ok = true\n')
+  }))
+
+  it('preserves multi-line SSE chunks larger than 1 MiB in streamMessage and scrubs privileged child env overrides', async () => withWorkspace(async ({ workspace }) => {
+    const linePayload = 'x'.repeat(20_000)
+    const manyLines = Array.from({ length: 60 }, (_, idx) => `data: {"i":${idx},"p":"${linePayload}"}\n`).join('')
+    expect(manyLines.length).toBeGreaterThan(1_048_576)
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(manyLines))
+          controller.close()
+        },
+      }),
+      { status: 200, headers: { 'content-type': 'text/event-stream' } },
+    ))
+
+    const executor = new NodeToolExecutor(workspace)
+    const received: string[] = []
+    const streamRes = await executor.streamMessage('https://example.test/v1/chat/completions', {}, '{}', line => received.push(line))
+    expect(streamRes.success, streamRes.error).toBe(true)
+    expect(received).toHaveLength(60)
+
+    const envRes = await executor.runProcess(
+      process.execPath,
+      ['-e', 'process.stdout.write(JSON.stringify({ electron: process.env.ELECTRON_RUN_AS_NODE ?? null, safe: process.env.SAFE_VAR ?? null }))'],
+      workspace,
+      { ELECTRON_RUN_AS_NODE: '1', SAFE_VAR: 'kept' },
+      5_000,
+    )
+    expect(envRes.success, envRes.error).toBe(true)
+    expect(JSON.parse(envRes.data!.stdout)).toEqual({ electron: null, safe: 'kept' })
+  }))
 })

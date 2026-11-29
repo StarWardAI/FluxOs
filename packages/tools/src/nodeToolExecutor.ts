@@ -130,11 +130,16 @@ export class NodeToolExecutor implements ToolExecutor {
   private readonly runtimeLogsRoot?: string
 
   constructor(private workspacePath: string, options: NodeToolExecutorOptions = {}) {
-    this.webResearchService = new WebResearchService({ sourceDirectory: join(options.runtimeLogsRoot || join(workspacePath, '.fluxagent'), 'web-sources', options.ownerSessionId ? createHash('sha256').update(options.ownerSessionId).digest('hex').slice(0, 32) : 'workspace') })
-    this.memoryService = new MemoryService(options.memoryRoot, options.globalMemoryRoot, options.memoryHistory, options.memoryWorkspaceId)
-    this.runtimeLogsRoot = options.runtimeLogsRoot ? resolveNativePath(options.runtimeLogsRoot) : undefined
     this.capabilityBoundary = new CapabilityBoundary(workspacePath, options.capabilityProfile)
     this.workspaceRoot = this.capabilityBoundary.workspaceRoot
+    this.runtimeLogsRoot = options.runtimeLogsRoot ? resolveNativePath(options.runtimeLogsRoot) : undefined
+    const webSourceDirectory = this.runtimeLogsRoot
+      ? join(this.runtimeLogsRoot, 'web-sources', options.ownerSessionId ? createHash('sha256').update(options.ownerSessionId).digest('hex').slice(0, 32) : 'workspace')
+      : options.capabilityProfile === 'read-only'
+        ? undefined
+        : join(this.workspaceRoot, '.fluxagent', 'web-sources', options.ownerSessionId ? createHash('sha256').update(options.ownerSessionId).digest('hex').slice(0, 32) : 'workspace')
+    this.webResearchService = new WebResearchService({ sourceDirectory: webSourceDirectory })
+    this.memoryService = new MemoryService(options.memoryRoot, options.globalMemoryRoot, options.memoryHistory, options.memoryWorkspaceId)
     this.runtimeTaskManager = options.runtimeTaskManager || new RuntimeTaskManager({
       defaultOwnerSessionId: options.ownerSessionId,
     })
@@ -232,6 +237,9 @@ export class NodeToolExecutor implements ToolExecutor {
     const outcome: { mutation: FileMutationState } = { mutation: 'not_committed' }
     try {
       let safePath = this.resolvePath(path, 'write')
+      if (safePath === this.workspaceRoot) {
+        return { success: false, mutation: 'not_committed', error: `Cannot write file onto workspace root directory: ${path}`, errorKind: 'validation' }
+      }
       const dir = dirname(safePath)
       if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
       safePath = this.resolvePath(safePath, 'write')
@@ -265,6 +273,9 @@ export class NodeToolExecutor implements ToolExecutor {
     let mutation: FileMutationState = 'not_committed'
     try {
       const safePath = this.resolvePath(path, 'write')
+      if (safePath === this.workspaceRoot) {
+        return { success: false, mutation, error: 'Cannot delete the workspace root directory', errorKind: 'validation' }
+      }
       return withFileLockSync(join(dirname(safePath), `.${basename(safePath)}.fluxagent-write.lock`), () => {
         if (!existsSync(safePath)) return { success: false, mutation, error: 'File not found' }
         const expectedHash = options?.expectedHash
@@ -287,11 +298,21 @@ export class NodeToolExecutor implements ToolExecutor {
   async moveFile(sourcePath: string, destinationPath: string, options?: { expectedHash?: string; expectedDestinationHash?: string }): Promise<Result<void>> {
     try {
       const safeSourcePath = this.resolvePath(sourcePath, 'write')
-      const safeDestinationPath = this.resolvePath(destinationPath, 'write')
-      const parent = dirname(safeDestinationPath)
+      const rawDestCheck = this.resolvePath(destinationPath, 'write')
+      if (safeSourcePath === this.workspaceRoot || rawDestCheck === this.workspaceRoot) {
+        return { success: false, error: 'Cannot move the workspace root directory' }
+      }
+      const parent = dirname(rawDestCheck)
       if (!existsSync(parent)) mkdirSync(parent, { recursive: true })
-      const locks = [safeSourcePath, safeDestinationPath].sort().map(target => join(dirname(target), `.${basename(target)}.fluxagent-write.lock`))
-      return withFileLockSync(locks[0]!, () => withFileLockSync(locks[1]!, () => {
+      // Preserve destination basename casing for case-only renames (e.g. foo.ts -> Foo.ts on macOS/Windows).
+      const canonicalParent = this.resolvePath(parent, 'write')
+      const requestedDestLeaf = basename(destinationPath.replace(/[\\/]+$/, ''))
+      const safeDestinationPath = requestedDestLeaf && requestedDestLeaf !== '.' && requestedDestLeaf !== '..'
+        ? join(canonicalParent, requestedDestLeaf)
+        : rawDestCheck
+      const sameUnderlyingFile = safeSourcePath === rawDestCheck
+      const locks = [...new Set([safeSourcePath, rawDestCheck])].sort().map(target => join(dirname(target), `.${basename(target)}.fluxagent-write.lock`))
+      const runMove = () => {
         if (!existsSync(safeSourcePath)) return { success: false, error: `File not found: ${sourcePath}` }
         if (statSync(safeSourcePath).isDirectory()) return { success: false, error: `Cannot move directory with moveFile: ${sourcePath}` }
         if (typeof options?.expectedHash === 'string') {
@@ -300,7 +321,7 @@ export class NodeToolExecutor implements ToolExecutor {
             return { success: false, error: `Move conflict: source changed since it was read: ${sourcePath}` }
           }
         }
-        if (existsSync(safeDestinationPath)) {
+        if (!sameUnderlyingFile && existsSync(safeDestinationPath)) {
           if (statSync(safeDestinationPath).isDirectory()) return { success: false, error: `Cannot overwrite directory: ${destinationPath}` }
           if (typeof options?.expectedDestinationHash === 'string') {
             const actualHash = hashText(readFileSync(safeDestinationPath, 'utf-8'))
@@ -311,7 +332,10 @@ export class NodeToolExecutor implements ToolExecutor {
         }
         renameSync(safeSourcePath, safeDestinationPath)
         return { success: true }
-      }))
+      }
+      return locks.length === 1
+        ? withFileLockSync(locks[0]!, runMove)
+        : withFileLockSync(locks[0]!, () => withFileLockSync(locks[1]!, runMove))
     } catch (e) {
       return { success: false, error: String(e) }
     }
@@ -767,6 +791,7 @@ export class NodeToolExecutor implements ToolExecutor {
         // Defer the action until the shared promise is published, including synchronous close.
         stop = Promise.resolve().then(async () => {
           termination = await this.terminateProcessTree(proc)
+          proc.stdout.resume(); proc.stderr.resume()
           if (!closed) {
             let timer: ReturnType<typeof setTimeout> | undefined
             await Promise.race([closedPromise, new Promise<void>(done => { timer = setTimeout(done, COMMAND_TERMINATION_GRACE_MS) })])
@@ -1255,8 +1280,13 @@ export class NodeToolExecutor implements ToolExecutor {
     session.stopPromise = Promise.resolve().then(async () => {
       session.stopRequested = true
       this.runtimeTaskManager.markStopping(session.runtimeTaskId)
-      session.terminationPromise = this.terminateProcessTree(session.proc)
-      session.termination = await session.terminationPromise
+      if (session.rootClosed && process.platform !== 'win32' && !session.terminationPromise) {
+        session.termination = { status: 'confirmed', scope: 'owned_group_and_observed_descendants', escalated: false }
+      } else {
+        session.terminationPromise ??= this.terminateProcessTree(session.proc)
+        session.termination = await session.terminationPromise
+      }
+      session.proc.stdout?.resume(); session.proc.stderr?.resume()
       const closed = await this.waitForTerminalClose(session, COMMAND_TERMINATION_GRACE_MS)
       if (session.termination.status !== 'confirmed' || !closed) {
         const error = session.termination.error || 'Terminal root/streams exit unconfirmed'
@@ -1604,12 +1634,6 @@ export class NodeToolExecutor implements ToolExecutor {
               request.refreshTimeout()
             }
             buffer += decoder.decode(value, { stream: true })
-            if (buffer.length > MAX_STREAM_BUFFER_CHARS) {
-              const lastNewline = buffer.lastIndexOf('\n')
-              buffer = lastNewline >= 0 && lastNewline <= MAX_STREAM_BUFFER_CHARS
-                ? buffer.slice(0, lastNewline + 1)
-                : ''
-            }
             const lines = buffer.split('\n')
             buffer = lines.pop() || ''
             for (const line of lines) {
@@ -1623,6 +1647,9 @@ export class NodeToolExecutor implements ToolExecutor {
                 }
                 recordDiagnostic(`${line}\n`)
               }
+            }
+            if (buffer.length > MAX_STREAM_BUFFER_CHARS) {
+              throw new Error(`SSE line exceeded ${MAX_STREAM_BUFFER_CHARS} characters without a newline`)
             }
           }
           if (buffer.trim()) {
@@ -1812,14 +1839,31 @@ export class NodeToolExecutor implements ToolExecutor {
 
   private buildChildEnvironment(overrides?: Record<string, string>): NodeJS.ProcessEnv {
     const sanitized: NodeJS.ProcessEnv = {}
-    for (const [key, value] of Object.entries(process.env)) {
-      if (value === undefined) continue
+    const canonicalKeys = new Map<string, string>()
+    const setEnv = (key: string, value: string | undefined, isOverride: boolean) => {
+      if (value === undefined) return
       const upper = key.toUpperCase()
-      if (NodeToolExecutor.SCRUBBED_CHILD_ENV_NAMES.has(upper)) continue
-      if (upper.startsWith('FLUXAGENT_ACCOUNT_') || upper.startsWith('FLUXAGENT_CLOUD_')) continue
+      if (upper === 'ELECTRON_RUN_AS_NODE') return
+      if (!isOverride) {
+        if (NodeToolExecutor.SCRUBBED_CHILD_ENV_NAMES.has(upper)) return
+        if (upper.startsWith('FLUXAGENT_ACCOUNT_') || upper.startsWith('FLUXAGENT_CLOUD_')) return
+      }
+      if (process.platform === 'win32') {
+        const existingKey = canonicalKeys.get(upper)
+        if (existingKey && existingKey !== key) delete sanitized[existingKey]
+        canonicalKeys.set(upper, key)
+      }
       sanitized[key] = value
     }
-    return { ...sanitized, ...overrides }
+    for (const [key, value] of Object.entries(process.env)) {
+      setEnv(key, value, false)
+    }
+    if (overrides) {
+      for (const [key, value] of Object.entries(overrides)) {
+        setEnv(key, value, true)
+      }
+    }
+    return sanitized
   }
 
   private delay(ms: number, signal?: AbortSignal): Promise<void> {

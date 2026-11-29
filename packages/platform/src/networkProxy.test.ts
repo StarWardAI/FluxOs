@@ -113,4 +113,31 @@ describe('network proxy resolution', () => {
     expect(result.httpProxy).toBeUndefined()
     expect(result.httpsProxy).toBeUndefined()
   })
+
+  it('honors wildcard NO_PROXY and unbracketed IPv6 NO_PROXY entries', async () => {
+    const original = getGlobalDispatcher()
+    vi.resetModules()
+    vi.stubEnv('FLUXAGENT_PROXY', 'http://127.0.0.1:7892')
+    vi.stubEnv('NO_PROXY', '*')
+    const network = await import('./networkProxy')
+    try {
+      network.configureNetworkProxy()
+      const direct = network.getPinnedNetworkDispatcher(new URL('https://public.test/'))
+      expect(direct).toBeInstanceOf(Agent)
+      await network.closeNetworkDispatcher()
+
+      vi.resetModules()
+      vi.stubEnv('FLUXAGENT_PROXY', 'http://127.0.0.1:7892')
+      vi.stubEnv('NO_PROXY', '2001:db8::1')
+      const networkIpv6 = await import('./networkProxy')
+      networkIpv6.configureNetworkProxy()
+      expect(networkIpv6.getPinnedNetworkDispatcher(new URL('http://[2001:db8::1]:8080/'))).toBeInstanceOf(Agent)
+      expect(networkIpv6.getPinnedNetworkDispatcher(new URL('http://[::1]:8080/'))).toBeInstanceOf(Agent)
+      await networkIpv6.closeNetworkDispatcher()
+    } finally {
+      setGlobalDispatcher(original)
+      vi.restoreAllMocks()
+      vi.unstubAllEnvs()
+    }
+  })
 })
