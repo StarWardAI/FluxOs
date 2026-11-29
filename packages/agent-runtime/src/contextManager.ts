@@ -470,11 +470,16 @@ export class ContextManager {
     const selectedGroups: typeof groups = []
     const desiredTailGroups = Math.min(groups.length, Math.max(1, Math.ceil(policyProfile.minTailTurns / 2)))
     const protectedTailGroups = Math.min(groups.length, 2)
+    const summaryReserve = (handoffContext || segments)
+      ? Math.min(Math.floor(inputBudget * 0.2), 4096)
+      : 0
 
     for (let index = groups.length - 1; index >= 0; index -= 1) {
       const group = groups[index]
       const mustKeep = selectedGroups.length < protectedTailGroups
-      const shouldKeepTail = selectedGroups.length < desiredTailGroups && group.tokens <= Math.floor(inputBudget * 0.35)
+      const shouldKeepTail = selectedGroups.length < desiredTailGroups
+        && group.tokens <= Math.floor(Math.max(1024, inputBudget - summaryReserve) * 0.35)
+        && remaining - group.tokens >= summaryReserve
       if (mustKeep || shouldKeepTail) {
         selectedGroups.push(group)
         remaining -= Math.min(group.tokens, remaining)
@@ -523,11 +528,12 @@ export class ContextManager {
     }
     for (const [index, summaryMessage] of summaryMessages.entries()) {
       const tokens = summaryCosts[index]!
-      if (tokens <= remaining) {
+      const isPrimaryHandoff = Boolean(handoffContext) && index === 0 && tokens <= Math.floor(inputBudget * 0.35)
+      if (tokens <= remaining || isPrimaryHandoff) {
         messages.push(summaryMessage)
         costs.push(tokens)
         totalTokens += tokens
-        remaining -= tokens
+        remaining = Math.max(0, remaining - tokens)
       }
     }
 
@@ -597,14 +603,45 @@ export class ContextManager {
   ): Promise<Array<Record<string, unknown>>> {
     const maxChars = Math.max(1_200, Math.floor(inputBudget * 2))
     for (let index = messages.length - 1; index >= 0 && totalTokens > inputBudget; index -= 1) {
-      const message = messages[index]
-      if (message.role !== 'tool' || typeof message.content !== 'string') continue
-      if (message.content.length <= maxChars) continue
-      const shortened = { ...message, content: `${message.content.slice(0, maxChars)}\n<truncated_for_active_context_window />` }
-      const [newCost] = await countContextMessageTokens([shortened], signal)
-      signal?.throwIfAborted()
-      messages[index] = shortened
-      totalTokens += newCost! - costs[index]!
+      const message = messages[index]!
+      if (message.role === 'tool' && typeof message.content === 'string') {
+        if (message.content.length <= maxChars) continue
+        const shortened = { ...message, content: `${message.content.slice(0, maxChars)}\n<truncated_for_active_context_window />` }
+        const [newCost] = await countContextMessageTokens([shortened], signal)
+        signal?.throwIfAborted()
+        messages[index] = shortened
+        totalTokens += newCost! - costs[index]!
+        costs[index] = newCost!
+        continue
+      }
+      if (message.role === 'user' && Array.isArray(message.content)) {
+        let changed = false
+        const nextBlocks = (message.content as Array<Record<string, unknown>>).map(block => {
+          if (!block || typeof block !== 'object' || block.type !== 'tool_result') return block
+          if (typeof block.content === 'string' && block.content.length > maxChars) {
+            changed = true
+            return { ...block, content: `${block.content.slice(0, maxChars)}\n<truncated_for_active_context_window />` }
+          }
+          if (Array.isArray(block.content)) {
+            const inner = (block.content as Array<Record<string, unknown>>).map(part => {
+              if (part && typeof part === 'object' && part.type === 'text' && typeof part.text === 'string' && part.text.length > maxChars) {
+                changed = true
+                return { ...part, text: `${part.text.slice(0, maxChars)}\n<truncated_for_active_context_window />` }
+              }
+              return part
+            })
+            return changed ? { ...block, content: inner } : block
+          }
+          return block
+        })
+        if (!changed) continue
+        const shortened = { ...message, content: nextBlocks }
+        const [newCost] = await countContextMessageTokens([shortened], signal)
+        signal?.throwIfAborted()
+        messages[index] = shortened
+        totalTokens += newCost! - costs[index]!
+        costs[index] = newCost!
+      }
     }
     return messages
   }

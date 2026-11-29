@@ -49,11 +49,13 @@ describe('portable paths', () => {
     const outside = root()
     writeFileSync(join(outside, 'secret.txt'), 'secret')
     symlinkSync(outside, join(workspace, 'escape'))
+    symlinkSync(join(outside, 'nonexistent.txt'), join(workspace, 'dangling-escape.txt'))
     const resolver = new WorkspacePathResolver({
       workspaceRoot: () => workspace,
       artifactPath: () => null,
       profileRoot: () => workspace,
     })
     expect(() => resolver.resolve({ scheme: 'workspace', workspaceId: 'workspace-1', relativePath: 'escape/secret.txt' })).toThrowError(expect.objectContaining({ code: 'PATH_ESCAPE' }))
+    expect(() => resolver.resolve({ scheme: 'workspace', workspaceId: 'workspace-1', relativePath: 'dangling-escape.txt' })).toThrowError(expect.objectContaining({ code: 'PATH_ESCAPE' }))
   })
 })

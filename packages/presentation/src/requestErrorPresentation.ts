@@ -1,9 +1,13 @@
 function sanitizeProviderMessage(value: string): string {
   return value
     .replace(/Bearer\s+[A-Za-z0-9._~+/-]+/gi, 'Bearer [已隐藏]')
-    .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, '[已隐藏]')
-    .replace(/(["']?(?:api[_-]?key|authorization|token)["']?\s*[:=]\s*["']?)[^\s,"'}]+/gi, '$1[已隐藏]')
-    .replace(/https?:\/\/[^\s—–]+/gi, '[上游地址]')
+    .replace(/\b(?:sk|ant)-[A-Za-z0-9_-]{8,}\b/g, '[已隐藏]')
+    .replace(/\bAIza[A-Za-z0-9_-]{20,}\b/g, '[已隐藏]')
+    .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,})\b/g, '[已隐藏]')
+    .replace(/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, '[已隐藏]')
+    .replace(/([?&](?:api[_-]?key|key|token|access_token|secret)=)[^&\s"']+/gi, '$1[已隐藏]')
+    .replace(/(["']?(?:api[_-]?key|authorization|token|secret)["']?\s*[:=]\s*["']?)[^\s,"'}]+/gi, '$1[已隐藏]')
+    .replace(/(?:https?|wss?):\/\/[^\s—–]+/gi, '[上游地址]')
     .replace(/[\u0000-\u001f\u007f]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()

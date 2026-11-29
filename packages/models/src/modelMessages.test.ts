@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   appendRuntimeContextToLatestUserMessage,
   normalizeAnthropicToolMessages,
+  normalizeOpenAIToolMessages,
 } from './modelMessages'
 
 describe('appendRuntimeContextToLatestUserMessage', () => {
@@ -84,6 +85,33 @@ describe('normalizeAnthropicToolMessages', () => {
     expect(messages[2]).toEqual({
       role: 'user',
       content: [{ type: 'tool_result', tool_use_id: 'tc1', content: 'first' }],
+    })
+  })
+})
+
+describe('normalizeOpenAIToolMessages', () => {
+  it('synthesizes unavailable tool outputs for unsettled assistant tool_calls and drops orphan tool messages', () => {
+    const messages = normalizeOpenAIToolMessages([
+      { role: 'system', content: 'system' },
+      { role: 'tool', tool_call_id: 'orphan', content: 'stale' },
+      {
+        role: 'assistant',
+        content: '',
+        tool_calls: [
+          { id: 'tc1', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.ts"}' } },
+          { id: 'tc2', type: 'function', function: { name: 'read_file', arguments: '{"path":"b.ts"}' } },
+        ],
+      },
+      { role: 'tool', tool_call_id: 'tc1', content: 'ok-a' },
+      { role: 'user', content: 'continue after crash' },
+    ])
+
+    expect(messages.map(m => m.role)).toEqual(['system', 'assistant', 'tool', 'tool', 'user'])
+    expect(messages[2]).toEqual({ role: 'tool', tool_call_id: 'tc1', content: 'ok-a' })
+    expect(messages[3]).toMatchObject({
+      role: 'tool',
+      tool_call_id: 'tc2',
+      content: expect.stringContaining('The tool result is unavailable'),
     })
   })
 })

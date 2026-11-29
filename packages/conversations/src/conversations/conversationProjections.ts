@@ -322,8 +322,24 @@ export function createConversationProjector(checkpoint?: ConversationProjectionC
           break
         }
         case 'context.compaction_committed': {
-          const item = itemById.get(`compaction-${event.payload.compactionId}`)
-          if (item?.kind === 'context_compaction') {
+          const itemId = event.payload.itemId || `compaction-${event.payload.compactionId}`
+          let item = itemById.get(`compaction-${event.payload.compactionId}`) ?? itemById.get(itemId)
+          if (!item) {
+            item = {
+              schemaVersion: 1,
+              id: itemId,
+              conversationId: event.conversationId,
+              runId: event.runId,
+              kind: 'context_compaction',
+              status: 'completed',
+              createdAt: event.at,
+              updatedAt: event.at,
+              payload: { sourceItemIds: [] },
+            }
+            itemById.set(item.id, item)
+            projection.items.push(item)
+          }
+          if (item.kind === 'context_compaction') {
             item.status = 'completed'
             item.updatedAt = event.at
             const summary = event.payload.checkpoint?.segment.summary ?? event.payload.summary

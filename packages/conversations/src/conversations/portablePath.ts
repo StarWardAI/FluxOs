@@ -1,4 +1,4 @@
-import { realpathSync, statSync } from 'node:fs'
+import { lstatSync, realpathSync, statSync } from 'node:fs'
 import { isAbsolute, relative, resolve, sep } from 'node:path'
 import type { PortablePathRef } from './conversationV2Types'
 
@@ -107,6 +107,19 @@ export class WorkspacePathResolver {
     if (!withinRoot(canonicalRoot, candidate)) throw new PortablePathError('PATH_ESCAPE', 'Resolved path escapes its root')
 
     try {
+      const linkStats = lstatSync(candidate)
+      if (linkStats.isSymbolicLink()) {
+        let canonicalCandidate: string
+        try {
+          canonicalCandidate = realpathSync(candidate)
+        } catch {
+          throw new PortablePathError('PATH_ESCAPE', 'Dangling symlink cannot be resolved safely')
+        }
+        if (!withinRoot(canonicalRoot, canonicalCandidate)) throw new PortablePathError('PATH_ESCAPE', 'Resolved symlink escapes its root')
+        const stats = statSync(canonicalCandidate)
+        if (!stats.isFile() && !stats.isDirectory()) throw new PortablePathError('PATH_UNAVAILABLE', 'Resolved path is not a file or directory')
+        return canonicalCandidate
+      }
       const stats = statSync(candidate)
       const canonicalCandidate = realpathSync(candidate)
       if (!withinRoot(canonicalRoot, canonicalCandidate)) throw new PortablePathError('PATH_ESCAPE', 'Resolved symlink escapes its root')
@@ -114,9 +127,36 @@ export class WorkspacePathResolver {
       return canonicalCandidate
     } catch (error) {
       if (error instanceof PortablePathError) throw error
-      const parent = realpathSync(resolve(candidate, '..'))
-      if (!withinRoot(canonicalRoot, parent)) throw new PortablePathError('PATH_ESCAPE', 'Resolved parent escapes its root')
-      return candidate
+      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        throw new PortablePathError('PATH_UNAVAILABLE', 'Resolved path is unavailable')
+      }
+      let cursor = resolve(candidate, '..')
+      while (true) {
+        try {
+          const parentLink = lstatSync(cursor)
+          if (parentLink.isSymbolicLink()) {
+            let resolvedParent: string
+            try {
+              resolvedParent = realpathSync(cursor)
+            } catch {
+              throw new PortablePathError('PATH_ESCAPE', 'Dangling parent symlink cannot be resolved safely')
+            }
+            if (!withinRoot(canonicalRoot, resolvedParent)) throw new PortablePathError('PATH_ESCAPE', 'Resolved parent escapes its root')
+            return resolve(resolvedParent, relative(cursor, candidate))
+          }
+          const parent = realpathSync(cursor)
+          if (!withinRoot(canonicalRoot, parent)) throw new PortablePathError('PATH_ESCAPE', 'Resolved parent escapes its root')
+          return resolve(parent, relative(cursor, candidate))
+        } catch (parentErr) {
+          if (parentErr instanceof PortablePathError) throw parentErr
+          if ((parentErr as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+            throw new PortablePathError('PATH_UNAVAILABLE', 'Resolved parent is unavailable')
+          }
+          const next = resolve(cursor, '..')
+          if (next === cursor) throw new PortablePathError('PATH_ESCAPE', 'Resolved parent escapes its root')
+          cursor = next
+        }
+      }
     }
   }
 }

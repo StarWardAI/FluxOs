@@ -20,9 +20,22 @@ export function contextCheckpoint(
   const endMessageId = turnId(raw.endMessageId)
   const segment = {
     ...raw, startMessageId, endMessageId,
-    coveredTurnIds: raw.coveredTurnIds?.map(turnId),
+    coveredTurnIds: (raw.coveredTurnIds ?? []).map(turnId),
     ...(raw.handoff ? {
-      handoff: { ...raw.handoff, startMessageId, endMessageId, coveredTurnIds: raw.handoff.coveredTurnIds.map(turnId) },
+      handoff: {
+        ...raw.handoff,
+        startMessageId,
+        endMessageId,
+        coveredTurnIds: (raw.handoff.coveredTurnIds ?? []).map(turnId),
+        facts: {
+          ...raw.handoff.facts,
+          ...(raw.handoff.facts.originalGoal
+            ? { originalGoal: { ...raw.handoff.facts.originalGoal, turnId: turnId(raw.handoff.facts.originalGoal.turnId) } }
+            : {}),
+          userRequirements: raw.handoff.facts.userRequirements.map(req => ({ ...req, turnId: turnId(req.turnId) })),
+          progress: raw.handoff.facts.progress.map(item => ({ ...item, turnId: turnId(item.turnId) })),
+        },
+      },
     } : {}),
   }
   return { segment, state: { ...state, id: normalizeConversationV2Id('compaction', state.id), startMessageId, endMessageId } }
@@ -39,15 +52,24 @@ export function restoreContextCheckpoints(turns: AgentTurn[], items: readonly Co
     const { segment, state } = item.payload.checkpoint
     const start = positions.get(segment.startMessageId)
     const end = positions.get(segment.endMessageId)
-    if (!segment.isValid || start === undefined || end === undefined || start < cursor || end < start) continue
+    if (!segment.isValid || start === undefined || end === undefined || end < start) continue
+    // Support both contiguous incremental segments (start === cursor) and cumulative segments
+    // that re-summarize from the beginning of the conversation (start <= cursor, end >= cursor).
+    const effectiveStart = start < cursor ? cursor : start
+    if (effectiveStart > end) continue
     // A rewrite can leave checkpoint metadata whose covered turns are gone.
     // Apply only a contiguous prefix and keep any system turns in the active request.
-    if (turns.slice(cursor, start).some(turn => turn.role !== 'system')) continue
-    const covered = turns.slice(start, end + 1).filter(turn => turn.role !== 'system')
-    const observedIds = new Set(segment.coveredTurnIds ?? [])
-    if (covered.some(turn => turn.role !== 'tool_result' && !observedIds.has(turn.id))) continue
+    if (turns.slice(cursor, effectiveStart).some(turn => turn.role !== 'system')) continue
+    const covered = turns.slice(effectiveStart, end + 1).filter(turn => turn.role !== 'system')
+    if (segment.coveredTurnIds && segment.coveredTurnIds.length > 0) {
+      const observedIds = new Set(segment.coveredTurnIds)
+      if (covered.some(turn => turn.role !== 'tool_result' && !observedIds.has(turn.id))) continue
+    }
+    if (start === 0 && contextSegments.length > 0 && start < cursor) {
+      contextSegments.length = 0
+    }
     contextSegments.push(segment)
-    contextReservoir.push({ id: state.id, startMessageId: segment.startMessageId, endMessageId: segment.endMessageId,
+    contextReservoir.push({ id: state.id, startMessageId: turns[effectiveStart]?.id ?? segment.startMessageId, endMessageId: segment.endMessageId,
       source: state.source, originalCharCount: segment.originalCharCount, createdAt: segment.createdAt, turns: covered })
     contextCompactionState = state
     cursor = end + 1

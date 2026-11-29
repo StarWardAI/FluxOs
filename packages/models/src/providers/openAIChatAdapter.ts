@@ -6,6 +6,7 @@ import { completeModelExchange } from './completion'
 import { prepareSummary, readSummary } from './summary'
 import { requestHeaders, openAITools, usesDefaultToolChoice, usesPromptCacheKey, reviseRejectedRequest } from './requestShared'
 import type { ModelProviderAdapter, ModelRequestInput, PreparedModelRequest } from './providerAdapter'
+import { normalizeOpenAIToolMessages } from '../modelMessages'
 import { withOpenRouterCacheControl, extractStructuredReasoningDelta } from './messageTransforms'
 import { OpenAIChatStreamParser } from './openAIChatStream'
 
@@ -15,9 +16,10 @@ function prepare(input: ModelRequestInput): PreparedModelRequest {
   const headers = requestHeaders(config, 'openai_chat', input.traceHeaders)
   const openaiTools = openAITools(input)
 
+  const pairedMessages = normalizeOpenAIToolMessages(messages)
   const requestMessages = config.provider === 'openrouter'
-    ? withOpenRouterCacheControl(messages)
-    : messages
+    ? withOpenRouterCacheControl(pairedMessages)
+    : pairedMessages
 
   const maxTokens = resolveRequestMaxTokens(
     settings.maxTokens || config.maxTokens,

@@ -25,6 +25,7 @@ export interface OpenAIChatStreamSnapshot {
   cacheMissTokens: number | null
   sawTerminalEvent: boolean
   interrupted: boolean
+  streamFailure: string
   receivedData: boolean
 }
 
@@ -49,6 +50,7 @@ export class OpenAIChatStreamParser {
   private cacheMissTokens: number | null = null
   private sawTerminalEvent = false
   private interrupted = false
+  private streamFailure = ''
   private receivedData = false
 
   constructor(private readonly callbacks: OpenAIChatStreamCallbacks) {}
@@ -73,7 +75,17 @@ export class OpenAIChatStreamParser {
       this.handleUsage(chunk.usage)
 
       const choice = chunk.choices?.[0]
-      if (!choice) return
+      if (!choice) {
+        if (chunk.error) {
+          this.streamFailure = typeof chunk.error === 'string' && chunk.error.trim()
+            ? chunk.error.trim()
+            : typeof chunk.error?.message === 'string' && chunk.error.message.trim()
+              ? chunk.error.message.trim()
+              : 'Chat stream returned an error payload'
+          this.interrupted = true
+        }
+        return
+      }
       if (choice.finish_reason !== undefined && choice.finish_reason !== null) {
         this.sawTerminalEvent = true
         this.interrupted = this.interrupted || isOutputLimitFinishReason(choice.finish_reason)
@@ -108,6 +120,7 @@ export class OpenAIChatStreamParser {
       cacheMissTokens: this.cacheMissTokens,
       sawTerminalEvent: this.sawTerminalEvent,
       interrupted: this.interrupted,
+      streamFailure: this.streamFailure,
       receivedData: this.receivedData,
     }
   }

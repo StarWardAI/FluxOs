@@ -1,4 +1,5 @@
 import { buildModelProtocolUrl, looksLikeResponsesPreferredModel, toResponsesInput, toResponsesTools } from '../modelProtocol'
+import { normalizeOpenAIToolMessages } from '../modelMessages'
 import { resolveNativeReasoningRequest } from '../modelRegistry'
 import { resolveRequestMaxTokens } from '../modelRequestBudget'
 import { setOpenAIPromptCacheLifetime, shouldOmitSamplingTemperature, supportsSamplingTemperature } from '../requestCompatibility'
@@ -23,7 +24,7 @@ function prepare(input: ModelRequestInput): PreparedModelRequest {
     .map(message => typeof message.content === 'string' ? message.content : '')
     .filter(Boolean)
     .join('\n\n')
-  const inputMessages = toResponsesInput(messages, customToolInputs)
+  const inputMessages = toResponsesInput(normalizeOpenAIToolMessages(messages), customToolInputs)
   const maxTokens = resolveRequestMaxTokens(
     settings.maxTokens || config.maxTokens,
     model?.maxOutputTokens ?? config.maxOutputTokens,

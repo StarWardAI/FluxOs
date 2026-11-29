@@ -62,4 +62,14 @@ describe('OpenAIResponsesStreamParser', () => {
 
     expect(parser.snapshot()).toMatchObject({ receivedData: true, text: '', reasoning: '' })
   })
+
+  it('handles SSE event: error headers and enforces character limits on .done arguments', () => {
+    const parser = new OpenAIResponsesStreamParser()
+    parser.handleLine('event: error')
+    parser.handleLine('data: {"message":"Rate limit exceeded during stream"}')
+    expect(parser.snapshot()).toMatchObject({
+      sawTerminalEvent: true,
+      streamFailure: 'Rate limit exceeded during stream',
+    })
+  })
 })

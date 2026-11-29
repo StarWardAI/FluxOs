@@ -207,9 +207,12 @@ export function inferComputerActionSafetyClass(
     const keys = Array.isArray(args.keys) ? args.keys.map(value => String(value).trim().toLowerCase()) : []
     const keySet = new Set(keys)
     const meta = keySet.has('meta') || keySet.has('command') || keySet.has('cmd')
+    const ctrl = keySet.has('ctrl') || keySet.has('control')
+    const alt = keySet.has('alt') || keySet.has('option')
     if (keySet.has('enter') || keySet.has('return')) candidates.push('external')
-    if (meta && keySet.has('v')) candidates.push('sensitive')
-    if (meta && ['q', 'w', 'delete', 'backspace'].some(key => keySet.has(key))) candidates.push('destructive')
+    if ((meta || ctrl) && keySet.has('v')) candidates.push('sensitive')
+    if ((meta || ctrl) && ['q', 'w', 'delete', 'backspace'].some(key => keySet.has(key))) candidates.push('destructive')
+    if (alt && keySet.has('f4')) candidates.push('destructive')
   }
 
   return candidates.reduce((highest, candidate) => (
@@ -365,22 +368,41 @@ function hasCredentialSignals(args: Record<string, unknown>): boolean {
 }
 
 function computerRiskDescriptor(args: Record<string, unknown>): string {
-  return [
-    'description',
-    'reason',
+  const parts: string[] = []
+  for (const key of [
     'app_name',
     'appName',
+    'target_app',
+    'targetApp',
+    'application_name',
+    'applicationName',
     'target_label',
     'targetLabel',
     'element_title',
     'elementTitle',
     'element_description',
     'elementDescription',
-  ]
-    .map(key => typeof args[key] === 'string' ? args[key] : '')
-    .filter(Boolean)
-    .join(' ')
-    .slice(0, 1_000)
+    'text',
+    'value',
+    'url',
+    'reason',
+    'description',
+  ]) {
+    const value = args[key]
+    if (typeof value === 'string' && value.trim()) parts.push(value.slice(0, 500))
+  }
+  for (const key of ['app', 'application', 'target']) {
+    const value = args[key]
+    if (typeof value === 'string' && value.trim()) {
+      parts.push(value.slice(0, 500))
+    } else if (isRecord(value)) {
+      for (const nestedKey of ['name', 'app_name', 'appName', 'label', 'title']) {
+        const nested = value[nestedKey]
+        if (typeof nested === 'string' && nested.trim()) parts.push(nested.slice(0, 500))
+      }
+    }
+  }
+  return parts.join(' ')
 }
 
 function approvalReason(

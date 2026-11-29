@@ -46,6 +46,7 @@ export class OpenAIResponsesStreamParser {
   private cacheReadTokens = 0
   private sawTerminalEvent = false
   private streamFailure = ''
+  private pendingSseEventType = ''
   private receivedData = false
   private readonly toolCallMap = new Map<string, OpenAIResponsesStreamToolCall>()
   private readonly toolCallAliases = new Map<string, string>()
@@ -59,14 +60,29 @@ export class OpenAIResponsesStreamParser {
 
   handleLine(line: string): void {
     this.receivedData = true
+    if (line.startsWith('event:')) {
+      this.pendingSseEventType = line.slice(6).trim()
+      return
+    }
     if (!line.startsWith('data:')) return
     const json = line.slice(5).trim()
-    if (!json || json === '[DONE]') return
+    if (!json || json === '[DONE]') {
+      this.pendingSseEventType = ''
+      return
+    }
 
     try {
       const event = JSON.parse(json) as Record<string, any>
+      if (!event.type && this.pendingSseEventType) event.type = this.pendingSseEventType
+      this.pendingSseEventType = ''
       this.handleEvent(event)
-    } catch {}
+    } catch {
+      if (this.pendingSseEventType === 'error') {
+        this.sawTerminalEvent = true
+        this.streamFailure = 'Responses stream returned a malformed error event'
+      }
+      this.pendingSseEventType = ''
+    }
   }
 
   snapshot(): OpenAIResponsesStreamSnapshot {
@@ -170,15 +186,27 @@ export class OpenAIResponsesStreamParser {
       this.toolCallMap.set(id, entry)
     }
     if (!entry) {
+      let initialArgs = typeof item.arguments === 'string' ? item.arguments : ''
+      if (initialArgs.length > MAX_STREAM_TOOL_ARGUMENT_CHARS) {
+        this.streamFailure = 'Responses tool arguments exceed the stream character limit'
+        initialArgs = initialArgs.slice(0, MAX_STREAM_TOOL_ARGUMENT_CHARS)
+      }
       entry = {
         id,
         name: typeof item.name === 'string' ? item.name : '',
-        argumentsJson: typeof item.arguments === 'string' ? item.arguments : '',
+        argumentsJson: initialArgs,
       }
       this.toolCallMap.set(id, entry)
     } else {
       if (typeof item.name === 'string' && item.name) entry.name = item.name
-      if (typeof item.arguments === 'string' && item.arguments) entry.argumentsJson = item.arguments
+      if (typeof item.arguments === 'string' && item.arguments) {
+        if (item.arguments.length > MAX_STREAM_TOOL_ARGUMENT_CHARS) {
+          this.streamFailure = 'Responses tool arguments exceed the stream character limit'
+          entry.argumentsJson = item.arguments.slice(0, MAX_STREAM_TOOL_ARGUMENT_CHARS)
+        } else {
+          entry.argumentsJson = item.arguments
+        }
+      }
     }
     if (item.type === 'custom_tool_call' || this.customInputs.has(id)) {
       const prior = this.customInputs.get(id)
@@ -205,7 +233,12 @@ export class OpenAIResponsesStreamParser {
         : (this.customInputs.get(entry.id)?.text || '') + (typeof event.delta === 'string' ? event.delta : '')
       this.setCustomInput(entry, text, complete)
     } else if (complete && typeof event.arguments === 'string') {
-      entry.argumentsJson = event.arguments
+      if (event.arguments.length > MAX_STREAM_TOOL_ARGUMENT_CHARS) {
+        this.streamFailure = 'Responses tool arguments exceed the stream character limit'
+        entry.argumentsJson = event.arguments.slice(0, MAX_STREAM_TOOL_ARGUMENT_CHARS)
+      } else {
+        entry.argumentsJson = event.arguments
+      }
     } else if (typeof event.delta === 'string') {
       entry.argumentsJson = appendBoundedString(entry.argumentsJson, event.delta, MAX_STREAM_TOOL_ARGUMENT_CHARS)
     }

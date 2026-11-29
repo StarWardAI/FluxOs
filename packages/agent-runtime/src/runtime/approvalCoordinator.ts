@@ -149,6 +149,13 @@ export class ApprovalCoordinator<Request extends ApprovalRequestIdentity, Decisi
       this.cancel(nextId, entry.cancelDecision)
       return
     }
-    this.present(entry.request, Math.max(0, this.pending.size - 1))
+    try {
+      this.present(entry.request, Math.max(0, this.pending.size - 1))
+    } catch (error) {
+      if (this.activeId === nextId && this.pending.has(nextId)) {
+        this.activeId = null
+      }
+      throw error
+    }
   }
 }

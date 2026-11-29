@@ -241,7 +241,20 @@ function parseHeader(value: unknown, encryptedFlag: boolean): ProfileArchiveCont
   if (header.containerVersion !== PROFILE_ARCHIVE_CONTAINER_VERSION || header.compression !== 'gzip' || header.encrypted !== encryptedFlag) {
     throw new Error('Archive header is unsupported')
   }
-  if (encryptedFlag && (header.kdf?.algorithm !== 'scrypt' || header.cipher?.algorithm !== 'aes-256-gcm')) throw new Error('Archive encryption is unsupported')
+  if (encryptedFlag) {
+    if (header.kdf?.algorithm !== 'scrypt' || header.cipher?.algorithm !== 'aes-256-gcm') {
+      throw new Error('Archive encryption is unsupported')
+    }
+    if (header.cipher.tagLength !== 16) {
+      throw new Error('Archive authentication tag length is invalid')
+    }
+    if (typeof header.cipher.nonce !== 'string' || Buffer.from(header.cipher.nonce, 'base64url').length !== 12) {
+      throw new Error('Archive cipher nonce is invalid')
+    }
+    if (typeof header.kdf.salt !== 'string' || Buffer.from(header.kdf.salt, 'base64url').length < 16) {
+      throw new Error('Archive KDF salt is invalid')
+    }
+  }
   if (!encryptedFlag && (header.kdf || header.cipher)) throw new Error('Unencrypted archive has encryption metadata')
   return header as ProfileArchiveContainerHeaderV1
 }

@@ -237,6 +237,10 @@ export class AnthropicStreamParser {
       }
     }
     if (!event.usage) return
+    if (!this.reportedInput && Number.isSafeInteger(event.usage.input_tokens) && event.usage.input_tokens >= 0) {
+      this.inputTokens = event.usage.input_tokens
+      this.reportedInput = true
+    }
     if (Number.isSafeInteger(event.usage.output_tokens) && event.usage.output_tokens >= 0) this.usage.output = this.outputTokens = event.usage.output_tokens
     if (typeof event.usage.cache_read_input_tokens === 'number') {
       this.usage.cached = this.cacheReadTokens = event.usage.cache_read_input_tokens

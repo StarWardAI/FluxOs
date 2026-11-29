@@ -53,8 +53,16 @@ export class ProfileLifecycleCoordinator {
     const profile = this.options.registry.setState(profileId, 'trashed')
     this.updateJournal(journal, 'registered')
     this.afterPhase(journal, 'registered')
-    mkdirSync(this.trashRoot, { recursive: true, mode: 0o700 })
-    renameSync(journal.sourcePath, journal.targetPath)
+    try {
+      mkdirSync(this.trashRoot, { recursive: true, mode: 0o700 })
+      renameSync(journal.sourcePath, journal.targetPath)
+    } catch (error) {
+      if (!(error instanceof SimulatedLifecycleInterruption) && existsSync(journal.sourcePath) && !existsSync(journal.targetPath)) {
+        this.options.registry.setState(profileId, journal.previousState)
+        this.finish(journal)
+      }
+      throw error
+    }
     this.updateJournal(journal, 'moved')
     this.afterPhase(journal, 'moved')
     rmSync(context.storage.deviceBoundRoot, { recursive: true, force: true })

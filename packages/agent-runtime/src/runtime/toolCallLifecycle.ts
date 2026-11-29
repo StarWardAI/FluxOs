@@ -12,6 +12,7 @@ export interface ToolCallLifecycleOptions {
   validate(toolCall: ToolCall, tool: AgentTool): ToolResult | undefined
   authorize(toolCall: ToolCall, signal?: AbortSignal): Promise<ToolResult | null>
   execute(toolCall: ToolCall, tool: AgentTool, signal?: AbortSignal): Promise<ToolResult>
+  getPolicySnapshot?(): string
   writeScope?(): ToolWriteScope
   operations?: ToolOperationPersistence
 }
@@ -48,6 +49,7 @@ export class ToolCallLifecycle {
 
       const validationError = this.options.validate(toolCall, tool)
       if (validationError) return validationError
+      const policyBeforeWait = this.options.getPolicySnapshot?.()
       const permissionError = await this.options.authorize(toolCall, signal)
       this.throwIfInterrupted(signal)
       if (permissionError) return permissionError
@@ -60,6 +62,11 @@ export class ToolCallLifecycle {
         output: 'Error: tool is no longer available after approval.', isError: true, errorKind: 'permission' }
       const revoked = this.options.validate(toolCall, currentTool)
       if (revoked) return revoked
+      if (policyBeforeWait !== undefined && this.options.getPolicySnapshot?.() !== policyBeforeWait) {
+        const reauthError = await this.options.authorize(toolCall, signal)
+        this.throwIfInterrupted(signal)
+        if (reauthError) return reauthError
+      }
 
       // Each caller must pass admission independently. Only physical reads share work.
       return ledger.execute(toolCall, async () => {

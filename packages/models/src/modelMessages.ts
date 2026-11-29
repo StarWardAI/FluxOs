@@ -108,6 +108,72 @@ export function normalizeAnthropicToolMessages(
   return normalized
 }
 
+export function normalizeOpenAIToolMessages(
+  messages: Array<Record<string, unknown>>,
+): Array<Record<string, unknown>> {
+  const normalized: Array<Record<string, unknown>> = []
+
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index]
+    const rawToolCalls = message.role === 'assistant' && Array.isArray(message.tool_calls)
+      ? message.tool_calls
+      : []
+    const toolCallIds = rawToolCalls
+      .filter((tc): tc is Record<string, unknown> => Boolean(tc && typeof tc === 'object'))
+      .map(tc => typeof tc.id === 'string' && tc.id ? tc.id : '')
+      .filter(Boolean)
+
+    if (toolCallIds.length === 0) {
+      if (message.role === 'tool') continue
+      normalized.push(message)
+      continue
+    }
+
+    normalized.push(message)
+    const expectedIds = new Set(toolCallIds)
+    const resultsById = new Map<string, Record<string, unknown>>()
+    const nonToolTrailing: Array<Record<string, unknown>> = []
+    let nextIndex = index + 1
+
+    while (nextIndex < messages.length) {
+      const candidate = messages[nextIndex]!
+      if (candidate.role === 'tool') {
+        const callId = typeof candidate.tool_call_id === 'string' ? candidate.tool_call_id : ''
+        if (expectedIds.has(callId) && !resultsById.has(callId)) {
+          resultsById.set(callId, candidate)
+        }
+        nextIndex += 1
+        continue
+      }
+      if (candidate.role === 'user' && Array.isArray(candidate.content) && resultsById.size > 0 && nextIndex + 1 < messages.length && messages[nextIndex + 1]?.role === 'tool') {
+        nonToolTrailing.push(candidate)
+        nextIndex += 1
+        continue
+      }
+      break
+    }
+
+    for (const callId of toolCallIds) {
+      normalized.push(resultsById.get(callId) ?? {
+        role: 'tool',
+        tool_call_id: callId,
+        content: formatToolResultForModel({
+          toolCallId: callId,
+          name: '',
+          output: UNAVAILABLE_TOOL_RESULT_TEXT,
+          isError: true,
+          errorKind: 'environment',
+          recovery: { effects: 'unknown', retry: 'after_inspection' },
+        }),
+      })
+    }
+    normalized.push(...nonToolTrailing)
+    index = nextIndex - 1
+  }
+
+  return normalized
+}
+
 export function appendRuntimeContextToLatestUserMessage(
   messages: Array<Record<string, unknown>>,
   text: string,

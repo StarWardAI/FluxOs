@@ -19,6 +19,7 @@ import type { ContextHandoff, ContextHandoffFacts, ContextReservoirEntry, Contex
 import type { ConversationJournalEntry, PersistedConversation } from '../conversations/types'
 import type { AnyConversationEvent } from '../events/index'
 import type { ModelSurfaceState } from '@fluxos/contracts/modelSurfaceTypes'
+import type { WorkActivity, WorkExecutionSnapshot, WorkRun } from '@fluxos/contracts/workExecutionTypes'
 
 export {
   COMPUTER_DETAIL_REDACTED,
@@ -121,11 +122,46 @@ export function redactComputerConversation(conversation: PersistedConversation):
     modelSurface: conversation.modelSurface
       ? redactComputerModelSurface(conversation.modelSurface)
       : undefined,
+    workExecution: conversation.workExecution
+      ? redactComputerWorkExecution(conversation.workExecution)
+      : undefined,
     canonicalEvents: conversation.canonicalEvents?.map(event => redactComputerCanonicalEvent(event)),
   }
 }
 
-function redactComputerCanonicalEvent(event: AnyConversationEvent): AnyConversationEvent {
+function isComputerWorkActivity(activity: WorkActivity): boolean {
+  const toolName = typeof activity.metadata?.toolName === 'string' ? activity.metadata.toolName.trim() : undefined
+  return activity.kind === 'computer' || Boolean(toolName && isBuiltInComputerTool(toolName))
+}
+
+function redactComputerWorkActivity(activity: WorkActivity): WorkActivity {
+  if (!isComputerWorkActivity(activity)) return activity
+  return {
+    ...activity,
+    detail: activity.detail ? COMPUTER_DETAIL_REDACTED : undefined,
+    result: activity.result !== undefined ? COMPUTER_RESULT_REDACTED : undefined,
+    error: activity.error !== undefined ? COMPUTER_ERROR_REDACTED : undefined,
+    metadata: activity.metadata?.toolName ? { toolName: activity.metadata.toolName } : undefined,
+  }
+}
+
+function redactComputerWorkRun(run: WorkRun): WorkRun {
+  const entries = Object.entries(run.activities)
+  if (!entries.some(([, activity]) => isComputerWorkActivity(activity))) return run
+  return {
+    ...run,
+    activities: Object.fromEntries(entries.map(([id, activity]) => [id, redactComputerWorkActivity(activity)])),
+  }
+}
+
+function redactComputerWorkExecution(snapshot: WorkExecutionSnapshot): WorkExecutionSnapshot {
+  return {
+    ...snapshot,
+    runs: snapshot.runs.map(redactComputerWorkRun),
+  }
+}
+
+export function redactComputerCanonicalEvent(event: AnyConversationEvent): AnyConversationEvent {
   switch (event.type) {
     case 'turn.started':
     case 'turn.completed':
@@ -133,10 +169,12 @@ function redactComputerCanonicalEvent(event: AnyConversationEvent): AnyConversat
         ...event,
         payload: { ...event.payload, turn: redactComputerTurn(event.payload.turn) },
       }
-    case 'tool.delta':
-      return isBuiltInComputerTool(event.payload.toolName) || event.payload.toolName === 'call_tool'
+    case 'tool.delta': {
+      const toolName = typeof event.payload.toolName === 'string' ? event.payload.toolName.trim() : event.payload.toolName
+      return isBuiltInComputerTool(toolName) || toolName === 'call_tool'
         ? { ...event, payload: { ...event.payload, partialJson: '{}' } }
         : event
+    }
     case 'tool.proposed':
       return {
         ...event,
@@ -147,6 +185,21 @@ function redactComputerCanonicalEvent(event: AnyConversationEvent): AnyConversat
         ...event,
         payload: { ...event.payload, toolResult: redactComputerToolResult(event.payload.toolResult) },
       }
+    case 'execution.updated':
+      return {
+        ...event,
+        payload: {
+          ...event.payload,
+          update: {
+            ...event.payload.update,
+            runs: event.payload.update.runs.map(redactComputerWorkRun),
+          },
+        },
+      }
+    case 'run.completed':
+      return event.payload.run
+        ? { ...event, payload: { ...event.payload, run: redactComputerWorkRun(event.payload.run) } }
+        : event
     default:
       return event
   }

@@ -17,7 +17,7 @@ function count(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 }
 
-function parseReport(stdout: string): Report | undefined {
+function parseReport(stdout: string): { report?: Report; multiple?: boolean } {
   const parse = (candidate: string) => {
     try {
       const value: unknown = JSON.parse(candidate)
@@ -26,15 +26,22 @@ function parseReport(stdout: string): Report | undefined {
     return undefined
   }
   const whole = parse(stdout)
-  if (whole) return whole
-  // Vitest writes the JSON report on its own line. Tests can emit before it.
-  let attempts = 0
+  if (whole) return { report: whole }
+  // Vitest writes the JSON report on its own line. Scan all candidate lines so
+  // chained runs (e.g. `vitest a ; vitest b`) cannot hide an earlier failed report.
+  const found: Report[] = []
+  let nonReportAttempts = 0
   for (const line of stdout.trimEnd().split(/\r?\n/).reverse()) {
     if (!line.startsWith('{') || !line.endsWith('}')) continue
     const value = parse(line)
-    if (value || ++attempts >= 8) return value
+    if (value) {
+      found.push(value)
+      if (found.length > 1) return { multiple: true }
+    } else if (++nonReportAttempts >= 16 && found.length > 0) {
+      break
+    }
   }
-  return undefined
+  return { report: found[0] }
 }
 
 export function verificationSources(before: Map<string, string | undefined>, after: Map<string, string | undefined>): Observation[] {
@@ -83,8 +90,11 @@ export function vitestVerification(
     return { runner, status: 'interrupted' }
   }
   if (process.state !== 'exited') return { runner, status: 'unconfirmed', reason: 'runner_error' }
-  const report = parseReport(stdout)
-  if (!report) return { runner, status: 'unconfirmed', reason: truncated ? 'truncated_report' : 'missing_report' }
+  if (truncated) return { runner, status: 'unconfirmed', reason: 'truncated_report' }
+  const parsedReport = parseReport(stdout)
+  if (parsedReport.multiple) return { runner, status: 'unconfirmed', reason: 'inconsistent_report' }
+  const report = parsedReport.report
+  if (!report) return { runner, status: 'unconfirmed', reason: 'missing_report' }
   const { numTotalTests: total, numPassedTests: passed, numFailedTests: failed,
     numFailedTestSuites: failedSuites, testResults, success } = report
   if (!count(total) || !count(passed) || !count(failed) || !count(failedSuites)

@@ -36,6 +36,15 @@ it('separates collection errors from test failures and excludes double teardown 
   const passedCall = teardown.replace('tests="1" failures="1"', 'tests="2" failures="0"')
     .replace(/^.*<failure[^\n]*\n/mu, '')
   expect(scan(passedCall, 1)).toMatchObject({ status: 'failed', counts: { total: 1, passed: 0, failed: 1 } })
+
+  const negLineAndBodyFailure = `<testsuites><testsuite tests="1" failures="1" errors="0" skipped="0">
+    <testcase name="test_generated" file="test_gen.py" line="-1"><failure>AssertionError: detailed traceback</failure></testcase>
+  </testsuite></testsuites>`
+  expect(scan(negLineAndBodyFailure, 1)).toMatchObject({
+    status: 'failed',
+    counts: { total: 1, failed: 1 },
+    failures: [{ path: 'test_gen.py', line: undefined, message: 'AssertionError: detailed traceback' }],
+  })
 })
 
 it('requires a complete, consistent report and an authoritative exit', () => {

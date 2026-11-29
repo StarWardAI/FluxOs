@@ -11,12 +11,15 @@ function computerResultMessage(result: Pick<ToolResult, 'isError'>): string {
   return result.isError ? COMPUTER_ERROR_REDACTED : COMPUTER_RESULT_REDACTED
 }
 
+function isComputerToolName(name: unknown): boolean {
+  return isBuiltInComputerTool(typeof name === 'string' ? name.trim() : name)
+}
+
 function invocationContainsComputerInput(invocation: ToolCall['modelInvocation']): boolean {
   if (!invocation) return false
   // Rejected target spellings can still contain private input; this normalization never authorizes execution.
-  const isComputerCandidate = (name: unknown): boolean => isBuiltInComputerTool(typeof name === 'string' ? name.trim() : name)
-  return isComputerCandidate(invocation.name)
-    || invocation.name === 'call_tool' && isComputerCandidate(invocation.arguments?.name)
+  return isComputerToolName(invocation.name)
+    || invocation.name === 'call_tool' && isComputerToolName(invocation.arguments?.name)
 }
 
 function isComputerToolCall(toolCall: ToolCall): boolean {
@@ -37,7 +40,7 @@ export function redactComputerToolCall(toolCall: ToolCall): ToolCall {
 }
 
 export function redactComputerToolResult(toolResult: ToolResult): ToolResult {
-  if (!isBuiltInComputerTool(toolResult.name)) return toolResult
+  if (!isComputerToolName(toolResult.name)) return toolResult
   return {
     toolCallId: toolResult.toolCallId,
     name: toolResult.name,
@@ -65,7 +68,7 @@ function persistedToolResultContent(results: ToolResult[]): string {
 export function turnContainsComputerActivity(turn: AgentTurn): boolean {
   return Boolean(
     turn.toolCalls?.some(isComputerToolCall)
-    || turn.toolResults?.some(toolResult => isBuiltInComputerTool(toolResult.name)),
+    || turn.toolResults?.some(toolResult => isComputerToolName(toolResult.name)),
   )
 }
 
@@ -141,7 +144,7 @@ function collectComputerSensitiveValues(turns: AgentTurn[]): { values: Set<strin
       }
     }
     for (const toolResult of turn.toolResults || []) {
-      if (!isBuiltInComputerTool(toolResult.name)) continue
+      if (!isComputerToolName(toolResult.name)) continue
       collectSensitiveValue(toolResult.output, values, seen)
       try {
         collectSensitiveValue(JSON.parse(toolResult.output), values, seen)
@@ -163,8 +166,8 @@ function redactSensitiveText(text: string, values: Set<string>): string {
 function segmentHasComputerActivity(segment: ContextSegment, computerTurns: AgentTurn[]): boolean {
   const facts = segment.handoff?.facts
   return computerTurns.length > 0 || Boolean(
-    facts?.commands.some(command => isBuiltInComputerTool(command.tool))
-    || facts?.errors.some(error => isBuiltInComputerTool(error.tool))
+    facts?.commands.some(command => isComputerToolName(command.tool))
+    || facts?.errors.some(error => isComputerToolName(error.tool))
     || segment.summary.includes('computer__')
     || segment.handoff?.modelSummary.includes('computer__'),
   )
@@ -173,24 +176,46 @@ function segmentHasComputerActivity(segment: ContextSegment, computerTurns: Agen
 function redactComputerHandoffFacts(facts: ContextHandoffFacts, sensitiveValues: Set<string>): ContextHandoffFacts {
   return {
     ...facts,
-    files: facts.files.map(file => ({ ...file, operations: [...file.operations] })),
+    originalGoal: facts.originalGoal
+      ? { ...facts.originalGoal, text: redactSensitiveText(facts.originalGoal.text, sensitiveValues) }
+      : undefined,
+    userRequirements: facts.userRequirements.map(req => ({
+      ...req,
+      text: redactSensitiveText(req.text, sensitiveValues),
+    })),
+    files: facts.files.map(file => ({
+      ...file,
+      path: redactSensitiveText(file.path, sensitiveValues),
+      operations: [...file.operations],
+    })),
     commands: facts.commands
-      .filter(command => !isBuiltInComputerTool(command.tool))
+      .filter(command => !isComputerToolName(command.tool))
       .map(command => ({
         ...command,
         command: redactSensitiveText(command.command, sensitiveValues),
         result: command.result ? redactSensitiveText(command.result, sensitiveValues) : undefined,
       })),
-    decisions: facts.decisions.map(decision => ({ ...decision })),
+    decisions: facts.decisions.map(decision => ({
+      ...decision,
+      question: redactSensitiveText(decision.question, sensitiveValues),
+      answer: redactSensitiveText(decision.answer, sensitiveValues),
+    })),
     errors: facts.errors
-      .filter(error => !isBuiltInComputerTool(error.tool))
-      .map(error => ({ ...error })),
+      .filter(error => !isComputerToolName(error.tool))
+      .map(error => ({
+        ...error,
+        summary: redactSensitiveText(error.summary, sensitiveValues),
+      })),
     progress: facts.progress.map(progress => ({
       ...progress,
       text: redactSensitiveText(progress.text, sensitiveValues),
     })),
     workspace: {
       ...facts.workspace,
+      path: facts.workspace.path ? redactSensitiveText(facts.workspace.path, sensitiveValues) : undefined,
+      gitStatus: facts.workspace.gitStatus ? redactSensitiveText(facts.workspace.gitStatus, sensitiveValues) : undefined,
+      memory: facts.workspace.memory ? redactSensitiveText(facts.workspace.memory, sensitiveValues) : undefined,
+      taskTree: facts.workspace.taskTree ? redactSensitiveText(facts.workspace.taskTree, sensitiveValues) : undefined,
       activeTask: facts.workspace.activeTask
         ? redactSensitiveText(facts.workspace.activeTask, sensitiveValues)
         : undefined,

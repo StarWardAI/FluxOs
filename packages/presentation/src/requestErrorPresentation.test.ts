@@ -22,6 +22,11 @@ describe('request error presentation', () => {
   it('keeps the actionable provider message while redacting credentials', () => {
     expect(presentRequestError('HTTP 400: bad request for sk-secretvalue123456'))
       .toBe('模型服务未能完成这次请求，请重试。\n上游返回：bad request for [已隐藏]')
+    const multiSecret = presentRequestError('HTTP 400: failed with AIzaSyA123456789012345678901234 and ghp_1234567890abcdef123456 at wss://user:pass@gateway.example/ws?api_key=leak123')
+    expect(multiSecret).not.toContain('AIzaSyA')
+    expect(multiSecret).not.toContain('ghp_1234')
+    expect(multiSecret).not.toContain('leak123')
+    expect(multiSecret).not.toContain('user:pass')
   })
 
   it('explains stream disconnections without exposing transport codes', () => {

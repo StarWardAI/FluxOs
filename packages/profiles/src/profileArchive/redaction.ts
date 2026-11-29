@@ -11,7 +11,7 @@ export interface ExportRedactionPolicy {
   allowSecrets: boolean
 }
 
-const SECRET_KEY_PATTERN = /(?:api[-_]?key|access[-_]?token|refresh[-_]?token|authorization|password|passwd|secret|cookie|private[-_]?key|client[-_]?secret|webhook[-_]?secret)/iu
+const SECRET_KEY_PATTERN = /(?:api[-_]?key|token|authorization|password|passwd|secret|cookie|private[-_]?key|client[-_]?secret|webhook[-_]?secret)/iu
 const DEVICE_KEY_PATTERN = /^(?:installationId|remoteIdentity|pairedDevices|grants|controlLeases|browserSession|terminalPid|windowBounds|debugPort)$/u
 const SECRET_VALUE_PATTERNS = [
   /"(?:api[-_]?key|access[-_]?token|refresh[-_]?token|authorization|password|passwd|secret|cookie|private[-_]?key|client[-_]?secret|webhook[-_]?secret)"\s*:\s*"(?:\\.|[^"\\])+"/giu,
@@ -82,6 +82,7 @@ export function redactExportValue(value: unknown, policy: ExportRedactionPolicy,
 
 export function containsForbiddenExportData(value: string): boolean {
   WINDOWS_PATH_PATTERN.lastIndex = 0
+  UNIX_HOME_PATH_PATTERN.lastIndex = 0
   return WINDOWS_PATH_PATTERN.test(value)
     || UNIX_HOME_PATH_PATTERN.test(value)
     || SECRET_VALUE_PATTERNS.some(pattern => {

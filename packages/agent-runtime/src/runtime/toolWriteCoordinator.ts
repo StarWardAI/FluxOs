@@ -31,9 +31,12 @@ function canonicalPath(path: string): string {
       // including not-yet-created leaves. False conflicts are safer than aliasing.
       return normalizePath(canonical)
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      const code = (error as NodeJS.ErrnoException)?.code
+      if (code !== 'ENOENT' && code !== 'ENOTDIR' && code !== 'ELOOP' && code !== 'EACCES' && code !== 'EPERM') {
+        return normalizePath(resolve(path))
+      }
       const parent = dirname(ancestor)
-      if (parent === ancestor) throw error
+      if (parent === ancestor) return normalizePath(resolve(path))
       missing.unshift(basename(ancestor))
       ancestor = parent
     }
@@ -131,8 +134,8 @@ export function acquireToolWrite(call: ToolCall, tool: AgentTool, scope: ToolWri
   const wanted = resources(call, tool, scope)
   if ([...owners.values()].some(held => wanted.some(left => held.some(right => overlaps(left, right))))) return undefined
   for (const command of listOwnedBackgroundCommands()) {
-    const workspace: Resource = { kind: 'path', path: normalizePath(command.workspace) }
-    const cwd: Resource = { kind: 'path', path: normalizePath(command.cwd) }
+    const workspace: Resource = { kind: 'path', path: canonicalPath(command.workspace) }
+    const cwd: Resource = { kind: 'path', path: canonicalPath(command.cwd) }
     if (wanted.some(resource => overlaps(resource, workspace) || overlaps(resource, cwd))) return undefined
   }
   const token = Symbol('tool-write')

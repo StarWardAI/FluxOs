@@ -2,6 +2,7 @@ import { isAbsolute, relative, resolve } from 'node:path'
 import type { ToolExecutor } from '@fluxos/contracts/toolExecutor'
 
 export function isWorkspaceRelativeFile(workspace: string, path: string): boolean {
+  if (!workspace || !path) return false
   const rel = relative(workspace, resolve(workspace, path))
   return Boolean(rel) && !isAbsolute(path) && !isAbsolute(rel) && !/^(?:[a-z]:|[\\/])/i.test(path)
     && !path.includes('\0') && rel !== '..' && !rel.startsWith('../') && !rel.startsWith('..\\')

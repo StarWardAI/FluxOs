@@ -16,10 +16,24 @@ export function prepareSummary(protocol: ModelProtocol, input: ModelSummaryInput
       body.input = [...((body.input as unknown[]) || []), ...toResponsesInput([{ role: 'user', content: prompt }])]
       body.max_output_tokens = maxTokens
       body.store = false
+      if (Array.isArray(body.tools) && body.tools.length > 0) body.tool_choice = 'none'
     } else {
       body.messages = [...((body.messages as unknown[]) || []), { role: 'user', content: prompt }]
-      if (protocol === 'anthropic_messages') body.max_tokens = maxTokens
-      else { setOpenAIChatMaxTokens(body, maxTokens, config.provider, config.defaultModel); delete body.stream_options }
+      if (protocol === 'anthropic_messages') {
+        body.max_tokens = maxTokens
+        if (body.thinking && typeof body.thinking === 'object') {
+          const thinking = body.thinking as Record<string, unknown>
+          if (maxTokens <= 1_024) {
+            delete body.thinking
+          } else if (typeof thinking.budget_tokens === 'number' && thinking.budget_tokens >= maxTokens) {
+            thinking.budget_tokens = maxTokens - 1
+          }
+        }
+      } else {
+        setOpenAIChatMaxTokens(body, maxTokens, config.provider, config.defaultModel)
+        delete body.stream_options
+        if (Array.isArray(body.tools) && body.tools.length > 0) body.tool_choice = 'none'
+      }
     }
     body.stream = false
   } else if (protocol === 'anthropic_messages') {

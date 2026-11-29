@@ -155,6 +155,7 @@ import {
 } from './contextCompactionBoundary'
 import { presentRequestError } from '@fluxos/presentation/requestErrorPresentation'
 import { normalizeBuiltInToolArguments } from '@fluxos/tools/toolArgumentNormalization'
+import { parseApplyPatch } from '@fluxos/tools/applyPatch'
 import { codeNavigationResult, contentSearchResult, fileSearchResult, formatCodeNavigation, formatRetrievalResult } from '@fluxos/tools/retrievalResults'
 import type { RetrievalResult, RetrievedResource } from '@fluxos/contracts/retrievalTypes'
 import { commandProcessOutcome, toolInvocationKey, toolRecovery, toolResultExecutionStatus, type CommandProcessOutcome, type ToolResultData } from '@fluxos/contracts/toolResultData'
@@ -623,6 +624,7 @@ export class AgentEngine {
       validate: (toolCall, tool) => this.validateToolCall(toolCall, tool),
       authorize: (toolCall, signal) => this.checkToolPermission(toolCall, signal),
       execute: (toolCall, tool, signal) => this.dispatchValidatedTool(toolCall, tool, signal),
+      getPolicySnapshot: () => this.permissions.getApprovalPolicy(),
       writeScope: () => ({ workspacePath: this.config.workspacePath, sessionId: this.session.id, memoryRoot: operationServices?.memoryRoot, globalMemoryRoot: operationServices?.globalMemoryRoot }),
       ...(operationServices ? { operations: {
         store: operationServices.store,
@@ -1341,7 +1343,7 @@ export class AgentEngine {
         reason: request.ui.detail,
         ui: request.ui,
       },
-    }, { cancelDecision: 'cancelled' })
+    }, { signal: this.abortController?.signal, cancelDecision: 'cancelled' })
   }
 
   getPendingInteractiveRequests(): { active: EngineInteractiveRequest | null; queued: EngineInteractiveRequest[]; pendingCount: number } {
@@ -1776,6 +1778,7 @@ export class AgentEngine {
 
         const automaticCheckpoint = this.triggeredWorkflowCheckpoint(assistantTurn.toolCalls, toolResults)
         if (automaticCheckpoint) {
+          if (runAbortController.signal.aborted) throw this.runControl.createStopInterruption()
           await this.presentAutomaticWorkflowCheckpoint(automaticCheckpoint, workRunId)
           continue
         }
@@ -2380,11 +2383,19 @@ Before retrying:
     const turnStrategy = this.turnStrategyPlanner.plan(this.session, this.config.mode)
     const currentUserTurn = [...this.session.turns].reverse().find(turn => turn.role === 'user' && !turn.metadata?.internal)
     const needsRuntimePreparation = typeof currentUserTurn?.metadata?.runtimeContext !== 'string'
-    if (needsRuntimePreparation) {
-      await Promise.all([
-        this.maybeRefreshWorkspaceMemory(),
-        this.refreshGitStatus(),
-      ])
+    try {
+      if (needsRuntimePreparation) {
+        await Promise.all([
+          this.maybeRefreshWorkspaceMemory(),
+          this.refreshGitStatus(),
+        ])
+        this.runControl.getOperationSignal()?.throwIfAborted()
+      }
+    } catch (prepError) {
+      if (this.runControl.isPauseInterruption(prepError)) {
+        return this.createPausedAssistantTurn('', '', activeModel, Date.now())
+      }
+      throw prepError
     }
     // Long-conversation persona drift reminder — empty string when below threshold.
     const voiceReminderContext: string | null = null
@@ -2431,14 +2442,23 @@ Before retrying:
       activeConfig.modelCapabilities?.supportedEndpoints,
     )
     const pendingCompactionFiles = this.contextCoordinator.pendingCompactionFiles
-    const preservedFilesContext = pendingCompactionFiles && await this.buildPreservedFilesContext(pendingCompactionFiles.files)
+    const operationSignal = this.runControl.getOperationSignal()
+    let preservedFilesContext: string | undefined
+    try {
+      preservedFilesContext = pendingCompactionFiles && await this.buildPreservedFilesContext(pendingCompactionFiles.files)
+      operationSignal?.throwIfAborted()
+    } catch (prepError) {
+      if (this.runControl.isPauseInterruption(prepError)) {
+        return this.createPausedAssistantTurn('', '', activeModel, startTime)
+      }
+      throw prepError
+    }
     const activatedSkills = [...this.activatedRunSkills.values()].map(skill => ({
       id: skill.id,
       content: buildActivatedSkillsContext([skill]),
     }))
     const requestSurfaceTurns = this.prepareModelSurfaceForRequest(activeConfig, activeModel, preservedFilesContext, activatedSkills)
     const messagesByProvider = new Map<'openai' | 'anthropic', Array<Record<string, unknown>>>()
-    const operationSignal = this.runControl.getOperationSignal()
     const messagesFor = async (provider: 'openai' | 'anthropic') => {
       operationSignal?.throwIfAborted()
       const cached = messagesByProvider.get(provider)
@@ -2515,7 +2535,8 @@ Before retrying:
           message: 'Provider reported context limit; compacting conversation and retrying once.',
           level: 'warning',
         })
-        await this.prepareContextWindow()
+        await this.runControl.runAcrossPause(() => this.prepareContextWindow(), this.abortController?.signal)
+        if (this.abortController?.signal.aborted) throw this.runControl.createStopInterruption()
         return await this.callModel()
       }
       this.emit({ type: 'error', error: errorMsg })
@@ -3325,6 +3346,15 @@ Before retrying:
 
   private extractToolCallPath(toolCall: ToolCall): string | undefined {
     const args = toolCall.arguments
+    if (toolCall.name === 'apply_patch' && typeof args.patch === 'string') {
+      try {
+        const ops = parseApplyPatch(args.patch)
+        if (ops.length > 0) {
+          const labels = ops.slice(0, 4).map(op => op.kind === 'update' && op.moveTo ? `${op.path} -> ${op.moveTo}` : op.path)
+          return ops.length > 4 ? `${labels.join(', ')} (+${ops.length - 4})` : labels.join(', ')
+        }
+      } catch {}
+    }
     return args.path as string | undefined
       || args.cwd as string | undefined
       || args.directory as string | undefined
@@ -3358,14 +3388,33 @@ Before retrying:
   }
 
   private validateToolCall(toolCall: ToolCall, tool: AgentTool): ToolResult | undefined {
+    if (Object.prototype.hasOwnProperty.call(toolCall.arguments, '__invalid_arguments_json__')) {
+      return {
+        toolCallId: toolCall.id,
+        name: toolCall.name,
+        output: 'Error: Tool call arguments JSON was malformed or truncated; inspect current state before retrying.',
+        isError: true,
+        errorKind: 'validation',
+      }
+    }
     if (toolCall.modelInvocation && this.disabledToolNames.has(toolCall.modelInvocation.name)) {
       return { toolCallId: toolCall.id, name: toolCall.name, output: 'Error: deferred invocation is disabled for this request.', isError: true, errorKind: 'permission' }
     }
     if (toolCall.name === 'call_tool') {
       return { toolCallId: toolCall.id, name: toolCall.name, output: 'Error: invalid deferred invocation; use a known tool name and arguments_json containing one JSON object. Nested discovery calls are not allowed.', isError: true, errorKind: 'validation' }
     }
-    const denied = (toolCall.modelInvocation ? this.permissions.getExplicitDeny(toolCall.modelInvocation.name, toolCall.modelInvocation.arguments) : undefined)
+    let denied = (toolCall.modelInvocation ? this.permissions.getExplicitDeny(toolCall.modelInvocation.name, toolCall.modelInvocation.arguments) : undefined)
       || this.permissions.getExplicitDeny(toolCall.name, toolCall.arguments)
+    if (!denied && toolCall.name === 'apply_patch' && typeof toolCall.arguments.patch === 'string') {
+      try {
+        for (const op of parseApplyPatch(toolCall.arguments.patch)) {
+          denied = this.permissions.getExplicitDeny('apply_patch', { ...toolCall.arguments, path: op.path })
+            || (op.kind === 'delete' ? this.permissions.getExplicitDeny('delete_file', { path: op.path }) : undefined)
+            || (op.kind === 'update' && op.moveTo ? this.permissions.getExplicitDeny('apply_patch', { ...toolCall.arguments, path: op.moveTo }) : undefined)
+          if (denied) break
+        }
+      } catch {}
+    }
     if (denied) return { toolCallId: toolCall.id, name: toolCall.name,
       output: `Error: Blocked by permission policy. ${denied.reason || 'Operation not permitted'}`, isError: true, errorKind: 'permission' }
     const workflowGuard = this.workflowBlockedToolMessage(toolCall)
@@ -3454,12 +3503,44 @@ Before retrying:
     return { ...result, output: `${output.slice(0, previewChars)}${truncationNotice}`, ...(storedSource ? { outputSource: storedSource } : {}) }
   }
 
+  private stripNullOptionalToolArguments(tool: AgentTool, args: Record<string, unknown>): Record<string, unknown> {
+    if (isMcpTool(tool.name)) return args
+    const stripBySchema = (value: unknown, schema: Record<string, unknown> | undefined): unknown => {
+      if (!value || typeof value !== 'object' || !schema) return value
+      if (Array.isArray(value)) {
+        const itemSchema = schema.items && typeof schema.items === 'object' ? schema.items as Record<string, unknown> : undefined
+        return itemSchema ? value.map(item => stripBySchema(item, itemSchema)) : value
+      }
+      const props = schema.properties && typeof schema.properties === 'object' ? schema.properties as Record<string, Record<string, unknown>> : undefined
+      if (!props) return value
+      const req = new Set(Array.isArray(schema.required) ? schema.required.filter((k): k is string => typeof k === 'string') : [])
+      const out: Record<string, unknown> = {}
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        if (v === null && !req.has(k)) continue
+        out[k] = props[k] ? stripBySchema(v, props[k]) : v
+      }
+      return out
+    }
+    const cleaned: Record<string, unknown> = { ...args }
+    for (const param of tool.parameters) {
+      if (!Object.prototype.hasOwnProperty.call(cleaned, param.name)) continue
+      const val = cleaned[param.name]
+      if (val === null && !param.required) {
+        delete cleaned[param.name]
+      } else if (param.schema && val && typeof val === 'object') {
+        cleaned[param.name] = stripBySchema(val, param.schema)
+      }
+    }
+    return cleaned
+  }
+
   private async dispatchValidatedTool(toolCall: ToolCall, _tool: AgentTool, operationSignal?: AbortSignal): Promise<ToolResult> {
     this.recordToolUsage(toolCall.name, toolCall.arguments)
 
+    const sanitizedArgs = this.stripNullOptionalToolArguments(_tool, toolCall.arguments)
     const executionArgs = toolCall.name === 'run_command'
-      ? { ...toolCall.arguments, approved: true }
-      : toolCall.arguments
+      ? { ...sanitizedArgs, approved: true }
+      : sanitizedArgs
     const dispatchResult = await this.dispatchTool(toolCall.name, executionArgs, toolCall.id, operationSignal)
     const output = typeof dispatchResult === 'string' ? dispatchResult : dispatchResult.output
     const attachments = typeof dispatchResult === 'string' ? undefined : dispatchResult.attachments
@@ -3539,7 +3620,30 @@ Before retrying:
     const permissionArgs = toolCall.name === 'run_command'
       ? { ...toolCall.arguments, approved: false }
       : toolCall.arguments
-    const result = this.permissions.check(toolCall.name, permissionArgs, context)
+    let result = this.permissions.check(toolCall.name, permissionArgs, context)
+    let patchHasDelete = false
+    if (toolCall.name === 'apply_patch' && typeof toolCall.arguments.patch === 'string') {
+      try {
+        for (const op of parseApplyPatch(toolCall.arguments.patch)) {
+          if (op.kind === 'delete') patchHasDelete = true
+          const pathChecks = [
+            this.permissions.check('apply_patch', { ...permissionArgs, path: op.path }, context),
+            ...(op.kind === 'delete' ? [this.permissions.check('delete_file', { path: op.path }, context)] : []),
+            ...(op.kind === 'update' && op.moveTo ? [this.permissions.check('apply_patch', { ...permissionArgs, path: op.moveTo }, context)] : []),
+          ]
+          for (const candidate of pathChecks) {
+            if (candidate.verdict === 'deny') {
+              result = candidate
+              break
+            }
+            if (candidate.verdict === 'ask' && result.verdict === 'allow') {
+              result = candidate
+            }
+          }
+          if (result.verdict === 'deny') break
+        }
+      } catch {}
+    }
 
     if (result.verdict === 'allow') return null
 
@@ -3555,7 +3659,9 @@ Before retrying:
 
     const command = typeof toolCall.arguments.command === 'string'
       ? toolCall.arguments.command
-      : undefined
+      : toolCall.name === 'write_terminal' && typeof toolCall.arguments.input === 'string'
+        ? toolCall.arguments.input
+        : undefined
     const semanticPermission = context.trustedHostTool ? describeSemanticToolPermission(toolCall.name, toolCall.arguments) : undefined
     const isComputerAction = context.trustedHostTool && isBuiltInComputerTool(toolCall.name)
     const response = await this.interactiveRequests.request({
@@ -3566,10 +3672,12 @@ Before retrying:
         requestId: toolCall.id,
         toolName: toolCall.name,
         path: this.extractToolCallPath(toolCall),
-        question: semanticPermission?.question || (command
-          ? `允许执行这个命令吗？`
-          : `允许执行 ${toolCall.name} 吗？`),
-        options: isComputerAction || computerApprovalLevel === 'always'
+        question: semanticPermission?.question || (toolCall.name === 'write_terminal'
+          ? '允许向终端发送这段输入吗？'
+          : command
+            ? `允许执行这个命令吗？`
+            : `允许执行 ${toolCall.name} 吗？`),
+        options: isComputerAction || computerApprovalLevel === 'always' || patchHasDelete
           ? ['allow-once', 'deny']
           : ['allow-once', 'allow-run', 'allow-session', 'deny'],
         reason: semanticPermission?.reason || result.reason || 'Operation requires approval',

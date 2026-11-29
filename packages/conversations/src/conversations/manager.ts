@@ -29,7 +29,7 @@ import { ConversationCatalog } from './conversationCatalog'
 import { ConversationJournalWriter, type ConversationJournalWriterStats, type JournalDurability } from './journalWriter'
 import { SessionRegistry } from '@fluxos/agent-runtime/runtime/sessionRegistry'
 import { writeConversationRecoveryBundle } from './recoveryExport'
-import { redactComputerAgentEvent, redactComputerConversation } from '../privacy/computerPrivacy'
+import { redactComputerAgentEvent, redactComputerContextSegments, redactComputerConversation } from '../privacy/computerPrivacy'
 import { ConversationInteractionStoreV2 } from './conversationInteractionStoreV2'
 import { ConversationRuntimeRepositoryV2, type CanonicalConversationContext } from './conversationRuntimeRepositoryV2'
 import { generatedConversationTitle, normalizeConversationTitleText } from '@fluxos/presentation/conversationTitle'
@@ -138,7 +138,12 @@ export class ConversationManager {
         persistContext(() => repository.recordModelSurfaceUpdate(this.currentId, id, update))
       })
       this.engine.setContextCompactionRecorder(commit => {
-        persistContext(() => repository.recordCompactionCheckpoint(this.currentId, commit))
+        const allTurns = [
+          ...this.engine.getFullConversationTurns(),
+          ...this.engine.getContextReservoir().flatMap(entry => entry.turns),
+        ]
+        const redactedSegment = redactComputerContextSegments([commit.segment], allTurns)[0] ?? commit.segment
+        persistContext(() => repository.recordCompactionCheckpoint(this.currentId, { ...commit, segment: redactedSegment }))
       })
     }
     this.conversationCatalog = new ConversationCatalog(getConversationsDir(this.conversationsRoot))

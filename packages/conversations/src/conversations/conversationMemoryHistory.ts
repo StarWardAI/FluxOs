@@ -77,6 +77,7 @@ class HistoryIndexWorker {
     const failed = (error: string) => {
       if (this.worker !== worker) return
       this.worker = undefined
+      void worker.terminate()
       this.receive?.({ error })
     }
     worker.on('message', (reply: HistoryWorkerReply) => {

@@ -87,8 +87,8 @@ export function hasCompleteToolPayloads(calls: Array<{ name: string; argumentsJs
   return calls.every(call => {
     if (!call.name.trim()) return false
     try {
-      JSON.parse(call.argumentsJson || '{}')
-      return true
+      const parsed: unknown = JSON.parse(call.argumentsJson || '{}')
+      return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
     } catch {
       return false
     }

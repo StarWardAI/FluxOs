@@ -36,6 +36,7 @@ export interface TaskFlowProjectionState {
   conversationId: string
   source: 'work'
   revision: number
+  generation?: number
   activeRunId?: string
   lastSeq: number
   nodes: Readonly<Record<string, TaskFlowNode>>
@@ -152,6 +153,7 @@ export function projectWorkProjection(projection: WorkProjectionSnapshot): TaskF
     conversationId: projection.sessionId,
     source: 'work',
     revision: projection.revision,
+    generation: projection.generation,
     activeRunId: projection.activeRunId,
     lastSeq: projection.lastSeq,
     nodes: Object.fromEntries(Object.entries(projection.nodes).map(([key, node]) => [key, taskNodeForWorkNode(node, projection.activeRunId)])),
@@ -168,6 +170,7 @@ export function applyTaskFlowWorkSnapshot(
   if (
     state?.source === 'work'
     && state.conversationId === projection.sessionId
+    && (state.generation ?? 0) === (projection.generation ?? 0)
     && state.revision === projection.revision
     && state.lastSeq === projection.lastSeq
   ) return state
@@ -367,9 +370,11 @@ export function applyTaskFlowEvent(
     revision: state.revision + 1,
     activeRunId: event.type === 'run.started'
       ? event.runId
-      : event.type === 'run.completed'
-        ? undefined
-        : state.activeRunId,
+      : event.type === 'turn.started' && event.runId && !state.activeRunId
+        ? event.runId
+        : event.type === 'run.completed' && (!event.runId || event.runId === state.activeRunId)
+          ? undefined
+          : state.activeRunId,
     lastSeq: event.seq,
     sequenceGaps,
   }

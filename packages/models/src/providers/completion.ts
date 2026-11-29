@@ -54,9 +54,24 @@ export function completeModelExchange(exchange: ModelExchange): ModelCompletion 
       completion.text = stripTextToolCallMarkup(completion.text, { stripIncomplete: true })
     }
   }
+  if (completion.interrupted && entries.length > 0 && !hasCompleteToolPayloads(entries)) {
+    entries = []
+  }
   completion.toolCalls = entries.map(entry => {
+    const raw = (entry.argumentsJson || '').trim()
     let args: Record<string, unknown> = {}
-    try { args = JSON.parse(entry.argumentsJson || '{}') } catch { /* Runtime schema validation owns dispatch. */ }
+    if (raw) {
+      try {
+        const parsed: unknown = JSON.parse(raw)
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          args = parsed as Record<string, unknown>
+        } else {
+          args = { __invalid_arguments_json__: raw.slice(0, 200) }
+        }
+      } catch {
+        args = { __invalid_arguments_json__: raw.slice(0, 200) }
+      }
+    }
     return { id: entry.id, name: entry.name, arguments: args }
   })
   if (!anthropic) {

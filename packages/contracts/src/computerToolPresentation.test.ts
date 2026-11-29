@@ -131,4 +131,17 @@ describe('computer tool product presentation', () => {
       approvalLevel: 'deny',
     })
   })
+
+  it('detects credential and destructive signals even after oversized descriptions and Ctrl/Alt shortcuts', () => {
+    const longPadding = 'routine benign context '.repeat(80)
+    expect(describeComputerPermission('computer__click', {
+      description: longPadding,
+      app_name: '1Password',
+      target_label: 'Master Password',
+    })?.approvalLevel).toBe('deny')
+    expect(describeComputerPermission('computer__press', {
+      keys: ['Ctrl', 'w'],
+      app_name: 'Editor',
+    })?.approvalLevel).toBe('always')
+  })
 })

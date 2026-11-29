@@ -18,6 +18,7 @@ import { stableConversationV2Id } from '@fluxos/conversations/conversations/conv
 import { containsForbiddenExportData } from './redaction'
 
 const MAX_JSON_BYTES = 32 * 1024 * 1024
+const MAX_TOTAL_JSON_BYTES = 256 * 1024 * 1024
 const MAX_JSON_DEPTH = 64
 const MAX_JSON_STRING = 1024 * 1024
 const MAX_JSON_ARRAY = 100_000
@@ -28,6 +29,16 @@ const UNC_PATH = /^\\\\/u
 const UNIX_ABSOLUTE_PATH = /^\/(?:Users|home|private|tmp|var)(?:\/|$)/u
 const SECRET_KEY = /(?:api[-_]?key|token|authorization|password|passwd|secret|cookie|private[-_]?key)/iu
 const ACTIVE_RUNTIME_KEY = /^(?:activeToolCalls|activeRun|activeRuns|approvalRequests|pendingApproval|pendingApprovals|queuedInputs|pendingSteering|steeringInputs|lease|nextRunAt|processId|pid|retryAt|retryTimer|runQueue)$/u
+
+function isSafeSingleSegment(value: unknown): value is string {
+  return typeof value === 'string'
+    && value.length > 0
+    && value.length <= 200
+    && !value.includes('\0')
+    && !/[\\/]/u.test(value)
+    && value !== '.'
+    && value !== '..'
+}
 
 export interface ScannedProfileArchive {
   header: ProfileArchiveContainerHeaderV1
@@ -144,6 +155,11 @@ function assertPortableConversationInteraction(value: unknown, conversationId: s
 }
 
 function validateComponentDocuments(manifest: ProfileArchiveManifestV1, documents: Map<string, unknown>, entryPaths: Set<string>): void {
+  for (const workspace of manifest.workspaces) {
+    if (!isSafeSingleSegment(workspace.id)) {
+      throw new ProfileArchiveError('ARCHIVE_COMPONENT_INVALID', '资料包包含非法 Workspace 标识符。', '请重新导出资料包。')
+    }
+  }
   const workspaceIds = new Set(manifest.workspaces.map(workspace => workspace.id))
   const componentIds = new Set(manifest.components.map(component => component.id))
   if (componentIds.has('artifacts.blobs') && !componentIds.has('artifacts.index')) {
@@ -261,6 +277,23 @@ function validateComponentDocuments(manifest: ProfileArchiveManifestV1, document
     }
   }
 
+  if (componentIds.has('artifacts.index')) {
+    const document = objectValue(documents.get('components/artifacts.index/index.json'), '成果索引')
+    for (const value of arrayValue(document.artifacts, '成果索引')) {
+      const artifact = objectValue(value, '成果索引')
+      if (artifact.workspaceId !== undefined && !workspaceIds.has(String(artifact.workspaceId))) {
+        throw new ProfileArchiveError('ARCHIVE_COMPONENT_INVALID', '成果索引引用了未知工作区。', '请重新导出资料包。')
+      }
+      if (artifact.id !== undefined && !isSafeSingleSegment(artifact.id)) {
+        throw new ProfileArchiveError('ARCHIVE_COMPONENT_INVALID', '成果索引包含非法 ID。', '请重新导出资料包。')
+      }
+      if (artifact.name !== undefined && !isSafeSingleSegment(artifact.name)) {
+        throw new ProfileArchiveError('ARCHIVE_COMPONENT_INVALID', '成果索引包含非法文件名。', '请重新导出资料包。')
+      }
+    }
+  }
+
+  const workspaceBlobComponents = new Set<ArchiveComponentId>(['attachments', 'runtime.transcripts', 'captures'])
   for (const id of ['attachments', 'runtime.transcripts', 'captures', 'skills.user', 'plugins.packages', 'plugins.storage'] as ArchiveComponentId[]) {
     if (!componentIds.has(id)) continue
     const indexPath = `components/${id}/index.json`
@@ -270,6 +303,16 @@ function validateComponentDocuments(manifest: ProfileArchiveManifestV1, document
       const reference = objectValue(value, id)
       if (typeof reference.digest !== 'string' || !entryPaths.has(`blobs/sha256/${reference.digest}`)) {
         throw new ProfileArchiveError('ARCHIVE_COMPONENT_INVALID', `${id} 包含缺失 Blob 引用。`, '请重新导出资料包。')
+      }
+      if (typeof reference.relativePath !== 'string' || !reference.relativePath.trim()) {
+        throw new ProfileArchiveError('ARCHIVE_COMPONENT_INVALID', `${id} 包含无效相对路径。`, '请重新导出资料包。')
+      }
+      if (workspaceBlobComponents.has(id)) {
+        if (typeof reference.workspaceId !== 'string' || !workspaceIds.has(reference.workspaceId)) {
+          throw new ProfileArchiveError('ARCHIVE_COMPONENT_INVALID', `${id} 引用了未知或非法工作区。`, '请重新导出资料包。')
+        }
+      } else if (reference.workspaceId !== undefined) {
+        throw new ProfileArchiveError('ARCHIVE_COMPONENT_INVALID', `${id} 不应携带工作区覆写。`, '请重新导出资料包。')
       }
     }
   }
@@ -310,11 +353,15 @@ export async function scanProfileArchive(input: {
   await verifyProfileArchive(input)
   const documents = new Map<string, unknown>()
   let manifest: ProfileArchiveManifestV1 | undefined
+  let totalJsonBytes = 0
   const result = await readProfileArchive({
     ...input,
     onEntry: async (entry, content) => {
       if (!entry.path.endsWith('.json')) return
-      if (entry.size > MAX_JSON_BYTES) throw new ProfileArchiveError('ARCHIVE_RESOURCE_LIMIT', `${entry.path} 超出 JSON 安全限制。`, '请减少内容后重新导出。')
+      if (entry.size > MAX_JSON_BYTES || totalJsonBytes + entry.size > MAX_TOTAL_JSON_BYTES) {
+        throw new ProfileArchiveError('ARCHIVE_RESOURCE_LIMIT', `${entry.path} 超出 JSON 安全限制。`, '请减少内容后重新导出。')
+      }
+      totalJsonBytes += entry.size
       const chunks: Buffer[] = []
       for await (const chunk of content) chunks.push(chunk)
       const bytes = Buffer.concat(chunks, entry.size)

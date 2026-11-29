@@ -64,4 +64,23 @@ done`
     expect(stripTextToolCallMarkup(text)).toBe('DSML 状态已经更新。')
     expect(parseTextToolCalls('普通 DSML 说明。').containsToolMarkup).toBe(false)
   })
+
+  it('preserves string="true" JSON-like text, blocks prototype pollution, supports ASCII DSML, and strips nested hidden tags', () => {
+    const parsed = parseTextToolCalls(`<invoke name="write_file">
+<parameter name="content" string="true">{"raw":true}</parameter>
+<parameter name="__proto__">{"polluted":true}</parameter>
+</invoke>
+<||DSML||invoke name="read_file">
+<||DSML||parameter name="path">src/index.ts</||DSML||parameter>
+</||DSML||invoke>`)
+
+    expect(parsed.toolCalls).toHaveLength(2)
+    expect(parsed.toolCalls[0]?.id).not.toBe(parsed.toolCalls[1]?.id)
+    expect(parsed.toolCalls[0]?.arguments).toEqual({ content: '{"raw":true}' })
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined()
+    expect(parsed.toolCalls[1]).toMatchObject({ name: 'read_file', arguments: { path: 'src/index.ts' } })
+
+    const nested = 'before <ru<runtime_context>inner</runtime_context>ntime_context>leaked</runtime_context> after'
+    expect(stripTextToolCallMarkup(nested)).toBe('before  after')
+  })
 })

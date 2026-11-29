@@ -82,4 +82,15 @@ describe('OpenAIChatStreamParser', () => {
 
     expect(parser.snapshot()).toMatchObject({ receivedData: true, text: '', reasoning: '' })
   })
+
+  it('captures mid-stream SSE error payloads as streamFailure', () => {
+    const { parser } = createParser()
+
+    parser.handleLine(`data: ${JSON.stringify({ error: { message: 'Upstream gateway timeout mid-stream' } })}`)
+
+    expect(parser.snapshot()).toMatchObject({
+      streamFailure: 'Upstream gateway timeout mid-stream',
+      interrupted: true,
+    })
+  })
 })

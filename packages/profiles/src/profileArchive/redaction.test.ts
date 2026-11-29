@@ -29,9 +29,13 @@ describe('profile archive redaction', () => {
     const redacted = redactExportValue({
       provider: 'custom',
       apiKey: 'sk-abcdefghijklmnop',
+      GITHUB_TOKEN: 'ghp_secretTokenValue123456',
       nested: { authorization: 'Bearer abcdefghijklmnop', installationId: 'device-1', note: 'safe' },
     }, policy)
-    expect(redacted).toEqual({ provider: 'custom', apiKey: '', nested: { authorization: '', note: 'safe' } })
+    expect(redacted).toEqual({ provider: 'custom', apiKey: '', GITHUB_TOKEN: '', nested: { authorization: '', note: 'safe' } })
     expect(containsForbiddenExportData(JSON.stringify(redacted))).toBe(false)
+    // Repeated checks with global regexes must remain stateless
+    expect(containsForbiddenExportData('/Users/alice/secret')).toBe(true)
+    expect(containsForbiddenExportData('/Users/alice/secret')).toBe(true)
   })
 })

@@ -60,6 +60,10 @@ describe('Vitest verification', () => {
     expect(vitestVerification(fixture('passed'), { state: 'timed_out', exitCode: null }, false, displayPath).status).toBe('interrupted')
     expect(vitestVerification(fixture('passed'), { state: 'exited', exitCode: 1 }, false, displayPath))
       .toMatchObject({ status: 'unconfirmed', reason: 'runner_error' })
+    expect(vitestVerification(fixture('passed'), outcome, true, displayPath))
+      .toMatchObject({ status: 'unconfirmed', reason: 'truncated_report' })
+    expect(vitestVerification(`${fixture('failed')}\n${fixture('passed')}`, outcome, false, displayPath))
+      .toMatchObject({ status: 'unconfirmed', reason: 'inconsistent_report' })
   })
 })
 

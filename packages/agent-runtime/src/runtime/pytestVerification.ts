@@ -11,6 +11,12 @@ function reportCount(value: string | undefined): number {
   return Number(value)
 }
 
+function reportLine(value: string | undefined): number | undefined {
+  if (value === undefined) return undefined
+  if (!/^-?\d+$/u.test(value) || !Number.isSafeInteger(Number(value))) throw new Error('Invalid pytest report line')
+  const parsed = Number(value)
+  return parsed < 0 ? undefined : parsed
+}
 function parseReport(xml: string) {
   const parser = new SaxesParser()
   const stack: string[] = []
@@ -29,7 +35,7 @@ function parseReport(xml: string) {
         errors: reportCount(attributes.errors), skipped: reportCount(attributes.skipped) }
     } else if (name === 'testcase' && parent === 'testsuite' && suite) {
       if (!attributes.name) throw new Error('Missing pytest test name')
-      const location = attributes.line === undefined ? undefined : reportCount(attributes.line)
+      const location = reportLine(attributes.line)
       current = {
         key: JSON.stringify([attributes.file, attributes.classname, attributes.name, location]),
         name: attributes.name,
@@ -45,7 +51,10 @@ function parseReport(xml: string) {
     stack.push(name)
   })
   const captureDetail = (text: string) => {
-    if (current?.outcome === 'error' && stack.at(-1) === 'error') current.detail = ((current.detail ?? '') + text).slice(0, 600)
+    const top = stack.at(-1)
+    if (current && (current.outcome === 'error' && top === 'error' || current.outcome === 'failure' && top === 'failure')) {
+      current.detail = ((current.detail ?? '') + text).slice(0, 600)
+    }
   }
   parser.on('text', captureDetail)
   parser.on('cdata', captureDetail)
@@ -96,16 +105,26 @@ export function pytestVerification(
       const collection = current.outcome === 'error' && current.message === 'collection failure'
       const teardown = current.outcome === 'error' && current.message?.startsWith('failed on teardown')
       const previous = cases[index - 1]
-      const paired = teardown && previous?.outcome === 'failure' && previous.key === current.key
+      const pairedFailure = teardown && previous?.outcome === 'failure' && previous.key === current.key
+      const pairedPassed = teardown && previous?.outcome === 'passed' && previous.key === current.key
       if (current.outcome === 'failure') reportFailures++
       else reportErrors++
       if (teardown) teardownErrors++
-      if (paired) pairedTeardowns++
-      else if (collection) collectionFailures.add(path || current.key)
-      else counts.failed++
+      if (pairedFailure) {
+        pairedTeardowns++
+      } else if (pairedPassed) {
+        pairedTeardowns++
+        counts.passed = Math.max(0, counts.passed - 1)
+        counts.failed++
+      } else if (collection) {
+        collectionFailures.add(path || current.key)
+      } else {
+        counts.failed++
+      }
       if (failures.length < 4) {
-        const message = current.detail?.trim()
-          ? [current.message, current.detail.trim()].filter(Boolean).join('\n').slice(0, 600) : current.message
+        const message = current.outcome === 'error' && current.detail?.trim()
+          ? [current.message, current.detail.trim()].filter(Boolean).join('\n').slice(0, 600)
+          : current.message || current.detail?.trim()
         failures.push({ path, line: current.line, name: current.name.slice(0, 240), message })
       }
     }

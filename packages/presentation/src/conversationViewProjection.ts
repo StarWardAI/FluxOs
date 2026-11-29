@@ -75,7 +75,12 @@ function completedExecution(execution: WorkExecutionSnapshot, event: Extract<Any
 export function applyConversationViewEvent(current: ConversationViewState, event: AnyConversationEvent): ConversationViewState {
   const { flow } = current
   if ((event.generation ?? 0) !== (current.generation ?? 0)) return current
-  if (event.conversationId !== flow.conversationId || event.threadId !== flow.conversationId || event.seq <= flow.lastSeq) return current
+  if (event.conversationId !== flow.conversationId || event.threadId !== flow.conversationId) return current
+  if (event.type === 'conversation.activated' && event.seq <= flow.lastSeq) {
+    if (event.seq !== 1) return current
+    return { ...current, flow: applyTaskFlowEvent(flow, event) }
+  }
+  if (event.seq <= flow.lastSeq) return current
   // Never apply a completion ahead of missing text/tool events. The consumer
   // requests a snapshot at this boundary and resumes from its sequence cursor.
   if (event.seq !== flow.lastSeq + 1) return current

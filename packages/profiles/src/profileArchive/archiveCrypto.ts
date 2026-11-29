@@ -51,7 +51,9 @@ export async function deriveArchiveKey(password: Uint8Array, header: ProfileArch
   if (cost !== SCRYPT_COST || blockSize !== SCRYPT_BLOCK_SIZE || parallelization !== SCRYPT_PARALLELIZATION || keyLength !== KEY_LENGTH) {
     throw new Error('Unsupported archive KDF parameters')
   }
-  return scryptKey(password, Buffer.from(header.kdf.salt, 'base64url'), keyLength, {
+  const salt = Buffer.from(header.kdf.salt, 'base64url')
+  if (salt.length < 16) throw new Error('Invalid archive KDF salt length')
+  return scryptKey(password, salt, keyLength, {
     N: cost,
     r: blockSize,
     p: parallelization,
@@ -60,15 +62,19 @@ export async function deriveArchiveKey(password: Uint8Array, header: ProfileArch
 }
 
 export function createArchiveCipher(key: Buffer, header: ProfileArchiveContainerHeaderV1, aad: Uint8Array) {
-  if (!header.cipher) throw new Error('Archive cipher metadata is missing')
-  const cipher = createCipheriv('aes-256-gcm', key, Buffer.from(header.cipher.nonce, 'base64url'), { authTagLength: header.cipher.tagLength })
+  if (!header.cipher || header.cipher.tagLength !== 16) throw new Error('Archive cipher metadata is invalid')
+  const nonce = Buffer.from(header.cipher.nonce, 'base64url')
+  if (nonce.length !== 12) throw new Error('Archive cipher nonce is invalid')
+  const cipher = createCipheriv('aes-256-gcm', key, nonce, { authTagLength: 16 })
   cipher.setAAD(aad)
   return cipher
 }
 
 export function createArchiveDecipher(key: Buffer, header: ProfileArchiveContainerHeaderV1, aad: Uint8Array, tag: Uint8Array) {
-  if (!header.cipher) throw new Error('Archive cipher metadata is missing')
-  const decipher = createDecipheriv('aes-256-gcm', key, Buffer.from(header.cipher.nonce, 'base64url'), { authTagLength: header.cipher.tagLength })
+  if (!header.cipher || header.cipher.tagLength !== 16 || tag.length !== 16) throw new Error('Archive cipher metadata is invalid')
+  const nonce = Buffer.from(header.cipher.nonce, 'base64url')
+  if (nonce.length !== 12) throw new Error('Archive cipher nonce is invalid')
+  const decipher = createDecipheriv('aes-256-gcm', key, nonce, { authTagLength: 16 })
   decipher.setAAD(aad)
   decipher.setAuthTag(tag)
   return decipher

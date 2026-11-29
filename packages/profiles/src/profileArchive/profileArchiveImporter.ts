@@ -81,9 +81,25 @@ function unassociatedWorkspaceId(scan: ScannedProfileArchive): string | undefine
   return scan.preview.workspaces.some(workspace => workspace.id === id) ? id : undefined
 }
 
+const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
+function assertSafePathSegment(value: string, label: string): string {
+  if (!value || value.length > 200 || value.includes('\0') || /[\\/]/u.test(value) || value === '.' || value === '..') {
+    throw new ProfileArchiveError('ARCHIVE_UNSAFE_ENTRY', `导入 ${label} 包含非法路径片段。`, '请勿导入该文件。')
+  }
+  return value
+}
+
+function assignSafeProperties(target: Record<string, unknown>, source: Record<string, unknown>): void {
+  for (const [key, value] of Object.entries(source)) {
+    if (FORBIDDEN_OBJECT_KEYS.has(key)) continue
+    target[key] = value
+  }
+}
+
 function importedWorkspaceId(value: unknown, fallback: string | undefined): string {
-  if (typeof value === 'string' && value) return value
-  if (fallback) return fallback
+  if (typeof value === 'string' && value) return assertSafePathSegment(value, 'Workspace ID')
+  if (fallback) return assertSafePathSegment(fallback, 'Workspace ID')
   throw new ProfileArchiveError('ARCHIVE_COMPONENT_INVALID', '导入内容缺少可恢复的 Workspace 身份。', '请从来源设备重新导出资料包。')
 }
 
@@ -212,14 +228,16 @@ function selectedDocument(scan: ScannedProfileArchive, _incomingRoot: string, pa
 
 async function applyProfilePreferences(scan: ScannedProfileArchive, incomingRoot: string, layout: ProfileStorageLayout, payloadRoot: string, config: Record<string, unknown>): Promise<void> {
   const document = await selectedDocument(scan, incomingRoot, 'components/profile.preferences/preferences.json')
-  const behavior = document.behavior && typeof document.behavior === 'object' ? document.behavior as Record<string, unknown> : {}
-  Object.assign(config, behavior)
+  const behavior = document.behavior && typeof document.behavior === 'object' && !Array.isArray(document.behavior) ? document.behavior as Record<string, unknown> : {}
+  assignSafeProperties(config, behavior)
   await writeProfileFile(layout, payloadRoot, layout.personaPath, document.persona ?? {})
 }
 
 async function applyModelConfigurations(scan: ScannedProfileArchive, incomingRoot: string, config: Record<string, unknown>): Promise<void> {
   const document = await selectedDocument(scan, incomingRoot, 'components/model.configurations/configurations.json')
-  if (document.config && typeof document.config === 'object' && !Array.isArray(document.config)) Object.assign(config, document.config)
+  if (document.config && typeof document.config === 'object' && !Array.isArray(document.config)) {
+    assignSafeProperties(config, document.config as Record<string, unknown>)
+  }
 }
 
 async function applyConversations(scan: ScannedProfileArchive, incomingRoot: string, layout: ProfileStorageLayout, payloadRoot: string): Promise<number> {
@@ -290,10 +308,11 @@ async function applyMemories(scan: ScannedProfileArchive, incomingRoot: string, 
   const document = await selectedDocument(scan, incomingRoot, 'components/memories/index.json')
   for (const value of Array.isArray(document.items) ? document.items : []) {
     const memory = value as Record<string, unknown>
-    const workspaceId = String(memory.workspaceId)
     const relativePath = normalizeArchivePath(String(memory.relativePath))
-    const memoryRoot = memory.scope === 'global' ? layout.globalMemoryRoot : join(layout.workspaceOverlaysRoot, workspaceId, 'memory')
-    const finalPath = join(memoryRoot, ...relativePath.split('/'))
+    const memoryRoot = memory.scope === 'global'
+      ? layout.globalMemoryRoot
+      : join(layout.workspaceOverlaysRoot, assertSafePathSegment(String(memory.workspaceId), 'Memory Workspace ID'), 'memory')
+    const finalPath = contained(memoryRoot, join(memoryRoot, ...relativePath.split('/')))
     const targetPath = stagePath(layout, payloadRoot, finalPath)
     await mkdir(dirname(targetPath), { recursive: true, mode: 0o700 })
     await writeFile(targetPath, String(memory.content), { mode: 0o600, flag: 'wx' })
@@ -303,13 +322,18 @@ async function applyMemories(scan: ScannedProfileArchive, incomingRoot: string, 
 async function applyBlobIndex(input: { scan: ScannedProfileArchive; incomingRoot: string; layout: ProfileStorageLayout; payloadRoot: string; componentId: ArchiveComponentId; baseRoot: string }): Promise<number> {
   const document = await selectedDocument(input.scan, input.incomingRoot, `components/${input.componentId}/index.json`)
   const references = Array.isArray(document.blobs) ? document.blobs : Array.isArray(document.files) ? document.files : []
+  const workspaceOverlayComponent = input.componentId === 'attachments' || input.componentId === 'runtime.transcripts' || input.componentId === 'captures'
   for (const value of references) {
     const reference = value as Record<string, unknown>
-    const workspaceId = typeof reference.workspaceId === 'string' ? reference.workspaceId : undefined
+    const workspaceId = workspaceOverlayComponent
+      ? assertSafePathSegment(String(reference.workspaceId ?? ''), 'Blob Workspace ID')
+      : undefined
     const relativePath = normalizeArchivePath(String(reference.relativePath))
     const componentPrefix = `${input.componentId}/`
     const logicalPath = relativePath.startsWith(componentPrefix) ? relativePath.slice(componentPrefix.length) : relativePath
-    const root = workspaceId ? join(input.layout.workspaceOverlaysRoot, workspaceId, input.baseRoot) : input.baseRoot
+    const root = workspaceId
+      ? contained(input.layout.workspaceOverlaysRoot, join(input.layout.workspaceOverlaysRoot, workspaceId, input.baseRoot))
+      : input.baseRoot
     const finalPath = contained(root, join(root, ...normalizeArchivePath(logicalPath).split('/')))
     await copyBlob(input.incomingRoot, String(reference.digest), stagePath(input.layout, input.payloadRoot, finalPath))
   }
@@ -323,12 +347,15 @@ async function applyArtifacts(scan: ScannedProfileArchive, incomingRoot: string,
   for (const value of Array.isArray(document.artifacts) ? document.artifacts : []) {
     const artifact = value as Record<string, unknown>
     const workspaceId = importedWorkspaceId(artifact.workspaceId, fallbackWorkspaceId)
+    const workspaceArtifactsRoot = contained(layout.workspaceOverlaysRoot, join(layout.workspaceOverlaysRoot, workspaceId, 'artifacts'))
     const blob = artifact.blob && typeof artifact.blob === 'object' ? artifact.blob as Record<string, unknown> : undefined
+    const safeName = assertSafePathSegment(String(artifact.name || 'artifact'), 'Artifact Name')
+    const safeId = artifact.id !== undefined ? assertSafePathSegment(String(artifact.id), 'Artifact ID') : randomUUID()
     const finalPath = includeBlobs && typeof blob?.digest === 'string'
-      ? join(layout.workspaceOverlaysRoot, workspaceId, 'artifacts', blob.digest, basename(String(artifact.name || 'artifact')))
-      : join(layout.workspaceOverlaysRoot, workspaceId, 'artifacts', 'missing', `${artifact.id || randomUUID()}`)
+      ? contained(workspaceArtifactsRoot, join(workspaceArtifactsRoot, assertSafePathSegment(blob.digest, 'Artifact Digest'), safeName))
+      : contained(workspaceArtifactsRoot, join(workspaceArtifactsRoot, 'missing', safeId))
     if (includeBlobs && typeof blob?.digest === 'string') await copyBlob(incomingRoot, blob.digest, stagePath(layout, payloadRoot, finalPath))
-    artifacts.push({ ...artifact, workspacePath: unboundWorkspacePath(workspaceId), path: finalPath, available: includeBlobs && typeof blob?.digest === 'string' })
+    artifacts.push({ ...artifact, id: safeId, name: safeName, workspacePath: unboundWorkspacePath(workspaceId), path: finalPath, available: includeBlobs && typeof blob?.digest === 'string' })
   }
   await writeProfileFile(layout, payloadRoot, layout.artifactsPath, { schemaVersion: 1, artifacts })
   return artifacts.length
@@ -479,9 +506,17 @@ export class ProfileArchiveImporter {
         const credentials = document.credentials as { apiKey?: string; apiConfigs?: Record<string, string> } | undefined
         if (credentials) {
           if (typeof credentials.apiKey === 'string') config.apiKey = credentials.apiKey
-          if (Array.isArray(config.apiConfigs)) config.apiConfigs = config.apiConfigs.map(profile => ({
-            ...profile, apiKey: credentials.apiConfigs?.[profile.id] ?? profile.apiKey ?? '',
-          }))
+          if (Array.isArray(config.apiConfigs)) {
+            const credentialMap = credentials.apiConfigs && typeof credentials.apiConfigs === 'object' && !Array.isArray(credentials.apiConfigs)
+              ? credentials.apiConfigs
+              : undefined
+            config.apiConfigs = config.apiConfigs.map(profile => ({
+              ...profile,
+              apiKey: credentialMap && typeof profile?.id === 'string' && Object.hasOwn(credentialMap, profile.id)
+                ? credentialMap[profile.id]
+                : profile.apiKey ?? '',
+            }))
+          }
         }
         scan.documents.delete('components/credentials/credentials.json')
         document.credentials = undefined

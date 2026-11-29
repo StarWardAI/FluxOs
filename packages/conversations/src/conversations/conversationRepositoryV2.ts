@@ -623,8 +623,7 @@ export class ConversationRepositoryV2 implements ConversationSearchRepositoryV2 
     if (!projection.conversation) return undefined
     const activeRuns = projection.runs.filter(run => ['pending', 'running', 'waiting', 'stopping'].includes(run.status))
     const activeItems = projection.items.filter(item => ['pending', 'running'].includes(item.status))
-    const answerTurnIds = new Set(projection.items.filter(item => item.kind === 'assistant_message' && item.status !== 'redacted').map(item => item.turnId))
-    const activeAnswers = projection.turns.filter(turn => turn.role === 'assistant' && turn.status === 'started' && answerTurnIds.has(turn.id))
+    const activeAnswers = projection.turns.filter(turn => turn.role === 'assistant' && turn.status === 'started')
     if (!recovery.repaired && activeRuns.length === 0 && activeItems.length === 0 && activeAnswers.length === 0) {
       return projection.conversation
     }
@@ -770,8 +769,23 @@ export class ConversationRepositoryV2 implements ConversationSearchRepositoryV2 
       for (const id of ids) {
         this.snapshotPath(id)
         if (watermarks.conversations[id]?.journalVersion === this.journalVersion(id)) continue
-        this.rebuild(id)
-        watermarks = this.loadWatermarks()
+        try {
+          this.rebuild(id)
+          watermarks = this.loadWatermarks()
+        } catch (error) {
+          if (conversationId !== undefined) throw error
+          // Auto-repair a torn tail on another conversation's journal during global list/search scans
+          // rather than allowing a single unrecovered journal to block the entire repository.
+          try {
+            withFileLockSync(join(this.eventsRoot, `.${id}.lock`), () => {
+              this.eventStore.recoverAndRead(id)
+              this.rebuildLocked(id)
+            })
+            watermarks = this.loadWatermarks()
+          } catch {
+            // Isolate persistently unreadable foreign journals during global scans.
+          }
+        }
       }
       return watermarks
     })

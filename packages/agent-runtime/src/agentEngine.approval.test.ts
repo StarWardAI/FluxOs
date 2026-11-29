@@ -95,4 +95,43 @@ describe('AgentEngine concurrent approval requests', () => {
       engine.destroy()
     }
   })
+
+  it('extracts apply_patch target paths and requires one-time approval for delete hunks even after file-write grant', async () => {
+    const workspace = process.cwd()
+    const stateProvider = new DefaultAgentStateProvider({
+      provider: 'custom',
+      apiKey: 'test',
+      baseUrl: 'http://example.test',
+      model: 'test-model',
+      contextWindow: 100_000,
+      maxTokens: 4096,
+    }, workspace)
+    const engine = new AgentEngine({ mode: 'vibe', approvalPolicy: 'agent', workspacePath: workspace }, {} as ToolExecutor, stateProvider)
+    const asks: Array<Extract<AgentEventType, { type: 'ask:user' }>> = []
+    engine.subscribe(event => {
+      if (event.type === 'ask:user') asks.push(event)
+    })
+    ;(engine as unknown as { permissions: { grantSession: (name: string, args: Record<string, unknown>) => void; loadRules: (rules: unknown[]) => void } }).permissions.grantSession('write_file', { path: 'safe.ts' })
+    ;(engine as unknown as { permissions: { loadRules: (rules: unknown[]) => void } }).permissions.loadRules([
+      { toolPattern: 'delete_file', verdict: 'ask', reason: 'Confirm file deletion', source: 'project' },
+    ])
+    const checkToolPermission = (engine as unknown as {
+      checkToolPermission: (toolCall: ToolCall) => Promise<ToolResult | null>
+    }).checkToolPermission.bind(engine)
+
+    try {
+      const patch = '*** Begin Patch\n*** Delete File: src/obsolete.ts\n*** End Patch'
+      const pending = checkToolPermission({ id: 'patch-del-1', name: 'apply_patch', arguments: { patch } })
+      expect(asks).toHaveLength(1)
+      expect(asks[0]).toMatchObject({
+        requestId: 'patch-del-1',
+        path: 'src/obsolete.ts',
+        options: ['allow-once', 'deny'],
+      })
+      engine.submitAskUserResponse('allow-once', 'patch-del-1')
+      await expect(pending).resolves.toBeNull()
+    } finally {
+      engine.destroy()
+    }
+  })
 })
