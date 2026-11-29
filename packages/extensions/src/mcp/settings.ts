@@ -10,6 +10,9 @@ export interface UntrustedMcpServer {
   command?: string
   args?: string[]
   url?: string
+  cwd?: string
+  envKeys?: string[]
+  httpHeaderKeys?: string[]
 }
 
 export interface McpSettingsLoad extends McpSettings {
@@ -70,6 +73,9 @@ export function loadMcpSettings(workspacePath: string, trustedProjectDigest: str
       ...(config.command ? { command: config.command } : {}),
       ...(config.args?.length ? { args: [...config.args] } : {}),
       ...(config.url ? { url: config.url } : {}),
+      ...(config.cwd ? { cwd: config.cwd } : {}),
+      ...(config.env && Object.keys(config.env).length ? { envKeys: Object.keys(config.env).sort() } : {}),
+      ...(config.httpHeaders && Object.keys(config.httpHeaders).length ? { httpHeaderKeys: Object.keys(config.httpHeaders).sort() } : {}),
     })),
     projectDigest,
     errors,
@@ -83,11 +89,24 @@ export function saveProjectMcpSettings(workspacePath: string, settings: McpSetti
   mkdirSync(settingsDirectory, { recursive: true })
   let existing: Record<string, unknown> = {}
   if (existsSync(settingsPath)) {
-    existing = JSON.parse(readFileSync(settingsPath, 'utf-8')) as Record<string, unknown>
+    try {
+      const parsed = JSON.parse(readFileSync(settingsPath, 'utf-8')) as unknown
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        existing = parsed as Record<string, unknown>
+      }
+    } catch {
+      existing = {}
+    }
   }
-  const next = { ...existing, mcpServers: settings.mcpServers }
+  const sanitizedServers = Object.fromEntries(
+    Object.entries(settings.mcpServers).map(([name, serverConfig]) => {
+      const { oauth: _oauth, ...persisted } = serverConfig
+      return [name, persisted]
+    }),
+  )
+  const next = { ...existing, mcpServers: sanitizedServers }
   const temporaryPath = `${settingsPath}.${process.pid}.${Date.now()}.tmp`
   writeFileSync(temporaryPath, `${JSON.stringify(next, null, 2)}\n`, { encoding: 'utf-8', mode: 0o600 })
   renameSync(temporaryPath, settingsPath)
-  return projectMcpDigest(settings.mcpServers)
+  return projectMcpDigest(sanitizedServers)
 }

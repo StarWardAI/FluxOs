@@ -1,4 +1,4 @@
-import { validateTargetUrl } from '../scopeGuard'
+import { resolveAndValidateTargetHost, validateTargetUrl } from '../scopeGuard'
 
 export interface HttpAuditFinding {
   severity: 'HIGH' | 'MEDIUM' | 'LOW' | 'INFO'
@@ -87,8 +87,12 @@ export async function runHttpSecurityAudit(options: {
   signal?: AbortSignal
 }): Promise<HttpSecurityAuditReport> {
   const check = validateTargetUrl(options.url)
-  if (!check.allowed || !check.normalizedUrl) {
+  if (!check.allowed || !check.normalizedUrl || !check.normalizedHost) {
     throw new Error(check.reason ?? 'Target URL failed scope validation')
+  }
+  const dnsCheck = await resolveAndValidateTargetHost(check.normalizedHost)
+  if (!dnsCheck.allowed) {
+    throw new Error(dnsCheck.reason ?? 'Target URL failed DNS scope validation')
   }
 
   const timeoutMs = Math.max(1_000, Math.min(15_000, options.timeoutMs ?? 8_000))
@@ -104,18 +108,45 @@ export async function runHttpSecurityAudit(options: {
     }
     if (options.checkCorsOrigin !== false) headers.Origin = probeOrigin
 
-    const response = await fetch(check.normalizedUrl, {
-      method: options.method ?? 'GET',
-      headers,
-      redirect: 'follow',
-      signal: controller.signal,
-    })
+    let currentUrl = check.normalizedUrl
+    let currentMethod = options.method ?? 'GET'
+    let response: Response | undefined
+    const maxRedirects = 5
+    for (let hop = 0; hop <= maxRedirects; hop++) {
+      response = await fetch(currentUrl, {
+        method: currentMethod,
+        headers,
+        redirect: 'manual',
+        signal: controller.signal,
+      })
+      if (response.status < 300 || response.status >= 400) break
+      const location = response.headers.get('location')
+      if (!location) break
+      await response.body?.cancel().catch(() => {})
+      if (hop === maxRedirects) {
+        throw new Error(`Exceeded maximum redirect hops (${maxRedirects})`)
+      }
+      const redirectedUrl = new URL(location, currentUrl).toString()
+      const hopCheck = validateTargetUrl(redirectedUrl)
+      if (!hopCheck.allowed || !hopCheck.normalizedUrl || !hopCheck.normalizedHost) {
+        throw new Error(hopCheck.reason ?? `Redirect target blocked by scope guard: ${redirectedUrl}`)
+      }
+      const hopDnsCheck = await resolveAndValidateTargetHost(hopCheck.normalizedHost)
+      if (!hopDnsCheck.allowed) {
+        throw new Error(hopDnsCheck.reason ?? `Redirect target blocked by DNS scope guard: ${redirectedUrl}`)
+      }
+      if ((response.status === 301 || response.status === 302 || response.status === 303) && currentMethod !== 'HEAD') {
+        currentMethod = 'GET'
+      }
+      currentUrl = hopCheck.normalizedUrl
+    }
+    if (!response) throw new Error('Failed to obtain HTTP response')
 
     let score = 100
     const findings: HttpAuditFinding[] = []
     const presentSecurityHeaders: Record<string, string> = {}
     const fingerprints: Record<string, string> = {}
-    const isHttps = response.url.startsWith('https://')
+    const isHttps = currentUrl.startsWith('https://')
 
     for (const banner of ['server', 'x-powered-by', 'x-aspnet-version', 'x-generator', 'via']) {
       const val = response.headers.get(banner)
@@ -226,7 +257,7 @@ export async function runHttpSecurityAudit(options: {
     const clamped = Math.max(0, Math.min(100, score))
     return {
       url: check.normalizedUrl,
-      finalUrl: response.url,
+      finalUrl: currentUrl,
       status: response.status,
       grade: computeGrade(clamped),
       score: clamped,

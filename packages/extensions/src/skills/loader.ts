@@ -1,5 +1,5 @@
-import { existsSync, readFileSync, readdirSync, statSync } from 'fs'
-import { join } from 'path'
+import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from 'fs'
+import { isAbsolute, join, relative, resolve, sep } from 'path'
 import type { Skill } from '@fluxos/contracts/skillTypes'
 import { getActiveProfilePaths } from '@fluxos/platform/profilePaths'
 
@@ -37,19 +37,31 @@ function parseFrontmatter(content: string): { meta: SkillFrontmatter; body: stri
         meta.allowedTools = value.replace(/[[\]]/g, '').split(',').map(s => s.trim())
       }
     } else {
-      (meta as any)[key] = value.trim()
+      const trimmedVal = value.trim()
+      ;(meta as any)[key] = /^(['"])[\s\S]*\1$/.test(trimmedVal)
+        ? trimmedVal.slice(1, -1).replace(/\\"/g, '"')
+        : trimmedVal
     }
   }
 
   return { meta, body }
 }
 
-function loadSkillFromDir(dirPath: string, source: 'system'): LoadedSkill | null {
+function isContainedInRoot(root: string, target: string): boolean {
+  const rel = relative(root, target)
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
+}
+
+function loadSkillFromDir(dirPath: string, allowedRoot: string, source: 'system'): LoadedSkill | null {
   const skillFile = join(dirPath, 'SKILL.md')
   if (!existsSync(skillFile)) return null
 
   try {
-    const rawContent = readFileSync(skillFile, 'utf-8')
+    const fileStat = lstatSync(skillFile)
+    if (fileStat.isSymbolicLink() || !fileStat.isFile() || fileStat.size > 512 * 1024) return null
+    const realSkillFile = realpathSync(skillFile)
+    if (!isContainedInRoot(allowedRoot, realSkillFile)) return null
+    const rawContent = readFileSync(realSkillFile, 'utf-8')
     const { meta, body } = parseFrontmatter(rawContent)
     const dirName = dirPath.split(/[\\/]/).pop() || 'unknown'
 
@@ -70,18 +82,27 @@ function loadSkillFromDir(dirPath: string, source: 'system'): LoadedSkill | null
   }
 }
 
-function scanDirectory(basePath: string, source: 'system'): LoadedSkill[] {
+function scanDirectory(basePath: string, allowedRootBase: string, source: 'system'): LoadedSkill[] {
   if (!existsSync(basePath)) return []
   const skills: LoadedSkill[] = []
 
   try {
-    const entries = readdirSync(basePath)
+    const rootReal = realpathSync(resolve(allowedRootBase))
+    const baseStat = lstatSync(basePath)
+    if (baseStat.isSymbolicLink() || !baseStat.isDirectory()) return []
+    const baseReal = realpathSync(basePath)
+    if (!isContainedInRoot(rootReal, baseReal)) return []
+
+    const entries = readdirSync(baseReal)
     for (const entry of entries) {
-      const fullPath = join(basePath, entry)
-      if (statSync(fullPath).isDirectory()) {
-        const skill = loadSkillFromDir(fullPath, source)
-        if (skill) skills.push(skill)
-      }
+      const fullPath = join(baseReal, entry)
+      try {
+        const entryStat = lstatSync(fullPath)
+        if (!entryStat.isSymbolicLink() && entryStat.isDirectory()) {
+          const skill = loadSkillFromDir(fullPath, rootReal, source)
+          if (skill) skills.push(skill)
+        }
+      } catch {}
     }
   } catch {
     // directory not readable
@@ -91,8 +112,8 @@ function scanDirectory(basePath: string, source: 'system'): LoadedSkill[] {
 }
 
 export function loadAllSkills(workspacePath: string, userSkillsRoot = getActiveProfilePaths().userSkillsRoot): LoadedSkill[] {
-  const projectSkills = scanDirectory(join(workspacePath, '.fluxagent', 'skills'), 'system')
-  const userSkills = scanDirectory(userSkillsRoot, 'system')
+  const projectSkills = scanDirectory(join(workspacePath, '.fluxagent', 'skills'), workspacePath, 'system')
+  const userSkills = scanDirectory(userSkillsRoot, userSkillsRoot, 'system')
 
   // Deduplicate: project skills override user skills with same id
   const seen = new Set<string>()

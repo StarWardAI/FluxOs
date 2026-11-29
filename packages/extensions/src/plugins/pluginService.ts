@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { cp, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { tmpdir } from 'node:os'
 import type { McpClient } from '../mcp/client'
@@ -459,40 +459,90 @@ export class PluginService {
     }
   }
 
+  private async ensureSafeWorkspaceSubdir(...segments: string[]): Promise<string | null> {
+    let rootReal: string
+    try { rootReal = await realpath(resolve(this.workspacePath)) } catch { return null }
+    let current = rootReal
+    for (const segment of segments) {
+      current = join(current, segment)
+      try {
+        const st = await lstat(current)
+        if (st.isSymbolicLink() || !st.isDirectory()) return null
+        const real = await realpath(current)
+        const rel = relative(rootReal, real)
+        if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return null
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') return null
+        await mkdir(current, { mode: 0o700 })
+      }
+    }
+    return current
+  }
+
+  private async existingSafeWorkspaceSubdir(...segments: string[]): Promise<string | null> {
+    let rootReal: string
+    try { rootReal = await realpath(resolve(this.workspacePath)) } catch { return null }
+    let current = rootReal
+    for (const segment of segments) {
+      current = join(current, segment)
+      try {
+        const st = await lstat(current)
+        if (st.isSymbolicLink() || !st.isDirectory()) return null
+        const real = await realpath(current)
+        const rel = relative(rootReal, real)
+        if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return null
+      } catch {
+        return null
+      }
+    }
+    return current
+  }
+
   private async projectSkills(manifest: PluginManifest, pluginPath: string): Promise<void> {
     const skills = manifest.contributes?.skills || []
     if (skills.length === 0) return
-    const skillsRoot = join(this.workspacePath, '.fluxagent', 'skills')
-    await mkdir(skillsRoot, { recursive: true, mode: 0o700 })
+    const skillsRoot = await this.ensureSafeWorkspaceSubdir('.fluxagent', 'skills')
+    if (!skillsRoot) return
     for (const skill of skills) {
       const body = skill.promptPath
         ? await readFile(resolve(pluginPath, safeRelativePath(skill.promptPath, `Skill ${skill.id} promptPath`)), 'utf8')
         : skill.systemPrompt || ''
       if (!body.trim()) continue
-      const directory = join(skillsRoot, `plugin-${createHash('sha256').update(manifest.id).digest('hex').slice(0, 10)}-${skill.id.replace(/[^a-z0-9._-]+/gi, '-')}`)
-      await mkdir(directory, { recursive: true, mode: 0o700 })
+      const dirName = `plugin-${createHash('sha256').update(manifest.id).digest('hex').slice(0, 10)}-${skill.id.replace(/[^a-z0-9._-]+/gi, '-')}`
+      const directory = await this.ensureSafeWorkspaceSubdir('.fluxagent', 'skills', dirName)
+      if (!directory) continue
+      const targetFile = join(directory, 'SKILL.md')
+      const existingStat = await lstat(targetFile).catch(() => null)
+      if (existingStat?.isSymbolicLink()) continue
       const description = JSON.stringify(skill.description.replace(/[\r\n]+/g, ' ').slice(0, 300))
       const content = `---\nname: ${skill.id}\ndescription: ${description}\n---\n${body.trim()}\n`
-      await writeFile(join(directory, 'SKILL.md'), content, { mode: 0o600 })
+      await writeFile(targetFile, content, { mode: 0o600 })
     }
   }
 
   private async removeProjectedSkills(pluginId: string): Promise<void> {
-    const skillsRoot = join(this.workspacePath, '.fluxagent', 'skills')
+    const skillsRoot = await this.existingSafeWorkspaceSubdir('.fluxagent', 'skills')
+    if (!skillsRoot) return
     const prefix = `plugin-${createHash('sha256').update(pluginId).digest('hex').slice(0, 10)}-`
     let entries: string[] = []
     try { entries = await readdir(skillsRoot) } catch { return }
-    await Promise.all(entries.filter(entry => entry.startsWith(prefix)).map(entry => rm(join(skillsRoot, entry), { recursive: true, force: true })))
+    await Promise.all(entries.filter(entry => entry.startsWith(prefix)).map(async entry => {
+      const full = join(skillsRoot, entry)
+      const st = await lstat(full).catch(() => null)
+      if (st && !st.isSymbolicLink()) await rm(full, { recursive: true, force: true })
+    }))
   }
 
   private async projectAgents(manifest: PluginManifest): Promise<void> {
     const agents = manifest.contributes?.agents || []
     if (agents.length === 0) return
-    const agentsRoot = join(this.workspacePath, '.fluxagent', 'agents')
-    await mkdir(agentsRoot, { recursive: true, mode: 0o700 })
+    const agentsRoot = await this.ensureSafeWorkspaceSubdir('.fluxagent', 'agents')
+    if (!agentsRoot) return
     const prefix = `plugin-${createHash('sha256').update(manifest.id).digest('hex').slice(0, 10)}-`
     for (const agent of agents) {
       const path = join(agentsRoot, `${prefix}${agent.id.replace(/[^a-z0-9._-]+/gi, '-')}.md`)
+      const existingStat = await lstat(path).catch(() => null)
+      if (existingStat?.isSymbolicLink()) continue
       const content = [
         '---',
         `name: ${agent.id}`,
@@ -514,11 +564,16 @@ export class PluginService {
   }
 
   private async removeProjectedAgents(pluginId: string): Promise<void> {
-    const agentsRoot = join(this.workspacePath, '.fluxagent', 'agents')
+    const agentsRoot = await this.existingSafeWorkspaceSubdir('.fluxagent', 'agents')
+    if (!agentsRoot) return
     const prefix = `plugin-${createHash('sha256').update(pluginId).digest('hex').slice(0, 10)}-`
     let entries: string[] = []
     try { entries = await readdir(agentsRoot) } catch { return }
-    await Promise.all(entries.filter(entry => entry.startsWith(prefix)).map(entry => rm(join(agentsRoot, entry), { force: true })))
+    await Promise.all(entries.filter(entry => entry.startsWith(prefix)).map(async entry => {
+      const full = join(agentsRoot, entry)
+      const st = await lstat(full).catch(() => null)
+      if (st && !st.isSymbolicLink()) await rm(full, { force: true })
+    }))
   }
 
   private requireRecord(id: string): PluginStoreRecord {

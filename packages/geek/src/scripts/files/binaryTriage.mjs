@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { readFileSync, statSync } from 'node:fs'
 import { resolve } from 'node:path'
 
 const targetArg = process.argv[2]
@@ -10,8 +10,14 @@ if (!targetArg) {
 }
 
 const filePath = resolve(targetArg)
-if (!existsSync(filePath) || !statSync(filePath).isFile()) {
+let fileStat
+try { fileStat = statSync(filePath) } catch {}
+if (!fileStat || !fileStat.isFile()) {
   process.stderr.write(`File not found: ${filePath}\n`)
+  process.exit(1)
+}
+if (fileStat.size > 64 * 1024 * 1024) {
+  process.stderr.write(`Binary exceeds 64 MB triage size limit (${fileStat.size} bytes): ${filePath}\n`)
   process.exit(1)
 }
 

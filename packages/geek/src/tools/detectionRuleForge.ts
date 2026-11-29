@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
-import { isAbsolute, join, relative, resolve } from 'node:path'
+import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
+import { join, relative } from 'node:path'
+import { isWithinRoot, resolveWorkspaceContainedPath } from '../scopeGuard'
 
 export type RuleFormat = 'sigma' | 'yara' | 'nuclei-safe'
 
@@ -26,12 +27,26 @@ function escapeYaml(value: string): string {
   return JSON.stringify(value)
 }
 
+function escapeYaraString(value: string): string {
+  return value
+    .replaceAll('\\', '\\\\')
+    .replaceAll('"', '\\"')
+    .replaceAll('\r', '\\r')
+    .replaceAll('\n', '\\n')
+    .replaceAll('\t', '\\t')
+    .replace(/[\x00-\x1f\x7f]/g, ch => `\\x${ch.charCodeAt(0).toString(16).padStart(2, '0')}`)
+}
+
 function buildSigmaRule(input: RuleForgeInput, date: string): string {
   const level = input.severity ?? 'high'
   const tags = (input.mitreTags?.length ? input.mitreTags : ['attack.initial_access', 'attack.t1190'])
-    .map(tag => `  - ${tag.toLowerCase().startsWith('attack.') ? tag.toLowerCase() : `attack.${tag.toLowerCase()}`}`)
+    .map(tag => {
+      const normalized = tag.trim().toLowerCase().replace(/[^a-z0-9._-]/g, '_')
+      return `  - ${escapeYaml(normalized.startsWith('attack.') ? normalized : `attack.${normalized}`)}`
+    })
     .join('\n')
   const patterns = input.indicators.map(item => `      - ${escapeYaml(item)}`).join('\n')
+  const category = (input.logCategory || 'webserver').trim() || 'webserver'
 
   return [
     `title: ${escapeYaml(input.title)}`,
@@ -41,7 +56,7 @@ function buildSigmaRule(input: RuleForgeInput, date: string): string {
     'author: FluxAgent Geek Mode (RedKit)',
     `date: ${date}`,
     'logsource:',
-    `  category: ${input.logCategory || 'webserver'}`,
+    `  category: ${escapeYaml(category)}`,
     'detection:',
     '  selection:',
     '    |contains:',
@@ -58,8 +73,7 @@ function buildSigmaRule(input: RuleForgeInput, date: string): string {
 function buildYaraRule(input: RuleForgeInput, date: string): string {
   const ruleName = sanitizeYaraIdentifier(input.title)
   const strings = input.indicators.map((item, idx) => {
-    const escaped = item.replaceAll('\\', '\\\\').replaceAll('"', '\\"')
-    return `    $s${idx + 1} = "${escaped}" ascii wide nocase`
+    return `    $s${idx + 1} = "${escapeYaraString(item)}" ascii wide nocase`
   }).join('\n')
 
   return [
@@ -69,7 +83,7 @@ function buildYaraRule(input: RuleForgeInput, date: string): string {
     '    author = "FluxAgent Geek Mode (RedKit)"',
     `    severity = "${input.severity ?? 'high'}"`,
     `    date = "${date}"`,
-    ...(input.mitreTags?.length ? [`    mitre_attack = "${input.mitreTags.join(', ')}"`] : []),
+    ...(input.mitreTags?.length ? [`    mitre_attack = "${escapeYaraString(input.mitreTags.join(', '))}"`] : []),
     '  strings:',
     strings,
     '  condition:',
@@ -81,7 +95,8 @@ function buildYaraRule(input: RuleForgeInput, date: string): string {
 function buildNucleiSafeTemplate(input: RuleForgeInput): string {
   const id = sanitizeYaraIdentifier(input.title).toLowerCase().replaceAll('_', '-')
   const severity = input.severity ?? 'medium'
-  const rawPath = (input.httpPath || '/').startsWith('/') ? (input.httpPath || '/') : `/${input.httpPath}`
+  const cleanedHttpPath = (input.httpPath || '/').replace(/[\r\n\0]/g, '').trim() || '/'
+  const rawPath = cleanedHttpPath.startsWith('/') ? cleanedHttpPath : `/${cleanedHttpPath}`
   const words = input.indicators.map(item => `          - ${escapeYaml(item)}`).join('\n')
 
   return [
@@ -96,7 +111,7 @@ function buildNucleiSafeTemplate(input: RuleForgeInput): string {
     'http:',
     '  - method: GET',
     '    path:',
-    `      - "{{BaseURL}}${rawPath}"`,
+    `      - ${escapeYaml(`{{BaseURL}}${rawPath}`)}`,
     '    matchers-condition: or',
     '    matchers:',
     '      - type: word',
@@ -106,23 +121,31 @@ function buildNucleiSafeTemplate(input: RuleForgeInput): string {
 }
 
 function testIndicatorsAgainstWorkspace(workspacePath: string, testPath: string, indicators: readonly string[]): Array<{ file: string; matches: string[] }> {
-  const root = resolve(workspacePath)
-  const target = resolve(root, testPath)
-  const rel = relative(root, target)
-  if (rel.startsWith('..') || isAbsolute(rel)) {
-    throw new Error(`testPath escapes workspace root: ${testPath}`)
-  }
-  if (!existsSync(target)) throw new Error(`testPath does not exist: ${testPath}`)
+  const { root, resolved: target } = resolveWorkspaceContainedPath(workspacePath, testPath)
 
   const candidates: string[] = []
+  const visitedDirs = new Set<string>()
   const visit = (p: string) => {
     if (candidates.length >= 150) return
-    const st = statSync(p)
-    if (st.isFile() && st.size <= 512 * 1024) candidates.push(p)
-    else if (st.isDirectory()) {
-      for (const entry of readdirSync(p, { withFileTypes: true })) {
+    let st
+    let canonical: string
+    try {
+      st = lstatSync(p)
+      if (st.isSymbolicLink()) return
+      canonical = realpathSync(p)
+    } catch {
+      return
+    }
+    if (!isWithinRoot(root, canonical)) return
+    if (st.isFile() && st.size <= 512 * 1024) candidates.push(canonical)
+    else if (st.isDirectory() && !visitedDirs.has(canonical)) {
+      visitedDirs.add(canonical)
+      let entries
+      try { entries = readdirSync(canonical, { withFileTypes: true }) } catch { return }
+      for (const entry of entries) {
+        if (entry.isSymbolicLink()) continue
         if (entry.name === '.git' || entry.name === 'node_modules' || entry.name === 'dist') continue
-        visit(join(p, entry.name))
+        visit(join(canonical, entry.name))
       }
     }
   }

@@ -1,5 +1,5 @@
-import { existsSync, readFileSync, statSync } from 'node:fs'
-import { isAbsolute, relative, resolve } from 'node:path'
+import { readFileSync, statSync } from 'node:fs'
+import { resolveWorkspaceContainedPath } from '../scopeGuard'
 
 export interface ThreatDetection {
   ruleId: string
@@ -94,17 +94,16 @@ export function runLogThreatHunt(options: {
   detections: ThreatDetection[]
 } {
   let content = options.rawLog ?? ''
+  if (content.length > 8 * 1024 * 1024) {
+    throw new Error('rawLog exceeds 8 MB in-memory triage cap; slice or filter first')
+  }
   if (options.path) {
-    const root = resolve(options.workspacePath)
-    const full = resolve(root, options.path)
-    const rel = relative(root, full)
-    if (rel.startsWith('..') || isAbsolute(rel)) {
-      throw new Error(`Log path escapes workspace root: ${options.path}`)
-    }
-    if (!existsSync(full) || !statSync(full).isFile()) {
+    const { resolved: full } = resolveWorkspaceContainedPath(options.workspacePath, options.path)
+    const stat = statSync(full)
+    if (!stat.isFile()) {
       throw new Error(`Log file not found: ${options.path}`)
     }
-    if (statSync(full).size > 8 * 1024 * 1024) {
+    if (stat.size > 8 * 1024 * 1024) {
       throw new Error(`Log file exceeds 8 MB in-memory triage cap; slice or filter first: ${options.path}`)
     }
     content = readFileSync(full, 'utf8')
@@ -119,8 +118,9 @@ export function runLogThreatHunt(options: {
   const hashes = new Set<string>()
 
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!
-    if (!line.trim()) continue
+    const rawLine = lines[i]!
+    if (!rawLine.trim()) continue
+    const line = rawLine.length > 4_096 ? rawLine.slice(0, 4_096) : rawLine
 
     for (const ipMatch of line.matchAll(/\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b/g)) {
       const ip = ipMatch[0]

@@ -1,7 +1,7 @@
 import { promises as dns } from 'node:dns'
 import { createConnection } from 'node:net'
 import { connect as tlsConnect } from 'node:tls'
-import { validateTargetHost } from '../scopeGuard'
+import { resolveAndValidateTargetHost, validateTargetHost } from '../scopeGuard'
 
 const DEFAULT_COMMON_PORTS = [21, 22, 53, 80, 443, 3000, 3306, 5432, 6379, 8000, 8080, 8443] as const
 
@@ -125,7 +125,7 @@ export async function runReconProbe(options: {
   scannedPortCount: number
   tls?: TlsCertificateInfo | null
 }> {
-  const check = validateTargetHost(options.host)
+  const check = await resolveAndValidateTargetHost(options.host)
   if (!check.allowed || !check.normalizedHost) {
     throw new Error(check.reason ?? 'Target host failed scope validation')
   }
@@ -148,6 +148,12 @@ export async function runReconProbe(options: {
       safe(() => dns.resolveTxt(host)),
       safe(() => dns.resolveNs(host)),
     ])
+    for (const resolvedIp of [...(a ?? []), ...(aaaa ?? [])]) {
+      const ipCheck = validateTargetHost(resolvedIp)
+      if (!ipCheck.allowed) {
+        throw new Error(ipCheck.reason ?? `Resolved DNS address is blocked: ${resolvedIp}`)
+      }
+    }
     const txtFlat = txt?.map(parts => parts.join(''))
     dnsRecords = {
       ...(a?.length ? { A: a } : {}),

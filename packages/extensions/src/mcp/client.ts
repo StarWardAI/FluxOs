@@ -59,6 +59,7 @@ export interface McpConnection {
 
 export class McpClient {
   private connections: Map<string, McpConnection> = new Map()
+  private connectingLocks: Map<string, Promise<unknown>> = new Map()
 
   private buildEnvironment(config: McpServerConfig): Record<string, string> {
     return buildMcpEnvironment(config)
@@ -66,7 +67,9 @@ export class McpClient {
 
   registerLocalServer(definition: McpLocalServerDefinition): McpConnection {
     const name = definition.name.trim()
-    if (!name || !/^[\w.-]+$/.test(name)) throw new Error(`Invalid local MCP server name: ${definition.name}`)
+    if (!name || !/^[\w.-]+$/.test(name) || name.includes('__')) {
+      throw new Error(`Invalid local MCP server name: ${definition.name}`)
+    }
     const existing = this.connections.get(name)
     const preserveRunSelection = definition.requiresSelection === true
       && isSystemConnection(existing)
@@ -134,6 +137,21 @@ export class McpClient {
   }
 
   async connect(name: string, config: McpServerConfig): Promise<McpConnection> {
+    if (!name.trim() || name.includes('__')) {
+      throw new Error(`Invalid MCP server name "${name}": must be non-empty and must not contain "__"`)
+    }
+    const prior = this.connectingLocks.get(name)
+    if (prior) await prior.catch(() => {})
+    const run = this.connectInternal(name, config)
+    this.connectingLocks.set(name, run)
+    try {
+      return await run
+    } finally {
+      if (this.connectingLocks.get(name) === run) this.connectingLocks.delete(name)
+    }
+  }
+
+  private async connectInternal(name: string, config: McpServerConfig): Promise<McpConnection> {
     const existing = this.connections.get(name)
     if (isSystemConnection(existing)) return existing
     if (!config.command && !config.url) {
@@ -157,6 +175,13 @@ export class McpClient {
 
     try {
       const environment = this.buildEnvironment(config)
+      let parsedUrl: URL | undefined
+      if (config.url) {
+        parsedUrl = new URL(config.url)
+        if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+          throw new Error(`Unsupported MCP server URL protocol "${parsedUrl.protocol}" (expected http: or https:)`)
+        }
+      }
       const oauthProvider = config.oauth
         ? new McpOAuthProvider({
           serverName: name,
@@ -167,9 +192,22 @@ export class McpClient {
           onAuthorizationUrl: config.oauth.onAuthorizationUrl,
         })
         : undefined
-      const transport: Transport = config.url
-        ? new StreamableHTTPClientTransport(new URL(config.url), {
-          requestInit: config.httpHeaders ? { headers: config.httpHeaders } : undefined,
+      const safeHttpFetch: typeof fetch | undefined = parsedUrl
+        ? (input, init) => {
+          const target = new URL(input instanceof Request ? input.url : String(input))
+          const sameOrigin = target.origin === parsedUrl.origin
+          const mergedHeaders = new Headers(init?.headers)
+          if (sameOrigin && config.httpHeaders) {
+            for (const [key, value] of Object.entries(config.httpHeaders)) {
+              if (!mergedHeaders.has(key)) mergedHeaders.set(key, value)
+            }
+          }
+          return fetch(input, { ...init, headers: mergedHeaders, redirect: 'error' })
+        }
+        : undefined
+      const transport: Transport = parsedUrl
+        ? new StreamableHTTPClientTransport(parsedUrl, {
+          fetch: safeHttpFetch,
           authProvider: oauthProvider,
         })
         : new StdioClientTransport({
@@ -192,6 +230,13 @@ export class McpClient {
       conn.instructions = discovered.instructions
       conn.tools = discovered.tools
       conn.status = 'connected'
+      const previousOnClose = transport.onclose
+      transport.onclose = () => {
+        previousOnClose?.()
+        if (this.connections.get(name) === conn && conn.status === 'connected') {
+          conn.status = 'closed'
+        }
+      }
     } catch (err) {
       startup.abort(err)
       conn.status = 'error'

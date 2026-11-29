@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { readFileSync, statSync } from 'node:fs'
 import { resolve } from 'node:path'
 
 const targetArg = process.argv[2]
@@ -9,8 +9,14 @@ if (!targetArg) {
 }
 
 const filePath = resolve(targetArg)
-if (!existsSync(filePath) || !statSync(filePath).isFile()) {
+let fileStat
+try { fileStat = statSync(filePath) } catch {}
+if (!fileStat || !fileStat.isFile()) {
   process.stderr.write(`Capture file not found: ${filePath}\n`)
+  process.exit(1)
+}
+if (fileStat.size > 32 * 1024 * 1024) {
+  process.stderr.write(`Capture file exceeds 32 MB size limit (${fileStat.size} bytes): ${filePath}\n`)
   process.exit(1)
 }
 

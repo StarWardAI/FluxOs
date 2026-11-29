@@ -1,5 +1,6 @@
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
-import { extname, isAbsolute, join, relative, resolve } from 'node:path'
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
+import { extname, join, relative } from 'node:path'
+import { isWithinRoot, resolveWorkspaceContainedPath } from '../scopeGuard'
 
 export type FindingSeverity = 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW'
 export type RuleCategory = 'secrets' | 'injection' | 'web' | 'crypto' | 'ai-agent'
@@ -83,7 +84,7 @@ const RULES: readonly SecRule[] = [
     cwe: 'CWE-502',
     owasp: 'A08:2021-Software and Data Integrity Failures',
     title: 'Unsafe Deserialization (pickle / unsafe yaml.load)',
-    pattern: /\b(?:pickle\.loads?\s*\(|yaml\.load\s*\([^)]*(?!SafeLoader))/,
+    pattern: /\b(?:pickle\.loads?\s*\(|yaml\.load\s*\((?![^)]*SafeLoader)[^)]*\))/,
     extensions: PY_EXT,
     remediation: 'Use yaml.safe_load() or JSON/msgpack with strict schema validation; never unpickle untrusted bytes.',
   },
@@ -174,27 +175,42 @@ const SCANNABLE_EXT = new Set([
   '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.py', '.rb', '.php', '.go', '.java', '.json', '.yml', '.yaml', '.env', '.toml', '.sh',
 ])
 
-function collectFiles(targetPath: string, maxFiles: number, out: string[] = []): string[] {
+function collectFiles(
+  targetPath: string,
+  workspaceRoot: string,
+  maxFiles: number,
+  out: string[] = [],
+  visitedDirs = new Set<string>(),
+): string[] {
   if (out.length >= maxFiles || !existsSync(targetPath)) return out
   let stat
-  try { stat = statSync(targetPath) } catch { return out }
-  if (stat.isFile()) {
-    if (stat.size <= 512 * 1024) out.push(targetPath)
+  let canonical: string
+  try {
+    stat = lstatSync(targetPath)
+    if (stat.isSymbolicLink()) return out
+    canonical = realpathSync(targetPath)
+  } catch {
     return out
   }
-  if (!stat.isDirectory()) return out
+  if (!isWithinRoot(workspaceRoot, canonical)) return out
+  if (stat.isFile()) {
+    if (stat.size <= 512 * 1024) out.push(canonical)
+    return out
+  }
+  if (!stat.isDirectory() || visitedDirs.has(canonical)) return out
+  visitedDirs.add(canonical)
   let entries
-  try { entries = readdirSync(targetPath, { withFileTypes: true }) } catch { return out }
+  try { entries = readdirSync(canonical, { withFileTypes: true }) } catch { return out }
   for (const entry of entries) {
     if (out.length >= maxFiles) break
-    if (SKIPPED_DIRS.has(entry.name)) continue
-    const full = join(targetPath, entry.name)
-    if (entry.isDirectory()) collectFiles(full, maxFiles, out)
+    if (SKIPPED_DIRS.has(entry.name) || entry.isSymbolicLink()) continue
+    const full = join(canonical, entry.name)
+    if (entry.isDirectory()) collectFiles(full, workspaceRoot, maxFiles, out, visitedDirs)
     else if (entry.isFile()) {
       const ext = extname(entry.name).toLowerCase()
       if ((SCANNABLE_EXT.has(ext) || entry.name.startsWith('.env')) && !entry.name.endsWith('.test.ts') && !entry.name.endsWith('.spec.ts')) {
         try {
-          if (statSync(full).size <= 512 * 1024) out.push(full)
+          if (lstatSync(full).size <= 512 * 1024) out.push(full)
         } catch {}
       }
     }
@@ -224,12 +240,10 @@ export function runCodeSecScan(options: CodeSecScanOptions): {
   bySeverity: Record<FindingSeverity, number>
   findings: CodeSecFinding[]
 } {
-  const root = resolve(options.workspacePath)
-  const target = options.target ? resolve(root, options.target) : root
-  const relCheck = relative(root, target)
-  if (relCheck.startsWith('..') || isAbsolute(relCheck)) {
-    throw new Error(`Target path escapes workspace root: ${options.target}`)
-  }
+  const { root, resolved: target } = resolveWorkspaceContainedPath(
+    options.workspacePath,
+    options.target ?? '.',
+  )
 
   const maxFiles = Math.max(1, Math.min(2_000, options.maxFiles ?? 400))
   const maxFindings = Math.max(1, Math.min(200, options.maxFindings ?? 60))
@@ -237,7 +251,7 @@ export function runCodeSecScan(options: CodeSecScanOptions): {
   const categorySet = options.categories?.length ? new Set(options.categories) : null
   const activeRules = RULES.filter(rule => SEVERITY_RANK[rule.severity] >= minRank && (!categorySet || categorySet.has(rule.category)))
 
-  const files = collectFiles(target, maxFiles)
+  const files = collectFiles(target, root, maxFiles)
   const findings: CodeSecFinding[] = []
   const bySeverity: Record<FindingSeverity, number> = { CRITICAL: 0, HIGH: 0, MEDIUM: 0, LOW: 0 }
 

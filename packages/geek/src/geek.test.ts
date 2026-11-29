@@ -1,5 +1,5 @@
 import { createServer } from 'node:http'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -50,11 +50,84 @@ describe('@fluxos/geek session identity & scope guardrails', () => {
     expect(resolveSessionFlavor(undefined, undefined)).toBe('standard')
   })
 
-  it('blocks cloud metadata SSRF endpoints while permitting localhost and valid lab hosts', () => {
+  it('blocks cloud metadata SSRF endpoints (including IPv4-mapped IPv6, numeric IPs, and 302 redirects) while permitting localhost', async () => {
     expect(validateTargetHost('169.254.169.254').allowed).toBe(false)
+    expect(validateTargetHost('::ffff:169.254.169.254').allowed).toBe(false)
+    expect(validateTargetHost('fd00:0ec2::254').allowed).toBe(false)
+    expect(validateTargetHost('fe80::1').allowed).toBe(false)
+    expect(validateTargetHost('2852039166').allowed).toBe(false)
+    expect(validateTargetUrl('http://[::ffff:169.254.169.254]/latest/meta-data/').allowed).toBe(false)
+    expect(validateTargetUrl('http://[::ffff:100.100.100.200]/').allowed).toBe(false)
     expect(validateTargetHost('metadata.google.internal').allowed).toBe(false)
     expect(validateTargetUrl('http://user:pass@example.com').allowed).toBe(false)
     expect(validateTargetUrl('http://127.0.0.1:8080/health').allowed).toBe(true)
+
+    const redirector = createServer((_req, res) => {
+      res.writeHead(302, { Location: 'http://169.254.169.254/latest/meta-data/' })
+      res.end()
+    })
+    await new Promise<void>(resolve => redirector.listen(0, '127.0.0.1', () => resolve()))
+    const port = (redirector.address() as { port: number }).port
+    try {
+      await expect(runHttpSecurityAudit({ url: `http://127.0.0.1:${port}/hop` })).rejects.toThrow(/blocked|metadata/i)
+    } finally {
+      redirector.close()
+    }
+  })
+
+  it('prevents workspace path & symlink escapes across code_sec_scan, log_threat_hunt, rule_forge, and tactical scripts', async () => {
+    const outer = makeWorkspace()
+    const ws = join(outer, 'workspace')
+    const secretDir = join(outer, 'outside-secrets')
+    mkdirSync(ws)
+    mkdirSync(secretDir)
+    const outsideKey = join(secretDir, 'id_rsa.py')
+    writeFileSync(outsideKey, '-----BEGIN OPENSSH PRIVATE KEY-----\n10.0.0.1 UNION SELECT 1,2--\n')
+    symlinkSync(outsideKey, join(ws, 'leak.py'))
+    symlinkSync(secretDir, join(ws, 'linked-dir'))
+    symlinkSync(ws, join(ws, 'cycle'))
+
+    expect(runCodeSecScan({ workspacePath: ws }).totalFindings).toBe(0)
+    expect(() => runCodeSecScan({ workspacePath: ws, target: 'leak.py' })).toThrow(/escapes workspace root/i)
+    expect(() => runLogThreatHunt({ workspacePath: ws, path: 'leak.py' })).toThrow(/escapes workspace root/i)
+    expect(() => runDetectionRuleForge({
+      workspacePath: ws,
+      format: 'nuclei-safe',
+      title: 'Cycle_Check',
+      description: 'Safe',
+      httpPath: '/check"\n    method: DELETE',
+      indicators: ['OPENSSH'],
+      testPath: '.',
+    }).validationMatches).not.toThrow()
+
+    const safeNuclei = runDetectionRuleForge({
+      workspacePath: ws,
+      format: 'nuclei-safe',
+      title: 'Header_Escape',
+      description: 'Safe',
+      httpPath: '/check"\n    method: DELETE',
+      indicators: ['OPENSSH'],
+      testPath: '.',
+    })
+    expect(safeNuclei.validationMatches).toEqual([])
+    expect(safeNuclei.rule).not.toContain('\n    method: DELETE')
+
+    const outsideReport = join(secretDir, 'pwned.md')
+    expect(() => executeTacticalScript({
+      scriptId: 'pentest-report-init',
+      workspacePath: ws,
+      args: ['Test', '../outside-secrets/pwned.md'],
+    })).toThrow(/escapes workspace root/i)
+    expect(existsSync(outsideReport)).toBe(false)
+
+    // SafeLoader should not trigger SEC-INJ-003, while unsafe yaml.load does
+    writeFileSync(join(ws, 'safe.py'), 'yaml.load(stream, Loader=SafeLoader)\n')
+    expect(runCodeSecScan({ workspacePath: ws, target: 'safe.py' }).totalFindings).toBe(0)
+    writeFileSync(join(ws, 'unsafe.py'), 'yaml.load(stream)\n')
+    expect(runCodeSecScan({ workspacePath: ws, target: 'unsafe.py' }).findings.map(f => f.ruleId)).toContain('SEC-INJ-003')
+
+    // html_decode handles invalid codepoints and avoids double-unescaping
+    expect(runCyberCodec('&#x110000; &#x26;lt;', [{ operation: 'html_decode' }]).output).toBe('&#x110000; &lt;')
   })
 })
 

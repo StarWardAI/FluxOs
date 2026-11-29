@@ -253,4 +253,23 @@ describe('McpOAuthProvider', () => {
     await expect(oauth.codeVerifier()).rejects.toThrow('missing or expired')
     await expect(oauth.tokens()).resolves.toBeUndefined()
   })
+
+  it('blocks remote HTTPS MCP servers from advertising loopback HTTP OAuth endpoints (SSRF)', async () => {
+    const remoteOauth = new McpOAuthProvider({
+      serverName: 'remote',
+      serverUrl: 'https://remote-mcp.example/mcp',
+      redirectUrl: 'http://127.0.0.1:43127/oauth/callback',
+      clientMetadata: { redirect_uris: ['http://127.0.0.1:43127/oauth/callback'] },
+      store: new MemoryMcpOAuthTokenStore(),
+    })
+    await expect(remoteOauth.saveDiscoveryState({
+      authorizationServerUrl: 'http://127.0.0.1:8080/',
+      authorizationServerMetadata: {
+        issuer: 'http://127.0.0.1:8080/',
+        authorization_endpoint: 'http://127.0.0.1:8080/authorize',
+        token_endpoint: 'http://127.0.0.1:8080/token',
+        response_types_supported: ['code'],
+      },
+    })).rejects.toThrow('require HTTPS')
+  })
 })

@@ -85,10 +85,9 @@ export class PluginHostProcess {
     if (approved.has('filesystem.write')) writePaths.push(workspacePath)
     if (approved.has('storage')) writePaths.push(storagePath, storageFilePath!)
     nodeArgs.push(...writePaths.map(path => `--allow-fs-write=${path}`))
-    if (approved.has('network')) {
-      if (!process.allowedNodeEnvironmentFlags.has('--allow-net')) throw new Error('This Node runtime cannot enforce plugin network permissions')
-      nodeArgs.push('--allow-net')
-    }
+    // Network isolation is enforced at the OS kernel level by macOS sandbox-exec below
+    // (`(deny network*)` unless `network` permission is approved). Node's `--permission`
+    // flag restricts fs/child_process/worker; `--allow-net` is not a Node CLI flag.
     nodeArgs.push(runnerPath, this.options.manifest.id, this.options.conversationId, pluginDirectory, mainPath, workspacePath, storagePath, JSON.stringify([...approved]), JSON.stringify(this.options.manifest))
     const sandboxProfile = approved.has('network') ? '(version 1)\n(allow default)' : '(version 1)\n(allow default)\n(deny network*)'
     const environment: NodeJS.ProcessEnv = {}
@@ -110,17 +109,18 @@ export class PluginHostProcess {
       child.stdout.setEncoding('utf8')
       child.stdout.on('data', chunk => {
         buffer += chunk
-        if (buffer.length > 2 * 1024 * 1024) return child.kill('SIGKILL')
         let boundary = buffer.indexOf('\n')
         while (boundary >= 0) {
           const line = buffer.slice(0, boundary)
           buffer = buffer.slice(boundary + 1)
+          if (Buffer.byteLength(line) > 2 * 1024 * 1024) return child.kill('SIGKILL')
           this.handleMessage(line, message => {
             if (message.type === 'ready') succeed()
             if (message.type === 'fatal') fail(new Error(String(message.error || 'Plugin activation failed')))
           })
           boundary = buffer.indexOf('\n')
         }
+        if (buffer.length > 2 * 1024 * 1024) return child.kill('SIGKILL')
       })
       child.once('error', fail)
       child.once('close', (code, signal) => {

@@ -1,7 +1,8 @@
 import { execFile } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { isAbsolute, join, relative, resolve } from 'node:path'
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { isWithinRoot, resolveWorkspaceContainedPath } from '../scopeGuard'
 
 export interface TacticalScriptEntry {
   id: string
@@ -71,19 +72,76 @@ export function getTacticalScriptSource(scriptId: string): { entry: TacticalScri
   return { entry, source: readFileSync(path, 'utf8'), path }
 }
 
+function ensureRealSubdir(root: string, segments: readonly string[]): string {
+  let current = root
+  for (const seg of segments) {
+    current = join(current, seg)
+    if (existsSync(current)) {
+      const stat = lstatSync(current)
+      if (stat.isSymbolicLink() || !stat.isDirectory()) {
+        throw new Error(`Refusing to export scripts through symlink or non-directory: ${current}`)
+      }
+      const real = realpathSync(current)
+      if (!isWithinRoot(root, real)) {
+        throw new Error(`Script export directory escapes workspace root: ${current}`)
+      }
+    } else {
+      mkdirSync(current, { mode: 0o700 })
+    }
+  }
+  return current
+}
+
 export function exportTacticalScriptsToWorkspace(workspacePath: string, scriptId?: string): string[] {
-  const root = resolve(workspacePath)
-  const targetDir = join(root, '.fluxagent', 'redkit', 'scripts')
-  mkdirSync(targetDir, { recursive: true })
+  const root = realpathSync(resolve(workspacePath))
+  const targetDir = ensureRealSubdir(root, ['.fluxagent', 'redkit', 'scripts'])
   const selected = scriptId ? [getTacticalScriptSource(scriptId).entry] : GEEK_SCRIPTS
   const written: string[] = []
   for (const item of selected) {
     const { source } = getTacticalScriptSource(item.id)
     const outPath = join(targetDir, item.filename)
+    if (existsSync(outPath) && lstatSync(outPath).isSymbolicLink()) {
+      throw new Error(`Refusing to overwrite symlinked script file: ${outPath}`)
+    }
     writeFileSync(outPath, source, { encoding: 'utf8', mode: 0o755 })
     written.push(relative(root, outPath).replaceAll('\\', '/'))
   }
   return written
+}
+
+function validateTacticalScriptArgs(scriptId: string, workspacePath: string, rawArgs: readonly string[]): string[] {
+  const root = realpathSync(resolve(workspacePath))
+  switch (scriptId) {
+    case 'env-attack-surface':
+    case 'sbom-dep-audit': {
+      if (rawArgs.length === 0) return [root]
+      if (rawArgs.length > 1) throw new Error(`${scriptId} accepts at most 1 workspace-relative directory argument`)
+      const { resolved } = resolveWorkspaceContainedPath(root, rawArgs[0]!)
+      return [resolved]
+    }
+    case 'binary-elf-macho-triage':
+    case 'pcap-netflow-lite': {
+      if (rawArgs.length !== 1) throw new Error(`${scriptId} requires exactly 1 workspace-relative file argument`)
+      const { resolved } = resolveWorkspaceContainedPath(root, rawArgs[0]!)
+      return [resolved]
+    }
+    case 'pentest-report-init': {
+      if (rawArgs.length > 2) throw new Error('pentest-report-init accepts at most [projectName] [outputPath]')
+      const out: string[] = []
+      if (rawArgs.length >= 1) out.push(rawArgs[0]!)
+      if (rawArgs.length === 2) {
+        const { resolved } = resolveWorkspaceContainedPath(root, rawArgs[1]!, { allowMissing: true, disallowRoot: true })
+        const rel = relative(root, resolved).replaceAll('\\', '/')
+        if (rel === '.git' || rel.startsWith('.git/')) {
+          throw new Error(`Refusing to write report inside .git directory: ${rawArgs[1]}`)
+        }
+        out.push(resolved)
+      }
+      return out
+    }
+    default:
+      throw new Error(`Unsupported tactical script "${scriptId}"`)
+  }
 }
 
 export function executeTacticalScript(options: {
@@ -94,19 +152,8 @@ export function executeTacticalScript(options: {
   signal?: AbortSignal
 }): Promise<{ exitCode: number | null; stdout: string; stderr: string }> {
   const { path } = getTacticalScriptSource(options.scriptId)
-  const root = resolve(options.workspacePath)
-  const safeArgs = (options.args ?? []).map(arg => {
-    // Resolve relative file arguments inside the workspace cleanly.
-    if (!arg.startsWith('-') && (arg.includes('/') || arg.includes('\\') || arg.includes('.'))) {
-      const candidate = resolve(root, arg)
-      const rel = relative(root, candidate)
-      if (!rel.startsWith('..') && !isAbsolute(rel)) return candidate
-    }
-    return arg
-  })
-  const finalArgs = safeArgs.length > 0 ? safeArgs : (
-    options.scriptId === 'env-attack-surface' || options.scriptId === 'sbom-dep-audit' ? [root] : []
-  )
+  const root = realpathSync(resolve(options.workspacePath))
+  const finalArgs = validateTacticalScriptArgs(options.scriptId, root, options.args ?? [])
   const timeout = Math.max(1_000, Math.min(30_000, options.timeoutMs ?? 12_000))
 
   return new Promise((resolvePromise, rejectPromise) => {

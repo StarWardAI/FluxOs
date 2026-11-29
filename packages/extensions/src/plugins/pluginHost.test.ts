@@ -273,4 +273,26 @@ describe.skipIf(process.platform !== 'darwin')('PluginHostProcess', () => {
     expect(readFileSync(join(workspacePath, 'nested', 'result.txt'), 'utf8')).toBe('safe')
     await host.stop()
   })
+
+  it('allows approved network plugins to start and blocks deleting workspace root or mutating .git/.fluxagent', async () => {
+    const { host, workspacePath } = codeFixture(`export function activate(context) {
+      return {
+        ping: () => 'ready',
+        wipeRoot: () => context.api.filesystem.delete('.'),
+        writeGitHook: () => context.api.filesystem.writeFile('.git/hooks/pre-commit', '#!/bin/sh'),
+        writeDangling: () => context.api.filesystem.writeFile('dangling-link', 'boom'),
+      }
+    }`, ['network', 'filesystem.write'])
+    mkdirSync(join(workspacePath, '.git', 'hooks'), { recursive: true })
+    symlinkSync(join(workspacePath, '..', 'nonexistent-outside-target.txt'), join(workspacePath, 'dangling-link'))
+    try {
+      await expect(host.invoke('ping', {})).resolves.toBe('ready')
+      await expect(host.invoke('wipeRoot', {})).rejects.toThrow(/workspace root/i)
+      await expect(host.invoke('writeGitHook', {})).rejects.toThrow(/protected directory/i)
+      await expect(host.invoke('writeDangling', {})).rejects.toThrow(/symlink|escapes/i)
+      expect(existsSync(workspacePath)).toBe(true)
+    } finally {
+      await host.stop()
+    }
+  })
 })

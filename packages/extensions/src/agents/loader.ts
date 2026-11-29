@@ -1,5 +1,5 @@
-import { existsSync, readFileSync, readdirSync, statSync } from 'fs'
-import { join } from 'path'
+import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from 'fs'
+import { isAbsolute, join, relative, resolve, sep } from 'path'
 import type { SubAgentDefinition, SubAgentThinking } from '@fluxos/contracts/subAgentTypes'
 
 // ── Frontmatter 解析 ──────────────────────────────────────────────
@@ -251,9 +251,16 @@ export function loadAgentsFromDir(workspacePath: string): LoadedAgent[] {
   const agentsDir = join(workspacePath, '.fluxagent', 'agents')
   if (existsSync(agentsDir) === false) return []
 
+  let workspaceReal: string
   let entries: string[]
   try {
-    entries = readdirSync(agentsDir)
+    workspaceReal = realpathSync(resolve(workspacePath))
+    const dirStat = lstatSync(agentsDir)
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return []
+    const agentsReal = realpathSync(agentsDir)
+    const relDir = relative(workspaceReal, agentsReal)
+    if (relDir === '..' || relDir.startsWith(`..${sep}`) || isAbsolute(relDir)) return []
+    entries = readdirSync(agentsReal)
   } catch {
     return []
   }
@@ -262,12 +269,17 @@ export function loadAgentsFromDir(workspacePath: string): LoadedAgent[] {
   for (const entry of entries) {
     if (entry.endsWith('.md') === false) continue
     const fullPath = join(agentsDir, entry)
+    let realFile: string
     try {
-      if (statSync(fullPath).isFile() === false) continue
+      const st = lstatSync(fullPath)
+      if (st.isSymbolicLink() || st.isFile() === false || st.size > 512 * 1024) continue
+      realFile = realpathSync(fullPath)
+      const relFile = relative(workspaceReal, realFile)
+      if (relFile === '..' || relFile.startsWith(`..${sep}`) || isAbsolute(relFile)) continue
     } catch {
       continue
     }
-    agents.push(loadAgentFromFile(fullPath, 'project'))
+    agents.push(loadAgentFromFile(realFile, 'project'))
   }
   return agents
 }

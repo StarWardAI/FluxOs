@@ -135,14 +135,22 @@ function applySingleOperation(input: string, step: CodecStep): string {
         .replaceAll('"', '&quot;')
         .replaceAll("'", '&#39;')
     case 'html_decode':
-      return input
-        .replace(/&#x([0-9a-fA-F]+);/g, (_, hex: string) => String.fromCodePoint(parseInt(hex, 16)))
-        .replace(/&#(\d+);/g, (_, dec: string) => String.fromCodePoint(parseInt(dec, 10)))
-        .replaceAll('&quot;', '"')
-        .replaceAll('&#39;', "'")
-        .replaceAll('&lt;', '<')
-        .replaceAll('&gt;', '>')
-        .replaceAll('&amp;', '&')
+      return input.replace(/&(?:#x([0-9a-fA-F]+)|#(\d+)|(quot|apos|#39|lt|gt|amp));/g, (full, hex?: string, dec?: string, named?: string) => {
+        if (hex !== undefined || dec !== undefined) {
+          const cp = hex !== undefined ? parseInt(hex, 16) : parseInt(dec!, 10)
+          if (!Number.isSafeInteger(cp) || cp < 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return full
+          return String.fromCodePoint(cp)
+        }
+        switch (named) {
+          case 'quot': return '"'
+          case 'apos':
+          case '#39': return "'"
+          case 'lt': return '<'
+          case 'gt': return '>'
+          case 'amp': return '&'
+          default: return full
+        }
+      })
     case 'rot13':
       return input.replace(/[A-Za-z]/g, ch => {
         const base = ch <= 'Z' ? 65 : 97
@@ -200,15 +208,27 @@ function applySingleOperation(input: string, step: CodecStep): string {
   }
 }
 
+const MAX_CODEC_STEPS = 16
+const MAX_CODEC_INTERMEDIATE_CHARS = 4 * 1024 * 1024
+
 export function runCyberCodec(input: string, steps: readonly CodecStep[]): {
   output: string
   trace: Array<{ step: number; operation: CodecOperation; preview: string }>
 } {
   if (!steps.length) throw new Error('At least one codec operation is required')
+  if (steps.length > MAX_CODEC_STEPS) {
+    throw new Error(`Codec pipeline exceeds maximum step limit (${MAX_CODEC_STEPS})`)
+  }
+  if (input.length > MAX_CODEC_INTERMEDIATE_CHARS) {
+    throw new Error('Codec input exceeds 4 MB in-memory limit')
+  }
   let current = input
   const trace: Array<{ step: number; operation: CodecOperation; preview: string }> = []
   steps.forEach((step, index) => {
     current = applySingleOperation(current, step)
+    if (current.length > MAX_CODEC_INTERMEDIATE_CHARS) {
+      throw new Error(`Codec step ${index + 1} (${step.operation}) exceeded 4 MB output cap`)
+    }
     trace.push({
       step: index + 1,
       operation: step.operation,

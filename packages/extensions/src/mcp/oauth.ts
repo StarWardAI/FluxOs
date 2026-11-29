@@ -71,14 +71,16 @@ export class McpOAuthProvider implements OAuthClientProvider {
   private pendingAuthorizationUrl?: URL
   private readonly options: McpOAuthProviderOptions
   private readonly storageKey: string
+  private readonly allowLoopbackEndpoints: boolean
 
   constructor(options: McpOAuthProviderOptions) {
     const serverUrl = new URL(options.serverUrl)
-    assertSecureUrl(serverUrl)
+    assertSecureUrl(serverUrl, true)
+    this.allowLoopbackEndpoints = isLoopbackUrl(serverUrl)
     this.storageKey = `${options.serverName}:${createHash('sha256').update(serverUrl.href).digest('hex')}`
     this.options = { ...options, serverUrl: serverUrl.href, redirectUrl: String(options.redirectUrl) }
     const redirect = new URL(this.options.redirectUrl)
-    assertSecureUrl(redirect)
+    assertSecureUrl(redirect, true)
     if (redirect.search || redirect.hash) throw new Error('OAuth redirect URL must not include query or fragment')
     if (!options.clientMetadata.redirect_uris?.includes(redirect.href)) throw new Error('OAuth client metadata must include the callback URL')
     if (!options.serverName.trim()) throw new Error('OAuth server name is required')
@@ -127,12 +129,12 @@ export class McpOAuthProvider implements OAuthClientProvider {
 
   async discoveryState(): Promise<OAuthDiscoveryState | undefined> {
     const state = await this.options.store.loadDiscoveryState(this.storageKey)
-    if (state) validateDiscovery(state)
+    if (state) validateDiscovery(state, this.allowLoopbackEndpoints)
     return state
   }
 
   async saveDiscoveryState(state: OAuthDiscoveryState): Promise<void> {
-    validateDiscovery(state)
+    validateDiscovery(state, this.allowLoopbackEndpoints)
     await this.options.store.saveDiscoveryState(this.storageKey, state)
   }
 
@@ -239,7 +241,7 @@ export class McpOAuthProvider implements OAuthClientProvider {
 
   // Never follow a 307/308 carrying authorization codes or tokens to another endpoint.
   private readonly secureFetch: typeof fetch = async (input, init) => {
-    assertSecureUrl(new URL(input instanceof Request ? input.url : String(input)))
+    assertSecureUrl(new URL(input instanceof Request ? input.url : String(input)), this.allowLoopbackEndpoints)
     return (this.options.fetchFn ?? fetch)(input, { ...init, redirect: 'error' })
   }
 
@@ -264,21 +266,25 @@ function clone<T>(value: T | undefined): T | undefined {
   return value === undefined ? undefined : structuredClone(value)
 }
 
-function assertSecureUrl(url: URL): void {
-  const loopback = ['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname)
+function isLoopbackUrl(url: URL): boolean {
+  return ['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname)
+}
+
+function assertSecureUrl(url: URL, allowLoopbackHttp = true): void {
+  const loopback = allowLoopbackHttp && isLoopbackUrl(url)
   if (url.username || url.password || url.hash || (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback))) {
     throw new Error('OAuth URLs require HTTPS or a loopback HTTP fixture, without credentials or fragments')
   }
 }
 
-function validateDiscovery(state: OAuthDiscoveryState): void {
+function validateDiscovery(state: OAuthDiscoveryState, allowLoopbackHttp = true): void {
   const issuer = new URL(state.authorizationServerUrl)
-  assertSecureUrl(issuer)
+  assertSecureUrl(issuer, allowLoopbackHttp)
   const metadata = state.authorizationServerMetadata
   if (!metadata) throw new Error('OAuth authorization server metadata is required')
   if (new URL(metadata.issuer).href !== issuer.href) throw new Error('OAuth issuer mismatch')
   for (const name of ['authorization_endpoint', 'token_endpoint', 'registration_endpoint', 'revocation_endpoint']) {
     const endpoint = (metadata as unknown as Record<string, unknown>)[name]
-    if (typeof endpoint === 'string') assertSecureUrl(new URL(endpoint))
+    if (typeof endpoint === 'string') assertSecureUrl(new URL(endpoint), allowLoopbackHttp)
   }
 }

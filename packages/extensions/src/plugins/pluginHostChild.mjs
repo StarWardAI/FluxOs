@@ -1,4 +1,4 @@
-import { readFile, writeFile, open, rename, mkdir, realpath, rm, readdir } from 'node:fs/promises'
+import { readFile, writeFile, open, rename, mkdir, realpath, lstat, rm, readdir } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -23,7 +23,15 @@ function assertWithin(root, value) {
   if (child === '..' || child.startsWith(`..${sep}`) || isAbsolute(child)) throw new Error('Path escapes the allowed root')
 }
 
-async function within(root, value) {
+function assertProtectedPathNotMutated(root, target, disallowRoot = false) {
+  const rel = relative(root, target).split(sep).join('/')
+  if (disallowRoot && rel === '') throw new Error('Operation cannot target the workspace root')
+  if (rel === '.git' || rel.startsWith('.git/') || rel === '.fluxagent' || rel.startsWith('.fluxagent/')) {
+    throw new Error(`Plugin filesystem write access to protected directory is denied: ${rel}`)
+  }
+}
+
+async function within(root, value, options = {}) {
   const lexicalRoot = resolve(root)
   const requestedPath = resolve(lexicalRoot, value)
   assertWithin(lexicalRoot, requestedPath)
@@ -33,10 +41,19 @@ async function within(root, value) {
   let existingPath = requestedPath
   while (true) {
     try {
-      existingPath = await realpath(existingPath)
+      const stat = await lstat(existingPath)
+      if (stat.isSymbolicLink()) {
+        // Reject dangling symlinks and verify resolved symlink targets remain inside normalizedRoot.
+        existingPath = await realpath(existingPath)
+      } else {
+        existingPath = await realpath(existingPath)
+      }
       break
     } catch (error) {
       if (error?.code !== 'ENOENT') throw error
+      // If lstat succeeded on a symlink and realpath threw ENOENT, it's a dangling symlink — reject it!
+      const isDangling = await lstat(existingPath).then(s => s.isSymbolicLink(), () => false)
+      if (isDangling) throw new Error('Path traverses a broken symlink')
       const parent = dirname(existingPath)
       if (parent === existingPath) throw error
       missingSegments.unshift(basename(existingPath))
@@ -45,6 +62,7 @@ async function within(root, value) {
   }
   const normalizedValue = resolve(existingPath, ...missingSegments)
   assertWithin(normalizedRoot, normalizedValue)
+  if (options.write) assertProtectedPathNotMutated(normalizedRoot, normalizedValue, options.disallowRoot === true)
   return normalizedValue
 }
 
@@ -96,10 +114,10 @@ const context = Object.freeze({
     }),
     filesystem: Object.freeze({
       async readFile(path) { requirePermission('filesystem.read'); return readFile(await within(workspacePath, path), 'utf8') },
-      async writeFile(path, content) { requirePermission('filesystem.write'); const target = await within(workspacePath, path); await mkdir(dirname(target), { recursive: true }); await writeFile(target, String(content)) },
+      async writeFile(path, content) { requirePermission('filesystem.write'); const target = await within(workspacePath, path, { write: true, disallowRoot: true }); await mkdir(dirname(target), { recursive: true }); await writeFile(target, String(content)) },
       async readDirectory(path = '.') { requirePermission('filesystem.read'); return readdir(await within(workspacePath, path)) },
-      async delete(path) { requirePermission('filesystem.write'); return rm(await within(workspacePath, path), { recursive: true, force: true }) },
-      async mkdir(path) { requirePermission('filesystem.write'); return mkdir(await within(workspacePath, path), { recursive: true }) },
+      async delete(path) { requirePermission('filesystem.write'); return rm(await within(workspacePath, path, { write: true, disallowRoot: true }), { recursive: true, force: true }) },
+      async mkdir(path) { requirePermission('filesystem.write'); return mkdir(await within(workspacePath, path, { write: true }), { recursive: true }) },
     }),
     tools: Object.freeze({
       registerTool(tool, handler) {
