@@ -10,9 +10,9 @@ function setup(root?: string) {
   if (!root) { root = mkdtempSync(join(tmpdir(), 'flux-longterm-')); roots.push(root) }
   const hits: MemoryHistoryHit[] = [{ id: 'chunk', conversationId: 'c', messageId: 'm', workspaceId: 'a', title: '部署', kind: 'user', text: '部署端口为 43891，必须先检查构建。', offset: 0, digest: 'original', updatedAt: 1, score: 1 }]
   const history: MemoryHistorySource = {
-    search: vi.fn(request => hits.filter(hit => request.acrossProjects || hit.workspaceId === 'a')),
+    search: vi.fn(async request => hits.filter(hit => request.acrossProjects || hit.workspaceId === 'a')),
     read: request => hits.find(hit => hit.conversationId === request.conversationId && hit.messageId === request.messageId && hit.offset === request.offset),
-    pending: (checkpoints, budget, excluded) => hits.filter(hit => checkpoints[hit.id] !== hit.digest && !excluded?.includes(`${hit.conversationId}:${hit.messageId}`)),
+    pending: async (checkpoints, budget, excluded) => hits.filter(hit => checkpoints[hit.id] !== hit.digest && !excluded?.includes(`${hit.conversationId}:${hit.messageId}`)),
   }
   let now = Date.parse('2026-10-18T12:00:00Z')
   const memory = new LongTermMemory(join(root, 'global'), join(root, 'a'), 'a', history, () => now)
@@ -30,6 +30,16 @@ describe('durable memory synthesis', () => {
     expect(generate).toHaveBeenCalledTimes(1)
     expect(memory.status().callsToday).toBe(1)
   })
+  it('uses the indexed evidence validator when preparing saved summaries', async () => {
+    const { memory, generate, signal, history, hits } = setup()
+    await memory.consolidate(generate, signal)
+    const reads = vi.spyOn(history, 'read')
+    history.validate = vi.fn(refs => refs.map(ref => hits.some(hit =>
+      hit.conversationId === ref.conversationId && hit.messageId === ref.messageId && hit.digest === ref.digest)))
+    expect(await memory.consolidate(generate, signal)).toBe(false)
+    expect(history.validate).toHaveBeenCalledWith([expect.objectContaining({ messageId: 'm', digest: 'original' })])
+    expect(reads).not.toHaveBeenCalled()
+  })
   it('advances only the one conversation actually included in a bounded synthesis request', async () => {
     const { memory, generate, signal, hits } = setup()
     hits.push({ ...hits[0], id: 'other', conversationId: 'other-conversation', messageId: 'other-message', digest: 'other-original' })
@@ -46,7 +56,7 @@ describe('durable memory synthesis', () => {
     const { memory, generate, signal, history, hits } = setup()
     hits[0].text = '原始背景'.repeat(400)
     for (let i = 1; i < 9; i++) hits.push({ ...hits[0], id: `chunk-${i}`, messageId: `message-${i}` })
-    history.pending = (checkpoints, budget) => {
+    history.pending = async (checkpoints, budget) => {
       const result: MemoryHistoryHit[] = []; let total = 0
       for (const hit of hits) { const cost = JSON.stringify(hit).length + 2; if (total + cost > budget) break; if (checkpoints[hit.id] !== hit.digest) { result.push(hit); total += cost } }
       return result
@@ -87,7 +97,7 @@ describe('durable memory synthesis', () => {
     const { memory, generate, signal, history, root } = setup(); await memory.consolidate(generate, signal)
     memory.update(memory.records()[0].id, { status: 'rejected' })
     const reopened = new LongTermMemory(join(root, 'global'), join(root, 'a'), 'a', history)
-    expect(reopened.search('部署')).toEqual([]); expect(reopened.read('c', 'm')).toBeUndefined()
+    expect(await reopened.search('部署')).toEqual([]); expect(reopened.read('c', 'm')).toBeUndefined()
     expect(reopened.status().summaries).toEqual([])
     expect(await reopened.consolidate(generate, signal)).toBe(false)
     expect(reopened.records()).toEqual([])
@@ -95,15 +105,26 @@ describe('durable memory synthesis', () => {
   it('respects project policy, disable switches, cancellation and persisted budget across instances', async () => {
     const { memory, generate, signal, history, root, hits, clock } = setup()
     expect(memory.policy().crossProjectHistory).toBe(false)
-    memory.search('部署'); expect(history.search).toHaveBeenLastCalledWith(expect.objectContaining({ acrossProjects: false }))
+    await memory.search('部署'); expect(history.search).toHaveBeenLastCalledWith(expect.objectContaining({ acrossProjects: false }), undefined)
     memory.setPolicy({ ...memory.policy(), crossProjectHistory: true, maxCallsPerDay: 1 })
-    memory.search('部署'); expect(history.search).toHaveBeenLastCalledWith(expect.objectContaining({ acrossProjects: true }))
+    await memory.search('部署'); expect(history.search).toHaveBeenLastCalledWith(expect.objectContaining({ acrossProjects: true }), undefined)
     await memory.consolidate(generate, signal); hits[0].digest = 'next'
     const reopened = new LongTermMemory(join(root, 'global'), join(root, 'a'), 'a', history, clock)
     expect(await reopened.consolidate(generate, signal)).toBe(false)
     memory.setPolicy({ ...memory.policy(), referenceHistory: false })
-    expect(memory.search('部署')).toEqual([]); expect(memory.read('c', 'm')).toBeUndefined()
+    expect(await memory.search('部署')).toEqual([]); expect(memory.read('c', 'm')).toBeUndefined()
     expect(await memory.consolidate(generate, AbortSignal.abort())).toBe(false)
+  })
+  it('rechecks project permissions when an index response was already in flight', async () => {
+    const { memory, history, hits } = setup()
+    const foreign = { ...hits[0], workspaceId: 'b' }
+    let deliver!: (results: MemoryHistoryHit[]) => void
+    vi.mocked(history.search).mockImplementationOnce(() => new Promise(resolve => { deliver = resolve }))
+    memory.setPolicy({ ...memory.policy(), crossProjectHistory: true })
+    const search = memory.search('部署')
+    memory.setPolicy({ ...memory.policy(), crossProjectHistory: false })
+    deliver([foreign, hits[0]])
+    await expect(search).resolves.toEqual([hits[0]])
   })
   it('uses one persisted lease across runtimes and preserves a user correction', async () => {
     const { memory, generate, signal, history, root, hits, clock } = setup()

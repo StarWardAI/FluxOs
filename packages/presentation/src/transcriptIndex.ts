@@ -10,6 +10,8 @@ export class TranscriptIndex {
   private readonly versions = new Map<string, { value: unknown; revision: number }>()
   private revision = 0
 
+  get version(): number { return this.revision }
+
   setTurn(turn: AgentTurn): void {
     this.turns.set(turn.id, turn)
     this.record(`turn:${turn.id}`, turn)
@@ -44,6 +46,7 @@ export class TranscriptIndex {
   }
 
   reset(turns: readonly AgentTurn[] = []): void {
+    if (this.versions.size) this.revision++
     this.turns.clear()
     this.calls.clear()
     this.results.clear()

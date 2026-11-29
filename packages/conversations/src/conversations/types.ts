@@ -2,7 +2,7 @@ import type { AgentAttachment, AgentCapabilitySelection, AgentMode, AgentTurn, A
 import type { ContextCompactionState, ContextSegment } from '@fluxos/contracts/stateTypes'
 import type { ContextReservoirEntry } from '@fluxos/contracts/stateTypes'
 import type { WorkExecutionSnapshot } from '@fluxos/contracts/workExecutionTypes'
-import type { ModelSurfaceState } from '@fluxos/contracts/modelSurfaceTypes'
+import type { ModelSurfaceSnapshotPlacement, ModelSurfaceState } from '@fluxos/contracts/modelSurfaceTypes'
 import type { WorkflowInstanceState } from '@fluxos/contracts/workflowSurfaceTypes'
 import type { AnyConversationEvent } from '../events/index'
 
@@ -29,6 +29,8 @@ export interface PersistedConversation extends ConversationMeta {
   contextCompactionState?: ContextCompactionState | null
   workExecution?: WorkExecutionSnapshot
   modelSurface?: ModelSurfaceState
+  modelSurfaceSnapshots?: ModelSurfaceSnapshotPlacement[]
+  preparedCompactionFilesFor?: string
   interactionState?: ConversationInteractionState
   recovery?: {
     interrupted: boolean

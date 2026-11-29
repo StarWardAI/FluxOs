@@ -102,6 +102,44 @@ describe('cross-lifecycle write ownership', () => {
     next?.()
   })
 
+  it('scopes apply_patch locks to target paths so disjoint patches and memory writes do not block each other', () => {
+    const root = workspace()
+    const patchTool = getToolByName('apply_patch')!
+    const rememberTool = getToolByName('remember')!
+    const patchA: ToolCall = {
+      id: 'patch-a',
+      name: 'apply_patch',
+      arguments: { patch: '*** Begin Patch\n*** Add File: src/a.ts\n+export const a = 1\n*** End Patch' },
+    }
+    const patchB: ToolCall = {
+      id: 'patch-b',
+      name: 'apply_patch',
+      arguments: { patch: '*** Begin Patch\n*** Add File: src/b.ts\n+export const b = 2\n*** End Patch' },
+    }
+    const patchOverlap: ToolCall = {
+      id: 'patch-overlap',
+      name: 'apply_patch',
+      arguments: { patch: '*** Begin Patch\n*** Add File: src/a.ts\n+export const a = 3\n*** End Patch' },
+    }
+    const releaseA = acquireToolWrite(patchA, patchTool, { workspacePath: root })!
+    expect(releaseA).toBeTypeOf('function')
+    try {
+      expect(acquireToolWrite(patchOverlap, patchTool, { workspacePath: root })).toBeUndefined()
+      const releaseB = acquireToolWrite(patchB, patchTool, { workspacePath: root })
+      expect(releaseB).toBeTypeOf('function')
+      releaseB?.()
+      const releaseMem = acquireToolWrite(
+        { id: 'mem', name: 'remember', arguments: { text: 'note' } },
+        rememberTool,
+        { memoryRoot: join(root, '.fluxagent', 'memory') },
+      )
+      expect(releaseMem).toBeTypeOf('function')
+      releaseMem?.()
+    } finally {
+      releaseA()
+    }
+  })
+
   it('uses a coarse domain for unknown external effects and releases it on failure', async () => {
     const failing = lifecycle(async () => { throw new Error('unknown external outcome') })
     expect(await failing.execute(call('failed'))).toMatchObject({ isError: true, recovery: { effects: 'unknown' } })

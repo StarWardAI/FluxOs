@@ -673,6 +673,9 @@ describe.sequential('ConversationManager journal integration', () => {
     const turns: AgentTurn[] = [{ id: 'user-1', role: 'user', content: 'V2 only', timestamp: 101 }]
     const session = { id: 'conversation-v2', mode: 'vibe' as const, turns, createdAt: 100, updatedAt: 101 }
     const engine = {
+      setUserRuntimeContextRecorder: vi.fn(),
+      setModelSurfaceSnapshotRecorder: vi.fn(),
+      setContextCompactionRecorder: vi.fn(),
       getSession: () => session,
       getFullConversationTurns: () => turns,
       getContextSegments: () => [],
@@ -713,6 +716,9 @@ describe.sequential('ConversationManager journal integration', () => {
     const v2Root = join(directory, 'canonical-v2')
     const manager = new ConversationManager(
       {
+        setUserRuntimeContextRecorder: vi.fn(),
+        setModelSurfaceSnapshotRecorder: vi.fn(),
+        setContextCompactionRecorder: vi.fn(),
         getSession: () => session,
         getFullConversationTurns: () => turns,
         getContextSegments: () => [],
@@ -778,7 +784,7 @@ describe.sequential('ConversationManager journal integration', () => {
       model: 'updated-model',
     })
     expect(projection.items.filter(item => item.kind === 'user_message')).toEqual([
-      expect.objectContaining({ payload: { text: 'Canonical prompt', attachmentIds: [] } }),
+      expect.objectContaining({ payload: { text: 'Canonical prompt' } }),
     ])
     const events = new ConversationEventStoreV2(join(v2Root, 'events')).readAll(session.id)
     expect(events.filter(event => event.type === 'item.created' && event.payload.item.kind === 'user_message')).toHaveLength(1)
@@ -789,6 +795,9 @@ describe.sequential('ConversationManager journal integration', () => {
     const turns: AgentTurn[] = []
     const session = { id: 'cli-command-1', mode: 'vibe' as const, turns, createdAt: 100, updatedAt: 100 }
     const engine = {
+      setUserRuntimeContextRecorder: vi.fn(),
+      setModelSurfaceSnapshotRecorder: vi.fn(),
+      setContextCompactionRecorder: vi.fn(),
       getSession: () => session,
       getFullConversationTurns: () => turns,
       getContextSegments: () => [],
@@ -871,6 +880,9 @@ describe.sequential('ConversationManager journal integration', () => {
     const turns: AgentTurn[] = []
     const session = { id: 'conversation-v2', mode: 'vibe' as const, turns, createdAt: 100, updatedAt: 100 }
     const engine = {
+      setUserRuntimeContextRecorder: vi.fn(),
+      setModelSurfaceSnapshotRecorder: vi.fn(),
+      setContextCompactionRecorder: vi.fn(),
       getSession: () => session,
       getFullConversationTurns: () => turns,
       getContextSegments: () => [],
@@ -902,6 +914,9 @@ describe.sequential('ConversationManager journal integration', () => {
     const turns: AgentTurn[] = []
     const session = { id: 'approval-only', mode: 'vibe' as const, turns, createdAt: 100, updatedAt: 100 }
     const engine = {
+      setUserRuntimeContextRecorder: vi.fn(),
+      setModelSurfaceSnapshotRecorder: vi.fn(),
+      setContextCompactionRecorder: vi.fn(),
       getSession: () => session,
       getFullConversationTurns: () => turns,
       getContextSegments: () => [],
@@ -946,6 +961,9 @@ describe.sequential('ConversationManager journal integration', () => {
     const turns: AgentTurn[] = []
     const session = { id: 'startup-sequence', mode: 'vibe' as const, turns, createdAt: 100, updatedAt: 100 }
     const engine = {
+      setUserRuntimeContextRecorder: vi.fn(),
+      setModelSurfaceSnapshotRecorder: vi.fn(),
+      setContextCompactionRecorder: vi.fn(),
       getSession: () => session,
       getFullConversationTurns: () => turns,
       getContextSegments: () => [],

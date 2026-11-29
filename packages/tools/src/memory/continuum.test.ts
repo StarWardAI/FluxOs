@@ -31,9 +31,9 @@ function setup(options?: { policy?: Partial<MemoryPolicy> }) {
     hit('h3', 'c2', 'm1', 'FluxOs 内核拆分完成', now - 3_600_000),
   ]
   const history: MemoryHistorySource = {
-    search: vi.fn(request => hits.filter(hit => (request.acrossProjects || hit.workspaceId === 'a') && hit.text.includes(request.query))),
+    search: vi.fn(async request => hits.filter(hit => (request.acrossProjects || hit.workspaceId === 'a') && hit.text.includes(request.query))),
     read: request => hits.find(h => h.conversationId === request.conversationId && h.messageId === request.messageId && h.offset === request.offset),
-    pending: checkpoints => hits.filter(h => checkpoints[h.id] !== h.digest),
+    pending: async checkpoints => hits.filter(h => checkpoints[h.id] !== h.digest),
   }
   const store = new ContinuumStore(join(root, 'memory'), 'a', () => now)
   const policy: MemoryPolicy = { ...DEFAULT_MEMORY_POLICY, ...options?.policy }
@@ -230,55 +230,55 @@ describe('continuum store', () => {
 })
 
 describe('continuum recall routing', () => {
-  it('routes recent to summaries plus the latest rollups', () => {
+  it('routes recent to summaries plus the latest rollups', async () => {
     const { store } = setup()
     store.appendDaily('2026-10-24', [{ conversationId: 'c2', title: '会话 c2', workspaceId: 'a', summary: '', keyDetails: [{ text: 'FluxOs 内核拆分完成', refs: [] }] }])
-    const result = routeRecall({ depth: 'recent' }, { store, now: () => Date.parse('2026-10-24T12:00:00Z'), summaries: () => [{ conversationId: 'c1', title: '会话 c1', text: '与阿澄推进展示会筹备', updatedAt: 1, evidence: [] }] })
+    const result = await routeRecall({ depth: 'recent' }, { store, now: () => Date.parse('2026-10-24T12:00:00Z'), summaries: () => [{ conversationId: 'c1', title: '会话 c1', text: '与阿澄推进展示会筹备', updatedAt: 1, evidence: [] }] })
     expect(result.sections.map(section => section.kind)).toEqual(['summary', 'rollup'])
   })
 
-  it('routes topic through entity dossiers and matched rollups', () => {
+  it('routes topic through entity dossiers and matched rollups', async () => {
     const { store } = setup()
     store.upsertEntity({ name: '阿澄', kind: 'person', aliases: [], summary: '展示会合作者', events: [{ date: '2026-10-21', at: 0, text: '确定分工与预算上限 5000 元', refs: [] }] })
-    const result = routeRecall({ depth: 'topic', query: '阿澄' }, { store })
+    const result = await routeRecall({ depth: 'topic', query: '阿澄' }, { store })
     expect(result.sections[0]).toMatchObject({ kind: 'entity', title: expect.stringContaining('阿澄') })
     expect(result.sections[0].text).toContain('5000')
   })
 
-  it('routes deep across rollups and message history with provenance next reads', () => {
+  it('routes deep across rollups and message history with provenance next reads', async () => {
     const { store, hits } = setup()
     store.appendDaily('2026-10-21', [{ conversationId: 'c1', title: '会话 c1', workspaceId: 'a', summary: '', keyDetails: [{ text: '和阿澄确定了展示会的分工', refs: [{ conversationId: 'c1', messageId: 'm1', offset: 0, digest: digestFor('h1') }] }] }])
-    const result = routeRecall({ depth: 'deep', query: '阿澄' }, { store, searchMessages: (query, limit) => hits.filter(hit => hit.text.includes(query)).slice(0, limit) })
+    const result = await routeRecall({ depth: 'deep', query: '阿澄' }, { store, searchMessages: async (query, limit) => hits.filter(hit => hit.text.includes(query)).slice(0, limit) })
     const kinds = result.sections.map(section => section.kind)
     expect(kinds).toContain('rollup')
     const message = result.sections.find(section => section.kind === 'message')
     expect(message?.nextReads).toEqual([{ conversationId: 'c1', messageId: 'm1', offset: 0 }])
   })
 
-  it('filters cross-workspace person events that cannot be read under policy', () => {
+  it('filters cross-workspace person events that cannot be read under policy', async () => {
     const { store } = setup()
     store.upsertEntity({ name: '阿澄', kind: 'person', summary: '跨项目人物', events: [
       { date: '2026-10-21', at: 0, text: '本工作区事件', refs: [{ conversationId: 'c1', messageId: 'm1', offset: 0, digest: digestFor('h1') }] },
       { date: '2026-10-22', at: 0, text: '外部工作区事件', refs: [{ conversationId: 'other', messageId: 'm9', offset: 0, digest: digestFor('foreign') }] },
     ] })
-    const result = routeRecall({ depth: 'topic', query: '阿澄' }, { store, readRef: ref => ref.conversationId === 'c1' })
+    const result = await routeRecall({ depth: 'topic', query: '阿澄' }, { store, readRef: ref => ref.conversationId === 'c1' })
     const entity = result.sections.find(section => section.kind === 'entity')
     expect(entity?.text).toContain('本工作区事件')
     expect(entity?.text).not.toContain('外部工作区事件')
   })
 
-  it('validates rollup evidence in one batched call per document', () => {
+  it('validates rollup evidence in one batched call per document', async () => {
     const { store } = setup()
     store.appendDaily('2026-10-24', [{ conversationId: 'c2', title: '会话 c2', workspaceId: 'a', summary: '', keyDetails: [
       { text: '细节一', refs: [{ conversationId: 'c2', messageId: 'm1', offset: 0, digest: digestFor('h3') }] },
       { text: '细节二', refs: [{ conversationId: 'c2', messageId: 'm2', offset: 0, digest: digestFor('h4') }] },
     ] }])
     const validate = vi.fn(() => [true, true])
-    routeRecall({ depth: 'recent' }, { store, now: () => Date.parse('2026-10-24T12:00:00Z'), validateRefs: validate })
+    await routeRecall({ depth: 'recent' }, { store, now: () => Date.parse('2026-10-24T12:00:00Z'), validateRefs: validate })
     expect(validate).toHaveBeenCalledTimes(1)
   })
 
-  it('drops rollup details whose evidence no longer validates', () => {
+  it('drops rollup details whose evidence no longer validates', async () => {
     const { store } = setup()
     store.appendDaily('2026-10-24', [
       { conversationId: 'c2', title: '会话 c2', workspaceId: 'a', summary: '', keyDetails: [
@@ -286,7 +286,7 @@ describe('continuum recall routing', () => {
         { text: '已被篡改的细节', refs: [{ conversationId: 'c2', messageId: 'm2', offset: 0, digest: digestFor('gone') }] },
       ] },
     ])
-    const result = routeRecall({ depth: 'recent' }, { store, now: () => Date.parse('2026-10-24T12:00:00Z'),
+    const result = await routeRecall({ depth: 'recent' }, { store, now: () => Date.parse('2026-10-24T12:00:00Z'),
       validateRefs: refs => refs.map(ref => ref.digest === digestFor('gone') ? false : true) })
     const rollup = result.sections.find(section => section.kind === 'rollup')
     expect(rollup?.text).toContain('仍然有效的细节')

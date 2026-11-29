@@ -2,14 +2,18 @@ import { isModelRequestRecord } from '@fluxos/contracts/modelUsage'
 import { basename, isAbsolute, relative, resolve } from 'node:path'
 import type { AgentTurn, ToolCall, ToolResult } from '@fluxos/contracts/agentTypes'
 import { copyToolResultDetails, toolResultCallStatus } from '@fluxos/contracts/toolResultData'
-import type { WorkActivity, WorkExecutionSnapshot, WorkRunStatus } from '@fluxos/contracts/workExecutionTypes'
+import type { WorkActivity, WorkExecutionSnapshot, WorkRun } from '@fluxos/contracts/workExecutionTypes'
 import type { AnyConversationEvent } from '@fluxos/contracts/conversationEvent'
 import type { PersistedConversation } from './types'
+import { contextCheckpoint, contextCheckpointEventId } from './conversationContextCheckpoint'
+import { conversationUserMessage } from './conversationAttachments'
+import { CONVERSATION_TURN_METADATA_FIELDS } from './conversationV2Types'
 import type {
   AnyAppendConversationEventV2Input,
   ConversationItemV2,
   ConversationRecordV2,
   ConversationV2Provenance,
+  ConversationV2RunStatus,
   ConversationV2Source,
   PortablePathRef,
 } from './conversationV2Types'
@@ -78,7 +82,7 @@ export function portablePathRefsForToolValue(workspacePath: string, workspaceId:
   return refs
 }
 
-function messageItem(conversation: PersistedConversation, turn: AgentTurn): ConversationItemV2 {
+function messageItem(conversation: PersistedConversation, turn: AgentTurn, attachmentRoot?: string): ConversationItemV2 {
   const ids = conversationV2IdFactory(conversation.id)
   const kind = turn.role === 'assistant' ? 'assistant_message' : 'user_message'
   const turnId = ids.normalize('turn', turn.id)
@@ -93,7 +97,7 @@ function messageItem(conversation: PersistedConversation, turn: AgentTurn): Conv
   }
   return kind === 'assistant_message'
     ? { ...base, kind, payload: { text: turn.content } }
-    : { ...base, kind, payload: { text: turn.content, attachmentIds: turn.metadata?.attachments?.map(attachment => ids.normalize('attachment', attachment.id)) ?? [] } }
+    : { ...base, kind, payload: conversationUserMessage(turn, attachmentRoot) }
 }
 
 function toolCallItem(conversation: PersistedConversation, workspaceId: string, turn: AgentTurn, toolCall: ToolCall): ConversationItemV2 {
@@ -143,18 +147,19 @@ function toolResultItem(conversation: PersistedConversation, workspaceId: string
   }
 }
 
-function projectRunStatus(status: WorkRunStatus): 'pending' | 'running' | 'waiting' | 'completed' | 'partial' | 'failed' | 'cancelled' {
-  if (status === 'waiting' || status === 'paused') return 'waiting'
-  return status
+function projectRunStatus(run: WorkRun): ConversationV2RunStatus {
+  if (run.phase === 'aborting') return 'stopping'
+  if (run.status === 'waiting' || run.status === 'paused') return 'waiting'
+  return run.status
 }
 
-function canonicalRunStatus(event: Extract<AnyConversationEvent, { type: 'run.state_changed' }>): 'pending' | 'running' | 'waiting' | 'completed' | 'failed' | 'cancelled' {
+function canonicalRunStatus(event: Extract<AnyConversationEvent, { type: 'run.state_changed' }>): ConversationV2RunStatus {
   const phase = event.payload.state.phase
   if (phase === 'idle') return 'pending'
   if (phase === 'awaiting_approval' || phase === 'awaiting_input' || phase === 'paused') return 'waiting'
   if (phase === 'completed') return 'completed'
   if (phase === 'recoverable_error') return 'failed'
-  if (phase === 'aborting') return 'cancelled'
+  if (phase === 'aborting') return 'stopping'
   return 'running'
 }
 
@@ -207,6 +212,7 @@ function activityItem(
 
 export interface ConversationV2PlanOptions {
   workspaceId?: string
+  attachmentRoot?: string
   source?: ConversationV2Source
   provenance?: ConversationV2Provenance
 }
@@ -281,7 +287,7 @@ export function planConversationRuntimeEvents(
       payload: { turn: { id: turnId, conversationId: conversation.id, runId, role, status: 'started', createdAt: turn.timestamp } },
     })
     if (turn.content || turn.role !== 'tool_result') {
-      const item = messageItem(conversation, turn)
+      const item = messageItem(conversation, turn, options.attachmentRoot)
       item.runId = runId
       events.push({
         eventId: stableId('projection', conversation.id, item.id, 'created'),
@@ -375,8 +381,9 @@ export function planConversationRuntimeEvents(
       type: 'turn.completed',
       at: turn.timestamp,
       payload: { completedAt: turn.timestamp, interrupted: turn.metadata?.interrupted,
-        ...(turn.metadata ? { metadata: Object.fromEntries(Object.entries(turn.metadata)
-          .filter(([key]) => ['tokens', 'model', 'duration', 'modelRequestId', 'modelAttemptId', 'internal', 'internalKind', 'rawReasoningPayload', 'reasoningEnabled', 'reasoningEffort'].includes(key))) } : {}),
+        ...(turn.metadata ? { metadata: Object.fromEntries(CONVERSATION_TURN_METADATA_FIELDS
+          .filter(key => turn.metadata?.[key] !== undefined)
+          .map(key => [key, turn.metadata?.[key]])) } : {}),
       },
     })
   }
@@ -440,7 +447,8 @@ export function planConversationRuntimeEvents(
       if (state.phase === 'started') events.push({ ...common, eventId: projectionEventId(), type: 'context.compaction_started', payload: { compactionId, sourceItemIds } })
       else if (state.phase === 'completed') {
         const segment = conversation.contextSegments?.find(candidate => (!state.startMessageId || candidate.startMessageId === state.startMessageId) && (!state.endMessageId || candidate.endMessageId === state.endMessageId))
-        events.push({ ...common, eventId: projectionEventId(), type: 'context.compaction_committed', payload: { compactionId, itemId: scopedConversationV2Id('compaction', state.id), summary: segment?.summary, model: segment?.isModelGenerated ? conversation.model : undefined } })
+        events.push({ ...common, eventId: contextCheckpointEventId(conversation.id, state.id), type: 'context.compaction_committed', payload: { compactionId, itemId: scopedConversationV2Id('compaction', state.id),
+          model: segment?.isModelGenerated ? conversation.model : undefined, checkpoint: contextCheckpoint(state, conversation.contextSegments) } })
       } else if (state.phase === 'failed' || state.phase === 'interrupted') events.push({ ...common, eventId: projectionEventId(), type: 'context.compaction_failed', payload: { compactionId, error: state.error ?? state.detail ?? state.phase } })
     } else if (event.type === 'notification.raised') {
       const item: ConversationItemV2 = { schemaVersion: 1, id: stableId('item', conversation.id, 'notification', event.eventId), conversationId: conversation.id, runId, kind: 'notification', status: 'completed', createdAt: event.at, updatedAt: event.at, payload: event.payload }
@@ -466,7 +474,7 @@ export function planConversationRuntimeEvents(
   for (const run of workExecution?.runs ?? []) {
     const runId = normalizeConversationV2Id('run', run.id)
     runIds.add(runId)
-    const runStatus = projectRunStatus(run.status)
+    const runStatus = projectRunStatus(run)
     events.push({
       eventId: stableId('projection', conversation.id, 'work-run', run.id, 'started'), profileId, conversationId: conversation.id, workspaceId, runId,
       source, provenance, type: 'run.started', at: run.startedAt,
@@ -507,7 +515,8 @@ export function planConversationRuntimeEvents(
     events.push({ eventId: stableId('projection', conversation.id, 'compaction', compaction.id, 'started'), profileId, conversationId: conversation.id, workspaceId, source, provenance, type: 'context.compaction_started', at: compaction.startedAt, payload: { compactionId, sourceItemIds } })
     if (compaction.phase === 'completed') {
       const segment = conversation.contextSegments?.find(candidate => (!compaction.startMessageId || candidate.startMessageId === compaction.startMessageId) && (!compaction.endMessageId || candidate.endMessageId === compaction.endMessageId))
-      events.push({ eventId: stableId('projection', conversation.id, 'compaction', compaction.id, 'committed'), profileId, conversationId: conversation.id, workspaceId, source, provenance, type: 'context.compaction_committed', at: compaction.updatedAt, payload: { compactionId, itemId: scopedConversationV2Id('compaction', compaction.id), summary: segment?.summary, model: segment?.isModelGenerated ? conversation.model : undefined } })
+      events.push({ eventId: contextCheckpointEventId(conversation.id, compaction.id), profileId, conversationId: conversation.id, workspaceId, source, provenance, type: 'context.compaction_committed', at: compaction.updatedAt, payload: { compactionId, itemId: scopedConversationV2Id('compaction', compaction.id),
+        model: segment?.isModelGenerated ? conversation.model : undefined, checkpoint: contextCheckpoint(compaction, conversation.contextSegments) } })
     } else if (compaction.phase === 'failed' || compaction.phase === 'interrupted') events.push({ eventId: stableId('projection', conversation.id, 'compaction', compaction.id, 'failed'), profileId, conversationId: conversation.id, workspaceId, source, provenance, type: 'context.compaction_failed', at: compaction.updatedAt, payload: { compactionId, error: compaction.error ?? compaction.detail ?? compaction.phase } })
   }
 

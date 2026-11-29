@@ -21,29 +21,26 @@ export async function exchangeModelRequest(
   adapter: ModelProviderAdapter, request: PreparedModelRequest, options: ModelExchangeOptions,
 ): Promise<ModelExchange> {
   const parser = adapter.createStream(request, options.callbacks)
-  let serializedBody = JSON.stringify(request.body)
-  let requestStartedAt = Date.now()
   let receivedStreamData = false
   const send = async () => {
-    serializedBody = JSON.stringify(request.body)
-    requestStartedAt = Date.now()
+    const serializedBody = JSON.stringify(request.body)
+    const requestStartedAt = Date.now()
     const result = await options.send(request, serializedBody, line => parser.handleLine(line), {
       streamId: options.streamId, signal: options.signal, retry: false,
     }, () => parser.snapshot())
     receivedStreamData ||= parser.hasReceivedData || result.receivedStreamData === true
-    return result
+    return { result, serializedBody, requestStartedAt }
   }
-  let result = await send()
-  for (let retry = 0; !result.success && retry < 4; retry += 1) {
+  let attempt = await send()
+  for (let retry = 0; !attempt.result.success && retry < 4; retry += 1) {
     // Every protocol must stop renegotiation once *any* response bytes were observed.
     if (options.signal?.aborted || receivedStreamData) break
-    const message = adapter.reviseRejectedRequest(request, result)
+    const message = adapter.reviseRejectedRequest(request, attempt.result)
     if (!message) break
     options.notify?.(message)
     // Notification observers may synchronously stop the run.
     if (options.signal?.aborted) break
-    result = await send()
+    attempt = await send()
   }
-  return { request, result, stream: parser.snapshot(), receivedStreamData, serializedBody,
-    requestStartedAt, responseReceivedAt: Date.now() }
+  return { request, ...attempt, stream: parser.snapshot(), receivedStreamData, responseReceivedAt: Date.now() }
 }

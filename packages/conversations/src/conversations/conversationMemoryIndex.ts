@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto'
-import { mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { writeFileAtomicSync } from '@fluxos/platform/fileIO'
 import type { MemoryHistoryHit, MemoryHistorySource } from '@fluxos/contracts/memoryTypes'
 import { ConversationRepositoryV2 } from './conversationRepositoryV2'
 import { conversationJournalVersion } from './conversationJournalIndex'
 import { redactRecoveryValue } from './recoveryExport'
+import { isConversationV2Id } from './conversationV2Ids'
 import type { ConversationRecordV2 } from './conversationV2Types'
 
 const CHUNK = 1600
@@ -20,13 +21,19 @@ function terms(text: string): string[] {
       ? Array.from({ length: word.length - 1 }, (_, i) => word.slice(i, i + 2)) : [word])])]
 }
 
+interface IndexedDocument {
+  hit: MemoryHistoryHit
+  tokens: Set<string>
+  normalizedText: string
+}
+
 /** Rebuildable message-level index. Journals and their current projections remain authoritative. */
-export class ConversationMemoryIndex implements MemoryHistorySource {
+export class ConversationMemoryIndex {
   private shards = new Map<string, { version: string; hits: MemoryHistoryHit[] }>()
   private postings = new Map<string, Set<string>>()
-  private documents = new Map<string, MemoryHistoryHit>()
+  private documents = new Map<string, IndexedDocument>()
   private signature = ''
-  constructor(private readonly repository: ConversationRepositoryV2, private readonly root: string, private readonly workspaceId: string) {}
+  constructor(private readonly repository: ConversationRepositoryV2, private readonly root: string) {}
 
   private records(): ConversationRecordV2[] {
     const records: ConversationRecordV2[] = []
@@ -39,10 +46,10 @@ export class ConversationMemoryIndex implements MemoryHistorySource {
     return records
   }
 
-  private materialize(record: ConversationRecordV2): MemoryHistoryHit[] {
-    const projection = this.repository.projection(record.id)
+  private materialize(record: ConversationRecordV2, projection = this.repository.projection(record.id), messageIds?: ReadonlySet<string>): MemoryHistoryHit[] {
     const result: MemoryHistoryHit[] = []
     for (const item of projection.items) {
+      if (messageIds && !messageIds.has(item.id)) continue
       if (item.status === 'redacted' || item.status === 'running' || item.status === 'pending') continue
       const original = item.kind === 'user_message' || item.kind === 'assistant_message' ? item.payload.text
         : item.kind === 'tool_result' ? `${item.payload.toolName}\n${item.payload.output}` : ''
@@ -60,23 +67,36 @@ export class ConversationMemoryIndex implements MemoryHistorySource {
     return result
   }
 
-  private removeShard(id: string): void {
-    for (const hit of this.shards.get(id)?.hits ?? []) {
-      this.documents.delete(hit.id)
-      for (const term of new Set(terms(`${hit.title} ${hit.text}`))) {
-        const posting = this.postings.get(term)
-        posting?.delete(hit.id)
-        if (!posting?.size) this.postings.delete(term)
-      }
+  private removeDocument(id: string): void {
+    for (const term of this.documents.get(id)?.tokens ?? []) {
+      const posting = this.postings.get(term)
+      posting?.delete(id)
+      if (!posting?.size) this.postings.delete(term)
     }
+    this.documents.delete(id)
+  }
+
+  private removeShard(id: string): void {
+    for (const hit of this.shards.get(id)?.hits ?? []) this.removeDocument(hit.id)
     this.shards.delete(id)
   }
+
   private addShard(id: string, version: string, hits: MemoryHistoryHit[]): void {
-    this.removeShard(id)
+    const incomingIds = new Set(hits.map(hit => hit.id))
+    for (const hit of this.shards.get(id)?.hits ?? []) {
+      if (!incomingIds.has(hit.id)) this.removeDocument(hit.id)
+    }
     this.shards.set(id, { version, hits })
     for (const hit of hits) {
-      this.documents.set(hit.id, hit)
-      for (const term of new Set(terms(`${hit.title} ${hit.text}`))) {
+      const previous = this.documents.get(hit.id)
+      if (previous?.hit.title === hit.title && previous.hit.text === hit.text) {
+        previous.hit = hit
+        continue
+      }
+      this.removeDocument(hit.id)
+      const tokens = new Set(terms(`${hit.title} ${hit.text}`))
+      this.documents.set(hit.id, { hit, tokens, normalizedText: hit.text.normalize('NFKC').toLowerCase() })
+      for (const term of tokens) {
         const posting = this.postings.get(term) ?? new Set<string>()
         posting.add(hit.id)
         this.postings.set(term, posting)
@@ -112,51 +132,74 @@ export class ConversationMemoryIndex implements MemoryHistorySource {
     this.signature = signature
   }
 
-  search(request: Parameters<MemoryHistorySource['search']>[0]): MemoryHistoryHit[] {
-    this.refresh()
+  search(workspaceId: string, request: Parameters<MemoryHistorySource['search']>[0]): MemoryHistoryHit[] {
     const query = request.query.trim().normalize('NFKC').toLowerCase()
     if (!query) return []
     if ((request.from !== undefined && !Number.isFinite(request.from)) || (request.to !== undefined && !Number.isFinite(request.to))
       || (request.from !== undefined && request.to !== undefined && request.from > request.to)) throw new Error('Invalid history time range')
+    this.refresh()
     const queryTerms = [...new Set(terms(request.query))].slice(0, 500)
     const candidates = new Set<string>()
     for (const term of queryTerms) for (const id of this.postings.get(term) ?? []) candidates.add(id)
-    if (/^[\u4e00-\u9fff]$/.test(query)) for (const [id, doc] of this.documents) if (`${doc.title} ${doc.text}`.normalize('NFKC').includes(query)) candidates.add(id)
-    const scored = [...candidates].map(id => this.documents.get(id)!).filter(hit =>
-      (request.acrossProjects || hit.workspaceId === this.workspaceId)
+    if (/^[\u4e00-\u9fff]$/.test(query)) {
+      for (const [id, { hit, normalizedText }] of this.documents) {
+        if (hit.title.normalize('NFKC').includes(query) || normalizedText.includes(query)) candidates.add(id)
+      }
+    }
+    const scored = [...candidates].map(id => this.documents.get(id)!).filter(({ hit }) =>
+      (request.acrossProjects || hit.workspaceId === workspaceId)
       && (request.from === undefined || hit.updatedAt >= request.from) && (request.to === undefined || hit.updatedAt <= request.to))
-      .map(hit => {
-        const tokens = new Set(terms(`${hit.title} ${hit.text}`))
+      .map(({ hit, tokens, normalizedText }) => {
         const matched = queryTerms.filter(term => tokens.has(term))
         const coverage = matched.length / Math.max(1, queryTerms.length)
         const idf = matched.reduce((sum, term) => sum + Math.log(1 + this.documents.size / (1 + (this.postings.get(term)?.size ?? 0))), 0)
-        const exact = hit.text.normalize('NFKC').toLowerCase().includes(query) ? 3 : 0
+        const exact = normalizedText.includes(query) ? 3 : 0
         return { ...hit, score: exact + coverage * 4 + idf / Math.sqrt(Math.max(1, tokens.size)) }
       })
     return scored.sort((a, b) => b.score - a.score || b.updatedAt - a.updatedAt || a.id.localeCompare(b.id))
       .slice(0, Math.min(100, Math.max(1, request.limit || 10)))
   }
 
-  validate(refs: Parameters<NonNullable<MemoryHistorySource['validate']>>[0]): boolean[] {
-    this.refresh()
-    return refs.map(ref => {
-      if (!ref.conversationId || !ref.messageId || !ref.digest) return false
-      const hit = this.documents.get(hash(`${ref.conversationId}:${ref.messageId}:${ref.offset ?? 0}`))
-      return Boolean(hit && hit.digest === ref.digest)
+  validate(refs: Parameters<NonNullable<MemoryHistorySource['validate']>>[0], matches?: (hit: MemoryHistoryHit, index: number) => boolean): boolean[] {
+    const validity = new Array<boolean>(refs.length).fill(false)
+    const byConversation = new Map<string, { index: number; messageId: string; offset: number; digest: string }[]>()
+    refs.forEach(({ conversationId, messageId, offset, digest }, index) => {
+      if (!conversationId || !isConversationV2Id(conversationId) || !messageId || !digest) return
+      const group = byConversation.get(conversationId) ?? []
+      group.push({ index, messageId, offset: offset ?? 0, digest })
+      byConversation.set(conversationId, group)
+    })
+    for (const [conversationId, group] of byConversation) {
+      if (!existsSync(join(this.repository.eventsRoot, `${conversationId}.jsonl`))) continue
+      const messageIds = new Set(group.map(ref => ref.messageId))
+      const matching = this.repository.selectProjection(conversationId, projection => {
+        const record = projection.conversation
+        if (!record || record.status === 'archived') return []
+        const hits = this.materialize(record, projection, messageIds)
+        const byId = new Map(hits.map(hit => [hit.id, hit]))
+        return group.filter(ref => {
+          const hit = byId.get(hash(`${conversationId}:${ref.messageId}:${ref.offset}`))
+          return hit && hit.digest === ref.digest && (!matches || matches(hit, ref.index))
+        }).map(ref => ref.index)
+      })
+      for (const index of matching) validity[index] = true
+    }
+    return validity
+  }
+
+  read(workspaceId: string, request: Parameters<MemoryHistorySource['read']>[0]): MemoryHistoryHit | undefined {
+    return this.repository.selectProjection(request.conversationId, projection => {
+      const record = projection.conversation
+      if (!record || record.status === 'archived' || (!request.acrossProjects && record.workspaceId !== workspaceId)) return undefined
+      return this.materialize(record, projection, new Set([request.messageId])).find(hit => hit.offset === request.offset)
     })
   }
 
-  read(request: Parameters<MemoryHistorySource['read']>[0]): MemoryHistoryHit | undefined {
-    const projection = this.repository.projection(request.conversationId)
-    const record = projection.conversation
-    if (!record || record.status === 'archived' || (!request.acrossProjects && record.workspaceId !== this.workspaceId)) return undefined
-    return this.materialize(record).find(hit => hit.messageId === request.messageId && hit.offset === request.offset)
-  }
-
-  pending(checkpoints: Record<string, string>, maxCharacters: number, excludedMessages: string[] = []): MemoryHistoryHit[] {
+  pending(workspaceId: string, checkpoints: Record<string, string>, maxCharacters: number, excludedMessages: string[] = []): MemoryHistoryHit[] {
     this.refresh()
-    const pending = [...this.documents.values()].filter(hit => hit.workspaceId === this.workspaceId && hit.kind !== 'tool'
-      && !excludedMessages.includes(`${hit.conversationId}:${hit.messageId}`) && checkpoints[hit.id] !== hit.digest).sort((a, b) => a.updatedAt - b.updatedAt || a.id.localeCompare(b.id))
+    const excluded = new Set(excludedMessages)
+    const pending = [...this.documents.values()].map(({ hit }) => hit).filter(hit => hit.workspaceId === workspaceId && hit.kind !== 'tool'
+      && !excluded.has(`${hit.conversationId}:${hit.messageId}`) && checkpoints[hit.id] !== hit.digest).sort((a, b) => a.updatedAt - b.updatedAt || a.id.localeCompare(b.id))
     const batch: MemoryHistoryHit[] = []
     let size = 0
     for (const hit of pending) {

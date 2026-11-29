@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { ConversationEventStoreV2 } from './conversationEventStoreV2'
 import { ConversationRepositoryV2 } from './conversationRepositoryV2'
 import type { AnyAppendConversationEventV2Input, ConversationRecordV2 } from './conversationV2Types'
 
@@ -32,8 +33,10 @@ describe('ConversationRepositoryV2', () => {
     const repository = new ConversationRepositoryV2(directory)
     repository.append([created('conversation-cache', 'Before', 10)])
     const catalogPath = join(directory, 'catalog.json'), searchPath = join(directory, 'search-index.json')
+    repository.search({ query: 'Before' })
     const oldCatalog = readFileSync(catalogPath), oldSearch = readFileSync(searchPath)
     repository.append([{eventId: 'renamed-cache', profileId: 'profile-1', conversationId: 'conversation-cache', workspaceId: 'workspace-1', source: 'user', provenance: 'live', type: 'conversation.renamed', at: 20, payload: {title: 'After checkpoint', titleSource: 'custom'}}])
+    repository.search({ query: 'After checkpoint' })
     const journal = readFileSync(join(directory, 'events/conversation-cache.jsonl'))
     // Simulate a power loss preserving a newer watermark and older cache files.
     writeFileSync(catalogPath, oldCatalog); writeFileSync(searchPath, oldSearch)
@@ -148,11 +151,11 @@ describe('ConversationRepositoryV2', () => {
     const second = new ConversationRepositoryV2(secondRoot, () => 100)
     first.append([created('conversation-a', 'Alpha', 10, 'workspace-1', 'profile-a'), {
       eventId: 'event-private-a', profileId: 'profile-a', conversationId: 'conversation-a', workspaceId: 'workspace-1', itemId: 'item-a', source: 'user', provenance: 'live', type: 'item.created', at: 20,
-      payload: { item: { schemaVersion: 1, id: 'item-a', conversationId: 'conversation-a', kind: 'user_message', status: 'completed', createdAt: 20, updatedAt: 20, payload: { text: 'PRIVATE_ALPHA_TOKEN', attachmentIds: [] } } },
+      payload: { item: { schemaVersion: 1, id: 'item-a', conversationId: 'conversation-a', kind: 'user_message', status: 'completed', createdAt: 20, updatedAt: 20, payload: { text: 'PRIVATE_ALPHA_TOKEN' } } },
     }])
     second.append([created('conversation-b', 'Beta', 10, 'workspace-1', 'profile-b'), {
       eventId: 'event-private-b', profileId: 'profile-b', conversationId: 'conversation-b', workspaceId: 'workspace-1', itemId: 'item-b', source: 'user', provenance: 'live', type: 'item.created', at: 20,
-      payload: { item: { schemaVersion: 1, id: 'item-b', conversationId: 'conversation-b', kind: 'user_message', status: 'completed', createdAt: 20, updatedAt: 20, payload: { text: 'PRIVATE_BETA_TOKEN', attachmentIds: [] } } },
+      payload: { item: { schemaVersion: 1, id: 'item-b', conversationId: 'conversation-b', kind: 'user_message', status: 'completed', createdAt: 20, updatedAt: 20, payload: { text: 'PRIVATE_BETA_TOKEN' } } },
     }])
     rmSync(join(firstRoot, 'search-index.json'), { force: true })
     expect(first.search({ query: 'private_alpha' })).toEqual([expect.objectContaining({ conversationId: 'conversation-a', itemId: 'item-a' })])
@@ -194,7 +197,36 @@ describe('ConversationRepositoryV2', () => {
     expect(reads).toEqual(['catalog'])
   })
 
-  it('repairs corrupt tails and interrupts active work without replaying it', () => {
+  it('reuses a verified recovery only for the exact journal and a valid catalog', () => {
+    const directory = root()
+    const repo = new ConversationRepositoryV2(directory)
+    repo.append([created('conversation-1', 'First', 10)])
+    repo.append([created('conversation-2', 'Second', 20)])
+    const recover = vi.spyOn(ConversationEventStoreV2.prototype, 'recoverAndRead')
+    try {
+      new ConversationRepositoryV2(directory).recoverInterruptedConversations()
+      expect(recover).toHaveBeenCalledTimes(2)
+      recover.mockClear()
+      new ConversationRepositoryV2(directory).recoverInterruptedConversations()
+      expect(recover).not.toHaveBeenCalled()
+
+      const changed = join(repo.eventsRoot, 'conversation-2.jsonl')
+      writeFileSync(changed, readFileSync(changed, 'utf8') + '{"partial":')
+      const receipt = new ConversationRepositoryV2(directory).recoverInterruptedConversations()
+      expect(receipt.repairedJournals).toEqual(['conversation-2'])
+      expect(recover.mock.calls).toEqual([['conversation-2']])
+
+      recover.mockClear()
+      writeFileSync(join(directory, 'catalog.json'), '{"schemaVersion":1,"records":[]}')
+      new ConversationRepositoryV2(directory).recoverInterruptedConversations()
+      expect(recover).toHaveBeenCalledTimes(2)
+      expect(repo.list().conversations.map(record => record.title)).toEqual(expect.arrayContaining(['First', 'Second']))
+    } finally {
+      recover.mockRestore()
+    }
+  })
+
+  it.each(['running', 'stopping'] as const)('recovers a %s run without replaying it after a corrupt tail', status => {
     const directory = root()
     let timestamp = 100
     const repository = new ConversationRepositoryV2(directory, () => ++timestamp)
@@ -208,7 +240,12 @@ describe('ConversationRepositoryV2', () => {
         eventId: 'event-tool', profileId: 'profile-1', conversationId: 'conversation-1', workspaceId: 'workspace-1', runId: 'run-1', itemId: 'tool-1', source: 'agent', provenance: 'live', type: 'item.created', at: 30,
         payload: { item: { schemaVersion: 1, id: 'tool-1', conversationId: 'conversation-1', runId: 'run-1', kind: 'tool_call', status: 'running', createdAt: 30, updatedAt: 30, payload: { toolCallId: 'tool-call-1', toolName: 'write_file', arguments: { path: 'a.ts' }, requiresReview: true } } },
       },
+      {
+        eventId: 'event-state', profileId: 'profile-1', conversationId: 'conversation-1', workspaceId: 'workspace-1', runId: 'run-1', source: 'agent', provenance: 'live',
+        type: 'run.state_changed', at: 35, payload: { status, updatedAt: 35 },
+      },
     ])
+    expect(repository.projection('conversation-1').runs[0]?.status).toBe(status)
     const journalPath = join(repository.eventsRoot, 'conversation-1.jsonl')
     writeFileSync(journalPath, `${readFileSync(journalPath, 'utf8')}{"schemaVersion":2`, 'utf8')
 

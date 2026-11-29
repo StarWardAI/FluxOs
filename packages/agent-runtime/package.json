@@ -186,6 +186,7 @@
     "@fluxos/models": "*",
     "@fluxos/platform": "*",
     "@fluxos/presentation": "*",
-    "@fluxos/tools": "*"
+    "@fluxos/tools": "*",
+    "saxes": "6.0.0"
   }
 }

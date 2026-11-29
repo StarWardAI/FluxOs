@@ -147,6 +147,24 @@ describe('canonical conversation view', () => {
     expect(view.execution.runs[0].status).toBe('running')
   })
 
+  it('replays terminal activity changes and keeps previously delivered tool output', () => {
+    const retained = { id: 'retained', runId: run.id, kind: 'tool', title: 'read_file', status: 'completed', attempt: 1, startedAt: 1, updatedAt: 2, result: 'file output' } as const
+    const final = { ...retained, id: 'final', result: 'last result' }
+    const events = [
+      event(1, 'run.started', {}),
+      event(2, 'execution.updated', { update: {
+        currentRunId: run.id, retainedRunIds: [run.id], removedActivityIds: {},
+        runs: [{ ...run, activities: { retained, removed: { ...retained, id: 'removed' } } }],
+      } }),
+      event(3, 'run.completed', { outcome: 'completed', removedActivityIds: ['removed'], run: {
+        ...run, status: 'completed', completedAt: 248_000, activities: { final },
+      } }),
+    ]
+    const restored = (JSON.parse(JSON.stringify(events)) as typeof events).reduce(applyConversationViewEvent, initial())
+    expect(restored.execution.runs[0].activities).toEqual({ retained, final })
+    expect(restored.execution.currentRunId).toBeNull()
+  })
+
   it('ignores duplicate events and stale snapshots without repeating terminal side effects', () => {
     const started = applyConversationViewEvent(initial(), event(1, 'run.started', {}))
     const finished = applyConversationViewEvent(started, event(2, 'run.completed', { outcome: 'completed' }))

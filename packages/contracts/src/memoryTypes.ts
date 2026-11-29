@@ -177,9 +177,9 @@ export interface MemoryHistoryHit {
 /** The host binds this source to one profile and one workspace. Callers cannot select another profile. */
 export interface MemoryHistorySource {
   validate?(evidence: MemoryEvidence[]): boolean[]
-  search(request: { query: string; acrossProjects: boolean; limit: number; from?: number; to?: number }): MemoryHistoryHit[]
+  search(request: { query: string; acrossProjects: boolean; limit: number; from?: number; to?: number }, signal?: AbortSignal): Promise<MemoryHistoryHit[]>
   read(request: { conversationId: string; messageId: string; offset: number; acrossProjects: boolean }): MemoryHistoryHit | undefined
-  pending(checkpoints: Record<string, string>, maxCharacters: number, excludedMessages?: string[]): MemoryHistoryHit[]
+  pending(checkpoints: Record<string, string>, maxCharacters: number, excludedMessages?: string[], signal?: AbortSignal): Promise<MemoryHistoryHit[]>
 }
 
 export interface MemoryContinuitySummary {

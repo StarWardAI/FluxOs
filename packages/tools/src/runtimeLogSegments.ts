@@ -1,4 +1,4 @@
-import { closeSync, openSync, readdirSync, readSync, statSync } from 'node:fs'
+import { closeSync, constants, lstatSync, openSync, readdirSync, readSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 
 export interface RuntimeLogSegment { path: string; start: number; size: number }
@@ -17,7 +17,7 @@ export function runtimeLogSegments(path: string): RuntimeLogSegment[] {
     const start = name === base ? 0 : Number(suffix.slice(8))
     if (!Number.isSafeInteger(start)) throw new Error('Runtime log offset exceeds safe integer range')
     const file = join(dirname(path), name)
-    try { const info = statSync(file); return info.isFile() ? [{ path: file, start, size: info.size }] : [] }
+    try { const info = lstatSync(file); return info.isFile() ? [{ path: file, start, size: info.size }] : [] }
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw error }
   }).sort((a, b) => a.start - b.start)
 }
@@ -52,7 +52,7 @@ export function readRuntimeLog(path: string, offset = 0, maxBytes = 256 * 1024):
         if (segment.start > position) throw new Error('Runtime log has a missing segment; continuation is incomplete')
         const length = Math.min(remaining, segment.start + segment.size - position)
         const buffer = Buffer.allocUnsafe(length)
-        const fd = openSync(segment.path, 'r')
+        const fd = openSync(segment.path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
         let count: number
         try { count = readSync(fd, buffer, 0, length, position - segment.start) } finally { closeSync(fd) }
         if (count !== length) throw new Error('Runtime log segment changed during read')

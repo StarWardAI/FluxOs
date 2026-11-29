@@ -76,9 +76,44 @@ describe('ConversationEventNormalizer', () => {
     const third = update({...run, activities: {fresh: {...old, id: 'fresh', result: 'corrected'}}})
     expect(third.payload.update.removedActivityIds[run.id]).toEqual(['old'])
     expect(third.payload.update.runs[0].activities.fresh.result).toBe('corrected')
+    update({ ...run, activities: { old, fresh: { ...old, id: 'fresh', result: 'corrected' } } })
+    const terminal = normalizer.finishRun({ outcome: 'completed', run: {
+      ...run, status: 'completed', phase: 'completed', completedAt: 4,
+      activities: { old: { ...old }, final: { ...old, id: 'final', result: 'settled here' } },
+    } }).find(event => event.type === 'run.completed')!
+    expect(terminal.payload.run?.activities).toEqual({ final: expect.objectContaining({ result: 'settled here' }) })
+    expect(terminal.payload.removedActivityIds).toEqual(['fresh'])
+    expect(JSON.stringify(terminal)).not.toContain('x'.repeat(100))
     normalizer.activate('conversation-1')
     normalizer.startRun({runId: 'run-1'})
     expect(update({...run, activities: {old}}).payload.update.runs[0].activities.old.result).toHaveLength(100_000)
+  })
+
+  it('emits command activities only when their captured process outcome or other fields change', () => {
+    const normalizer = new ConversationEventNormalizer('conversation-1')
+    normalizer.startRun({ runId: 'run-1' })
+    const activity = {
+      id: 'command', runId: 'run-1', kind: 'tool', title: 'run_command', status: 'running',
+      attempt: 1, startedAt: 1, updatedAt: 2, result: 'command output\n'.repeat(6000), process: { state: 'running' },
+    } as const
+    const run: WorkRun = {
+      id: 'run-1', conversationId: 'conversation-1', objective: 'Check', presentation: 'work',
+      status: 'running', phase: 'tool_running', rootStepIds: [], steps: {}, activities: { command: activity },
+      startedAt: 1, updatedAt: 2,
+    }
+    const update = (current: WorkRun) => normalizer.normalizeAgent({
+      type: 'work:execution', snapshot: { schemaVersion: 1, currentRunId: run.id, runs: [structuredClone(current)] },
+    }).find(event => event.type === 'execution.updated')!.payload.update.runs[0].activities
+
+    expect(update(run).command.process).toEqual({ state: 'running' })
+    expect(update(run)).toEqual({})
+    const exited: WorkRun = { ...run, activities: { command: { ...activity, process: { state: 'exited', exitCode: 1 } } } }
+    expect(update(exited).command.process).toEqual({ state: 'exited', exitCode: 1 })
+    expect(update(exited)).toEqual({})
+    const terminal = normalizer.finishRun({
+      outcome: 'completed', run: { ...structuredClone(exited), status: 'completed', phase: 'completed', completedAt: 3 },
+    }).find(event => event.type === 'run.completed')!
+    expect(terminal.payload.run?.activities).toEqual({})
   })
 
   it('normalizes an ordinary send into one ordered run, turn, step, stream, and terminal lifecycle', () => {

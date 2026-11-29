@@ -129,10 +129,12 @@ export class ConversationEventNormalizer {
       events.push(...this.finishStep(stepOutcome(input.outcome), input.at, input.provenance, input.error))
     }
     const runId = this.runId
+    const execution = input.run && this.executionRunUpdate(input.run)
     events.push(this.event('run.completed', {
       outcome: input.outcome,
       error: input.error,
-      ...(input.run ? { run: input.run } : {}),
+      ...(execution ? { run: execution.run } : {}),
+      ...(execution?.removedActivityIds.length ? { removedActivityIds: execution.removedActivityIds } : {}),
       ...(input.state ? { state: input.state } : {}),
     }, {
       at: input.at,
@@ -218,7 +220,7 @@ export class ConversationEventNormalizer {
         this.ensureRun(undefined, at, provenance)
         return [this.startStep(at, provenance)]
       case 'stream:delta':
-        return this.streamDelta('answer', event.text, at, provenance)
+        return this.streamDelta('answer', event.text, at, provenance, event.turnId)
       case 'stream:thinking_delta':
         return this.streamDelta('thinking', event.text, at, provenance)
       case 'stream:end':
@@ -449,21 +451,29 @@ export class ConversationEventNormalizer {
     for (const id of this.executionActivities.keys()) if (!retainedRunIds.includes(id)) this.executionActivities.delete(id)
     const removedActivityIds: Record<string, string[]> = {}
     const runs = snapshot.runs.map(run => {
-      const previous = this.executionActivities.get(run.id) ?? {}
-      const changed: Record<string, WorkActivity> = {}
-      for (const [id, activity] of Object.entries(run.activities)) {
-        const old = previous[id]
-        const same = old && Object.keys(activity).length === Object.keys(old).length
-          && Object.entries(activity).every(([key, value]) => key === 'metadata'
-            ? JSON.stringify(value) === JSON.stringify(old.metadata)
-            : value === old[key as keyof WorkActivity])
-        if (!same) changed[id] = activity
-      }
-      removedActivityIds[run.id] = Object.keys(previous).filter(id => !(id in run.activities))
-      this.executionActivities.set(run.id, run.activities)
-      return { ...run, activities: changed }
+      const update = this.executionRunUpdate(run)
+      removedActivityIds[run.id] = update.removedActivityIds
+      return update.run
     })
     return {currentRunId: snapshot.currentRunId, retainedRunIds, runs, removedActivityIds}
+  }
+
+  private executionRunUpdate(run: WorkRun): { run: WorkRun; removedActivityIds: string[] } {
+    const previous = this.executionActivities.get(run.id) ?? {}
+    const changed: Record<string, WorkActivity> = {}
+    for (const [id, activity] of Object.entries(run.activities)) {
+      const old = previous[id]
+      const same = old && Object.keys(activity).length === Object.keys(old).length
+        && (Object.keys(activity) as Array<keyof WorkActivity>).every(key => {
+          const value = activity[key]
+          return value === old[key] || (key === 'metadata' || key === 'process')
+            && JSON.stringify(value) === JSON.stringify(old[key])
+        })
+      if (!same) changed[id] = activity
+    }
+    const removedActivityIds = Object.keys(previous).filter(id => !(id in run.activities))
+    this.executionActivities.set(run.id, run.activities)
+    return { run: { ...run, activities: changed }, removedActivityIds }
   }
 
   private streamDelta(
@@ -471,6 +481,7 @@ export class ConversationEventNormalizer {
     text: string,
     at: number,
     provenance: ConversationEventProvenance,
+    turnId?: string,
   ): readonly AnyAppendConversationEventInput[] {
     const { stepId, started } = this.ensureStep(at, provenance)
     const events: AnyAppendConversationEventInput[] = [...started]
@@ -494,6 +505,7 @@ export class ConversationEventNormalizer {
       source: 'agent',
       provenance,
       runId: this.runId,
+      turnId,
       stepId,
       itemId: `${stepId}:${channel}`,
       eventId: this.eventId('stream', stepId, channel, 'delta', String(deltaSequence)),

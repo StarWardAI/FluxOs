@@ -424,7 +424,7 @@ export class WorkProjectionEngine {
       toolName: toolCall.name,
       toolCall,
       content: toolCall.name,
-      detail: previous?.toolResult ? previous.detail : JSON.stringify(toolCall.arguments),
+      detail: previous?.toolResult ? undefined : JSON.stringify(toolCall.arguments),
       settled: previous?.settled ?? false,
     })
     this.toolPlacements.delete(invocation)
@@ -450,12 +450,11 @@ export class WorkProjectionEngine {
         toolName: result.name,
         toolResult: result,
         content: result.name,
-        detail: result.output,
         settled: true,
       })
     }
     this.streamingToolSteps.delete(key)
-    return this.updateNode(key, envelope, { status, detail: result.output, toolResult: result,
+    return this.updateNode(key, envelope, { status, detail: undefined, toolResult: result,
       turnId: result.operationIdentity?.turnId || envelope.turnId || matched?.[1].turnId,
       invocationId: toolInvocationKey(result.toolCallId, result.operationIdentity), settled: true })
   }

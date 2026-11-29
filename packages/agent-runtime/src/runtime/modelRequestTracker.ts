@@ -10,12 +10,34 @@ export interface ModelRequestHandle {
   finish(status: ModelRequestRecord['status'], httpStatus?: number): ModelRequestRecord
 }
 
+type RequestTracking = Pick<ModelRequestRecord, 'requestFingerprint' | 'requestSettings'>
+
+export function prepareModelRequestTracking(body: Record<string, unknown>, serializedBody: string): RequestTracking {
+  const settings: NonNullable<ModelRequestRecord['requestSettings']> = {}
+  const maxTokens = body.max_output_tokens ?? body.max_completion_tokens ?? body.max_tokens
+  if (typeof maxTokens === 'number' && Number.isSafeInteger(maxTokens) && maxTokens > 0) settings.maxOutputTokens = maxTokens
+  if (typeof body.temperature === 'number' && Number.isFinite(body.temperature) && body.temperature >= 0) settings.temperature = body.temperature
+  const reasoning = body.reasoning as { effort?: unknown } | undefined
+  const output = body.output_config as { effort?: unknown } | undefined
+  const effort = reasoning?.effort ?? body.reasoning_effort ?? output?.effort
+  if (typeof effort === 'string' && /^[a-z0-9_-]{1,32}$/i.test(effort)) settings.reasoningEffort = effort
+  const thinking = body.thinking as { budget_tokens?: unknown; type?: unknown } | undefined
+  const budget = thinking?.budget_tokens
+  if (typeof budget === 'number' && Number.isSafeInteger(budget) && budget >= 0) settings.reasoningBudgetTokens = budget
+  const thinkingType = thinking?.type
+  if (thinkingType === 'enabled' || thinkingType === 'disabled' || thinkingType === 'adaptive') settings.thinkingType = thinkingType
+  return {
+    requestFingerprint: createHash('sha256').update(serializedBody).digest('hex'),
+    requestSettings: Object.keys(settings).length ? settings : undefined,
+  }
+}
+
 export class ModelRequestTracker {
   constructor(private readonly emit: (record: ModelRequestRecord) => void) {}
 
   begin(input: {
     requestId: string; runId?: string; model: string; provider: string;
-    protocol: NonNullable<ModelRequestRecord['protocol']>; purpose: ModelRequestRecord['purpose']; serializedBody: string;
+    protocol: NonNullable<ModelRequestRecord['protocol']>; purpose: ModelRequestRecord['purpose']; tracking: RequestTracking;
   }): ModelRequestHandle {
     const clock = performance.now()
     const at = Date.now()
@@ -23,9 +45,9 @@ export class ModelRequestTracker {
       id: randomUUID(), requestId: input.requestId, runId: input.runId,
       model: input.model, provider: input.provider, protocol: input.protocol, purpose: input.purpose,
       status: 'running', startedAt: at, updatedAt: at,
-      requestFingerprint: createHash('sha256').update(input.serializedBody).digest('hex'),
+      requestFingerprint: input.tracking.requestFingerprint,
       usage: { source: 'unknown' }, usageFinal: false,
-      requestSettings: requestSettings(input.serializedBody),
+      requestSettings: input.tracking.requestSettings && { ...input.tracking.requestSettings },
     }
     const publish = () => this.emit(structuredClone(record))
     publish()
@@ -61,19 +83,4 @@ export class ModelRequestTracker {
       },
     }
   }
-}
-
-function requestSettings(serializedBody: string): ModelRequestRecord['requestSettings'] {
-  try {
-    const body = JSON.parse(serializedBody)
-    const settings: NonNullable<ModelRequestRecord['requestSettings']> = {}
-    const maxTokens = body.max_output_tokens ?? body.max_completion_tokens ?? body.max_tokens
-    if (Number.isSafeInteger(maxTokens) && maxTokens > 0) settings.maxOutputTokens = maxTokens
-    if (typeof body.temperature === 'number' && Number.isFinite(body.temperature) && body.temperature >= 0) settings.temperature = body.temperature
-    const effort = body.reasoning?.effort ?? body.reasoning_effort ?? body.output_config?.effort
-    if (typeof effort === 'string' && /^[a-z0-9_-]{1,32}$/i.test(effort)) settings.reasoningEffort = effort
-    if (Number.isSafeInteger(body.thinking?.budget_tokens) && body.thinking.budget_tokens >= 0) settings.reasoningBudgetTokens = body.thinking.budget_tokens
-    if (['enabled', 'disabled', 'adaptive'].includes(body.thinking?.type)) settings.thinkingType = body.thinking.type
-    return Object.keys(settings).length ? settings : undefined
-  } catch { return undefined }
 }

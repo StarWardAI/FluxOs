@@ -37,7 +37,7 @@ exports[`provider wire parity frozen before adapter extraction > anthropic_messa
       },
       "tools": [
         {
-          "description": "Read a numbered line range, up to 200 lines by default within a strict byte budget. For giant lines or exact UTF-8 text, use byte_offset=0, then returned byte offsets and source_version. Byte mode preserves raw line endings and never splits a character. Do not mix byte mode with line offset/limit. Numbered snippets can be pasted directly into edit_file or multi_edit.",
+          "description": "Read a bounded numbered line range, up to 200 lines by default. When line mode returns file.sourceVersion, pass it to edit_file or multi_edit as source_version. For giant lines or exact UTF-8 text use byte_offset=0. The byteRange.version is only for byte pagination. Numbered snippets can be pasted directly into edit_file or multi_edit.",
           "input_schema": {
             "additionalProperties": false,
             "properties": {
@@ -80,7 +80,7 @@ exports[`provider wire parity frozen before adapter extraction > anthropic_messa
           "name": "read_file",
         },
         {
-          "description": "Apply a structured patch with add, update, move, or delete file operations. Hunks follow original source order. Use @@ <exact source line> to advance past a literal anchor, and *** End of File to require the final source suffix. Ambiguous matches fail; add exact context. All hunks are preflighted and file contents checked before writes. Multi-file writes are not atomic. Results report committed, pending and unknown effects with the failure stage. After partial/unknown outcomes, inspect current files and apply only the remaining changes; never blindly retry or roll back the full patch.",
+          "description": "Apply a structured patch with add, update, move, or delete operations. Pass observed source_versions for updates, moves, and deletes to reject stale observations before writing. Add and move destinations must be absent. Hunks follow original source order. Use @@ <exact source line> as an anchor and *** End of File to require the final source suffix. Ambiguous matches fail. Multi-file writes are not atomic. Inspect committed, pending and unknown effects before retrying a partial patch.",
           "input_schema": {
             "additionalProperties": false,
             "properties": {
@@ -88,6 +88,31 @@ exports[`provider wire parity frozen before adapter extraction > anthropic_messa
                 "description": "Patch text wrapped in '*** Begin Patch' and '*** End Patch'. Update hunks use '@@' or '@@ <exact source line>'; context lines start with a space, removals with '-', additions with '+'. Optional '*** End of File' ends the file's last hunk. Do not supply a unified diff or Markdown fence.",
                 "minLength": 1,
                 "type": "string",
+              },
+              "source_versions": {
+                "description": "One entry per observed existing source. Use the sourceVersion from read_file line mode or code_navigation for each path. With this parameter, all existing patch sources require a version. Omit destinations and new files.",
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "path": {
+                      "maxLength": 4096,
+                      "minLength": 1,
+                      "type": "string",
+                    },
+                    "source_version": {
+                      "pattern": "^[a-f0-9]{64}$",
+                      "type": "string",
+                    },
+                  },
+                  "required": [
+                    "path",
+                    "source_version",
+                  ],
+                  "type": "object",
+                },
+                "maxItems": 200,
+                "minItems": 1,
+                "type": "array",
               },
             },
             "required": [
@@ -217,7 +242,7 @@ exports[`provider wire parity frozen before adapter extraction > anthropic_messa
       },
       "tools": [
         {
-          "description": "Read a numbered line range, up to 200 lines by default within a strict byte budget. For giant lines or exact UTF-8 text, use byte_offset=0, then returned byte offsets and source_version. Byte mode preserves raw line endings and never splits a character. Do not mix byte mode with line offset/limit. Numbered snippets can be pasted directly into edit_file or multi_edit.",
+          "description": "Read a bounded numbered line range, up to 200 lines by default. When line mode returns file.sourceVersion, pass it to edit_file or multi_edit as source_version. For giant lines or exact UTF-8 text use byte_offset=0. The byteRange.version is only for byte pagination. Numbered snippets can be pasted directly into edit_file or multi_edit.",
           "input_schema": {
             "additionalProperties": false,
             "properties": {
@@ -260,7 +285,7 @@ exports[`provider wire parity frozen before adapter extraction > anthropic_messa
           "name": "read_file",
         },
         {
-          "description": "Apply a structured patch with add, update, move, or delete file operations. Hunks follow original source order. Use @@ <exact source line> to advance past a literal anchor, and *** End of File to require the final source suffix. Ambiguous matches fail; add exact context. All hunks are preflighted and file contents checked before writes. Multi-file writes are not atomic. Results report committed, pending and unknown effects with the failure stage. After partial/unknown outcomes, inspect current files and apply only the remaining changes; never blindly retry or roll back the full patch.",
+          "description": "Apply a structured patch with add, update, move, or delete operations. Pass observed source_versions for updates, moves, and deletes to reject stale observations before writing. Add and move destinations must be absent. Hunks follow original source order. Use @@ <exact source line> as an anchor and *** End of File to require the final source suffix. Ambiguous matches fail. Multi-file writes are not atomic. Inspect committed, pending and unknown effects before retrying a partial patch.",
           "input_schema": {
             "additionalProperties": false,
             "properties": {
@@ -268,6 +293,31 @@ exports[`provider wire parity frozen before adapter extraction > anthropic_messa
                 "description": "Patch text wrapped in '*** Begin Patch' and '*** End Patch'. Update hunks use '@@' or '@@ <exact source line>'; context lines start with a space, removals with '-', additions with '+'. Optional '*** End of File' ends the file's last hunk. Do not supply a unified diff or Markdown fence.",
                 "minLength": 1,
                 "type": "string",
+              },
+              "source_versions": {
+                "description": "One entry per observed existing source. Use the sourceVersion from read_file line mode or code_navigation for each path. With this parameter, all existing patch sources require a version. Omit destinations and new files.",
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "path": {
+                      "maxLength": 4096,
+                      "minLength": 1,
+                      "type": "string",
+                    },
+                    "source_version": {
+                      "pattern": "^[a-f0-9]{64}$",
+                      "type": "string",
+                    },
+                  },
+                  "required": [
+                    "path",
+                    "source_version",
+                  ],
+                  "type": "object",
+                },
+                "maxItems": 200,
+                "minItems": 1,
+                "type": "array",
               },
             },
             "required": [
@@ -387,7 +437,7 @@ exports[`provider wire parity frozen before adapter extraction > openai_chat / d
       "tools": [
         {
           "function": {
-            "description": "Read a numbered line range, up to 200 lines by default within a strict byte budget. For giant lines or exact UTF-8 text, use byte_offset=0, then returned byte offsets and source_version. Byte mode preserves raw line endings and never splits a character. Do not mix byte mode with line offset/limit. Numbered snippets can be pasted directly into edit_file or multi_edit.",
+            "description": "Read a bounded numbered line range, up to 200 lines by default. When line mode returns file.sourceVersion, pass it to edit_file or multi_edit as source_version. For giant lines or exact UTF-8 text use byte_offset=0. The byteRange.version is only for byte pagination. Numbered snippets can be pasted directly into edit_file or multi_edit.",
             "name": "read_file",
             "parameters": {
               "additionalProperties": false,
@@ -433,7 +483,7 @@ exports[`provider wire parity frozen before adapter extraction > openai_chat / d
         },
         {
           "function": {
-            "description": "Apply a structured patch with add, update, move, or delete file operations. Hunks follow original source order. Use @@ <exact source line> to advance past a literal anchor, and *** End of File to require the final source suffix. Ambiguous matches fail; add exact context. All hunks are preflighted and file contents checked before writes. Multi-file writes are not atomic. Results report committed, pending and unknown effects with the failure stage. After partial/unknown outcomes, inspect current files and apply only the remaining changes; never blindly retry or roll back the full patch.",
+            "description": "Apply a structured patch with add, update, move, or delete operations. Pass observed source_versions for updates, moves, and deletes to reject stale observations before writing. Add and move destinations must be absent. Hunks follow original source order. Use @@ <exact source line> as an anchor and *** End of File to require the final source suffix. Ambiguous matches fail. Multi-file writes are not atomic. Inspect committed, pending and unknown effects before retrying a partial patch.",
             "name": "apply_patch",
             "parameters": {
               "additionalProperties": false,
@@ -442,6 +492,31 @@ exports[`provider wire parity frozen before adapter extraction > openai_chat / d
                   "description": "Patch text wrapped in '*** Begin Patch' and '*** End Patch'. Update hunks use '@@' or '@@ <exact source line>'; context lines start with a space, removals with '-', additions with '+'. Optional '*** End of File' ends the file's last hunk. Do not supply a unified diff or Markdown fence.",
                   "minLength": 1,
                   "type": "string",
+                },
+                "source_versions": {
+                  "description": "One entry per observed existing source. Use the sourceVersion from read_file line mode or code_navigation for each path. With this parameter, all existing patch sources require a version. Omit destinations and new files.",
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "path": {
+                        "maxLength": 4096,
+                        "minLength": 1,
+                        "type": "string",
+                      },
+                      "source_version": {
+                        "pattern": "^[a-f0-9]{64}$",
+                        "type": "string",
+                      },
+                    },
+                    "required": [
+                      "path",
+                      "source_version",
+                    ],
+                    "type": "object",
+                  },
+                  "maxItems": 200,
+                  "minItems": 1,
+                  "type": "array",
                 },
               },
               "required": [
@@ -555,7 +630,7 @@ exports[`provider wire parity frozen before adapter extraction > openai_chat / k
       ],
       "model": "kimi-k2.5",
       "parallel_tool_calls": true,
-      "prompt_cache_key": "tf:kimi-k2.5:vibe:7c3b7h:17cnr69",
+      "prompt_cache_key": "tf:kimi-k2.5:vibe:7c3b7h:vj8o2f",
       "reasoning_effort": "high",
       "stream": true,
       "stream_options": {
@@ -565,7 +640,7 @@ exports[`provider wire parity frozen before adapter extraction > openai_chat / k
       "tools": [
         {
           "function": {
-            "description": "Read a numbered line range, up to 200 lines by default within a strict byte budget. For giant lines or exact UTF-8 text, use byte_offset=0, then returned byte offsets and source_version. Byte mode preserves raw line endings and never splits a character. Do not mix byte mode with line offset/limit. Numbered snippets can be pasted directly into edit_file or multi_edit.",
+            "description": "Read a bounded numbered line range, up to 200 lines by default. When line mode returns file.sourceVersion, pass it to edit_file or multi_edit as source_version. For giant lines or exact UTF-8 text use byte_offset=0. The byteRange.version is only for byte pagination. Numbered snippets can be pasted directly into edit_file or multi_edit.",
             "name": "read_file",
             "parameters": {
               "additionalProperties": false,
@@ -611,7 +686,7 @@ exports[`provider wire parity frozen before adapter extraction > openai_chat / k
         },
         {
           "function": {
-            "description": "Apply a structured patch with add, update, move, or delete file operations. Hunks follow original source order. Use @@ <exact source line> to advance past a literal anchor, and *** End of File to require the final source suffix. Ambiguous matches fail; add exact context. All hunks are preflighted and file contents checked before writes. Multi-file writes are not atomic. Results report committed, pending and unknown effects with the failure stage. After partial/unknown outcomes, inspect current files and apply only the remaining changes; never blindly retry or roll back the full patch.",
+            "description": "Apply a structured patch with add, update, move, or delete operations. Pass observed source_versions for updates, moves, and deletes to reject stale observations before writing. Add and move destinations must be absent. Hunks follow original source order. Use @@ <exact source line> as an anchor and *** End of File to require the final source suffix. Ambiguous matches fail. Multi-file writes are not atomic. Inspect committed, pending and unknown effects before retrying a partial patch.",
             "name": "apply_patch",
             "parameters": {
               "additionalProperties": false,
@@ -620,6 +695,31 @@ exports[`provider wire parity frozen before adapter extraction > openai_chat / k
                   "description": "Patch text wrapped in '*** Begin Patch' and '*** End Patch'. Update hunks use '@@' or '@@ <exact source line>'; context lines start with a space, removals with '-', additions with '+'. Optional '*** End of File' ends the file's last hunk. Do not supply a unified diff or Markdown fence.",
                   "minLength": 1,
                   "type": "string",
+                },
+                "source_versions": {
+                  "description": "One entry per observed existing source. Use the sourceVersion from read_file line mode or code_navigation for each path. With this parameter, all existing patch sources require a version. Omit destinations and new files.",
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "path": {
+                        "maxLength": 4096,
+                        "minLength": 1,
+                        "type": "string",
+                      },
+                      "source_version": {
+                        "pattern": "^[a-f0-9]{64}$",
+                        "type": "string",
+                      },
+                    },
+                    "required": [
+                      "path",
+                      "source_version",
+                    ],
+                    "type": "object",
+                  },
+                  "maxItems": 200,
+                  "minItems": 1,
+                  "type": "array",
                 },
               },
               "required": [
@@ -733,7 +833,7 @@ exports[`provider wire parity frozen before adapter extraction > openai_chat / o
       ],
       "model": "gpt-5.6",
       "parallel_tool_calls": true,
-      "prompt_cache_key": "tf:gpt-5.6:vibe:7c3b7h:1kar3o8",
+      "prompt_cache_key": "tf:gpt-5.6:vibe:7c3b7h:1l8eeit",
       "prompt_cache_options": {
         "ttl": "30m",
       },
@@ -746,7 +846,7 @@ exports[`provider wire parity frozen before adapter extraction > openai_chat / o
       "tools": [
         {
           "function": {
-            "description": "Read a numbered line range, up to 200 lines by default within a strict byte budget. For giant lines or exact UTF-8 text, use byte_offset=0, then returned byte offsets and source_version. Byte mode preserves raw line endings and never splits a character. Do not mix byte mode with line offset/limit. Numbered snippets can be pasted directly into edit_file or multi_edit.",
+            "description": "Read a bounded numbered line range, up to 200 lines by default. When line mode returns file.sourceVersion, pass it to edit_file or multi_edit as source_version. For giant lines or exact UTF-8 text use byte_offset=0. The byteRange.version is only for byte pagination. Numbered snippets can be pasted directly into edit_file or multi_edit.",
             "name": "read_file",
             "parameters": {
               "additionalProperties": false,
@@ -833,7 +933,7 @@ exports[`provider wire parity frozen before adapter extraction > openai_chat / o
         },
         {
           "function": {
-            "description": "Apply a structured patch with add, update, move, or delete file operations. Hunks follow original source order. Use @@ <exact source line> to advance past a literal anchor, and *** End of File to require the final source suffix. Ambiguous matches fail; add exact context. All hunks are preflighted and file contents checked before writes. Multi-file writes are not atomic. Results report committed, pending and unknown effects with the failure stage. After partial/unknown outcomes, inspect current files and apply only the remaining changes; never blindly retry or roll back the full patch.",
+            "description": "Apply a structured patch with add, update, move, or delete operations. Pass observed source_versions for updates, moves, and deletes to reject stale observations before writing. Add and move destinations must be absent. Hunks follow original source order. Use @@ <exact source line> as an anchor and *** End of File to require the final source suffix. Ambiguous matches fail. Multi-file writes are not atomic. Inspect committed, pending and unknown effects before retrying a partial patch.",
             "name": "apply_patch",
             "parameters": {
               "additionalProperties": false,
@@ -843,9 +943,42 @@ exports[`provider wire parity frozen before adapter extraction > openai_chat / o
                   "minLength": 1,
                   "type": "string",
                 },
+                "source_versions": {
+                  "anyOf": [
+                    {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "path": {
+                            "maxLength": 4096,
+                            "minLength": 1,
+                            "type": "string",
+                          },
+                          "source_version": {
+                            "pattern": "^[a-f0-9]{64}$",
+                            "type": "string",
+                          },
+                        },
+                        "required": [
+                          "path",
+                          "source_version",
+                        ],
+                        "type": "object",
+                      },
+                      "maxItems": 200,
+                      "minItems": 1,
+                      "type": "array",
+                    },
+                    {
+                      "type": "null",
+                    },
+                  ],
+                  "description": "One entry per observed existing source. Use the sourceVersion from read_file line mode or code_navigation for each path. With this parameter, all existing patch sources require a version. Omit destinations and new files.",
+                },
               },
               "required": [
                 "patch",
+                "source_versions",
               ],
               "type": "object",
             },
@@ -991,7 +1124,7 @@ exports[`provider wire parity frozen before adapter extraction > openai_chat / o
       "tools": [
         {
           "function": {
-            "description": "Read a numbered line range, up to 200 lines by default within a strict byte budget. For giant lines or exact UTF-8 text, use byte_offset=0, then returned byte offsets and source_version. Byte mode preserves raw line endings and never splits a character. Do not mix byte mode with line offset/limit. Numbered snippets can be pasted directly into edit_file or multi_edit.",
+            "description": "Read a bounded numbered line range, up to 200 lines by default. When line mode returns file.sourceVersion, pass it to edit_file or multi_edit as source_version. For giant lines or exact UTF-8 text use byte_offset=0. The byteRange.version is only for byte pagination. Numbered snippets can be pasted directly into edit_file or multi_edit.",
             "name": "read_file",
             "parameters": {
               "additionalProperties": false,
@@ -1037,7 +1170,7 @@ exports[`provider wire parity frozen before adapter extraction > openai_chat / o
         },
         {
           "function": {
-            "description": "Apply a structured patch with add, update, move, or delete file operations. Hunks follow original source order. Use @@ <exact source line> to advance past a literal anchor, and *** End of File to require the final source suffix. Ambiguous matches fail; add exact context. All hunks are preflighted and file contents checked before writes. Multi-file writes are not atomic. Results report committed, pending and unknown effects with the failure stage. After partial/unknown outcomes, inspect current files and apply only the remaining changes; never blindly retry or roll back the full patch.",
+            "description": "Apply a structured patch with add, update, move, or delete operations. Pass observed source_versions for updates, moves, and deletes to reject stale observations before writing. Add and move destinations must be absent. Hunks follow original source order. Use @@ <exact source line> as an anchor and *** End of File to require the final source suffix. Ambiguous matches fail. Multi-file writes are not atomic. Inspect committed, pending and unknown effects before retrying a partial patch.",
             "name": "apply_patch",
             "parameters": {
               "additionalProperties": false,
@@ -1046,6 +1179,31 @@ exports[`provider wire parity frozen before adapter extraction > openai_chat / o
                   "description": "Patch text wrapped in '*** Begin Patch' and '*** End Patch'. Update hunks use '@@' or '@@ <exact source line>'; context lines start with a space, removals with '-', additions with '+'. Optional '*** End of File' ends the file's last hunk. Do not supply a unified diff or Markdown fence.",
                   "minLength": 1,
                   "type": "string",
+                },
+                "source_versions": {
+                  "description": "One entry per observed existing source. Use the sourceVersion from read_file line mode or code_navigation for each path. With this parameter, all existing patch sources require a version. Omit destinations and new files.",
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "path": {
+                        "maxLength": 4096,
+                        "minLength": 1,
+                        "type": "string",
+                      },
+                      "source_version": {
+                        "pattern": "^[a-f0-9]{64}$",
+                        "type": "string",
+                      },
+                    },
+                    "required": [
+                      "path",
+                      "source_version",
+                    ],
+                    "type": "object",
+                  },
+                  "maxItems": 200,
+                  "minItems": 1,
+                  "type": "array",
                 },
               },
               "required": [
@@ -1158,7 +1316,7 @@ exports[`provider wire parity frozen before adapter extraction > openai_response
       "max_output_tokens": 4096,
       "model": "gpt-5.6",
       "parallel_tool_calls": true,
-      "prompt_cache_key": "tf:gpt-5.6:vibe:7c3b7h:lhno2w",
+      "prompt_cache_key": "tf:gpt-5.6:vibe:7c3b7h:18c6o51",
       "prompt_cache_options": {
         "ttl": "30m",
       },
@@ -1174,7 +1332,7 @@ exports[`provider wire parity frozen before adapter extraction > openai_response
       "tool_choice": "auto",
       "tools": [
         {
-          "description": "Read a numbered line range, up to 200 lines by default within a strict byte budget. For giant lines or exact UTF-8 text, use byte_offset=0, then returned byte offsets and source_version. Byte mode preserves raw line endings and never splits a character. Do not mix byte mode with line offset/limit. Numbered snippets can be pasted directly into edit_file or multi_edit.",
+          "description": "Read a bounded numbered line range, up to 200 lines by default. When line mode returns file.sourceVersion, pass it to edit_file or multi_edit as source_version. For giant lines or exact UTF-8 text use byte_offset=0. The byteRange.version is only for byte pagination. Numbered snippets can be pasted directly into edit_file or multi_edit.",
           "name": "read_file",
           "parameters": {
             "additionalProperties": false,
@@ -1259,7 +1417,7 @@ exports[`provider wire parity frozen before adapter extraction > openai_response
           "type": "function",
         },
         {
-          "description": "Apply a structured patch with add, update, move, or delete file operations. Hunks follow original source order. Use @@ <exact source line> to advance past a literal anchor, and *** End of File to require the final source suffix. Ambiguous matches fail; add exact context. All hunks are preflighted and file contents checked before writes. Multi-file writes are not atomic. Results report committed, pending and unknown effects with the failure stage. After partial/unknown outcomes, inspect current files and apply only the remaining changes; never blindly retry or roll back the full patch.",
+          "description": "Apply a structured patch with add, update, move, or delete operations. Pass observed source_versions for updates, moves, and deletes to reject stale observations before writing. Add and move destinations must be absent. Hunks follow original source order. Use @@ <exact source line> as an anchor and *** End of File to require the final source suffix. Ambiguous matches fail. Multi-file writes are not atomic. Inspect committed, pending and unknown effects before retrying a partial patch.",
           "name": "apply_patch",
           "parameters": {
             "additionalProperties": false,
@@ -1269,9 +1427,42 @@ exports[`provider wire parity frozen before adapter extraction > openai_response
                 "minLength": 1,
                 "type": "string",
               },
+              "source_versions": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "path": {
+                          "maxLength": 4096,
+                          "minLength": 1,
+                          "type": "string",
+                        },
+                        "source_version": {
+                          "pattern": "^[a-f0-9]{64}$",
+                          "type": "string",
+                        },
+                      },
+                      "required": [
+                        "path",
+                        "source_version",
+                      ],
+                      "type": "object",
+                    },
+                    "maxItems": 200,
+                    "minItems": 1,
+                    "type": "array",
+                  },
+                  {
+                    "type": "null",
+                  },
+                ],
+                "description": "One entry per observed existing source. Use the sourceVersion from read_file line mode or code_navigation for each path. With this parameter, all existing patch sources require a version. Omit destinations and new files.",
+              },
             },
             "required": [
               "patch",
+              "source_versions",
             ],
             "type": "object",
           },
@@ -1384,7 +1575,7 @@ exports[`provider wire parity frozen before adapter extraction > openai_response
       "max_output_tokens": 4096,
       "model": "gpt-5.6",
       "parallel_tool_calls": false,
-      "prompt_cache_key": "tf:gpt-5.6:vibe:7c3b7h:13alz9z",
+      "prompt_cache_key": "tf:gpt-5.6:vibe:7c3b7h:1hjv8ev",
       "prompt_cache_options": {
         "ttl": "30m",
       },
@@ -1400,7 +1591,7 @@ exports[`provider wire parity frozen before adapter extraction > openai_response
       "tool_choice": "auto",
       "tools": [
         {
-          "description": "Read a numbered line range, up to 200 lines by default within a strict byte budget. For giant lines or exact UTF-8 text, use byte_offset=0, then returned byte offsets and source_version. Byte mode preserves raw line endings and never splits a character. Do not mix byte mode with line offset/limit. Numbered snippets can be pasted directly into edit_file or multi_edit.",
+          "description": "Read a bounded numbered line range, up to 200 lines by default. When line mode returns file.sourceVersion, pass it to edit_file or multi_edit as source_version. For giant lines or exact UTF-8 text use byte_offset=0. The byteRange.version is only for byte pagination. Numbered snippets can be pasted directly into edit_file or multi_edit.",
           "name": "read_file",
           "parameters": {
             "additionalProperties": false,
@@ -1485,7 +1676,7 @@ exports[`provider wire parity frozen before adapter extraction > openai_response
           "type": "function",
         },
         {
-          "description": "Apply a structured patch with add, update, move, or delete file operations. Hunks follow original source order. Use @@ <exact source line> to advance past a literal anchor, and *** End of File to require the final source suffix. Ambiguous matches fail; add exact context. All hunks are preflighted and file contents checked before writes. Multi-file writes are not atomic. Results report committed, pending and unknown effects with the failure stage. After partial/unknown outcomes, inspect current files and apply only the remaining changes; never blindly retry or roll back the full patch.
+          "description": "Apply a structured patch with add, update, move, or delete operations. Pass observed source_versions for updates, moves, and deletes to reject stale observations before writing. Add and move destinations must be absent. Hunks follow original source order. Use @@ <exact source line> as an anchor and *** End of File to require the final source suffix. Ambiguous matches fail. Multi-file writes are not atomic. Inspect committed, pending and unknown effects before retrying a partial patch.
 Pass the literal patch text. Do not wrap it in JSON or a code fence.",
           "format": {
             "type": "text",

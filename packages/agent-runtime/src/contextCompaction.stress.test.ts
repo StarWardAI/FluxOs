@@ -153,7 +153,7 @@ describe('context compaction stress', () => {
     expect(segments[0]?.coveredTurnIds).toEqual(second.coveredTurnIds)
   })
 
-  it('injects the newest handoff while many old summaries exist', () => {
+  it('injects the newest handoff while many old summaries exist', async () => {
     let latest: ContextHandoff | null = null
     const segments: ContextSegment[] = []
     for (let cycle = 1; cycle <= 4; cycle += 1) {
@@ -162,7 +162,7 @@ describe('context compaction stress', () => {
     }
 
     const manager = new ContextManager()
-    const messages = manager.buildMessages(
+    const messages = await manager.buildMessages(
       [{ id: 'live-user', role: 'user', content: 'resume from stress checkpoint', timestamp: 99_999 }],
       'system prompt',
       220_000,

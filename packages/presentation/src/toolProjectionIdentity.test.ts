@@ -229,7 +229,8 @@ describe('tool projection lookup cost and snapshot ownership', () => {
       operationIdentity: toolCall.operationIdentity, output: 'new', isError: false } })
     push('tool.delta', { toolCallId: 'fresh', toolName: 'read_file', partialJson: 'late' })
     internal.nodes = nodes
-    expect(engine.getSnapshot().nodes['tool:fresh']).toMatchObject({ detail: 'new', settled: true })
+    expect(engine.getSnapshot().nodes['tool:fresh']).toMatchObject({ toolResult: { output: 'new' }, settled: true })
+    expect(engine.getSnapshot().nodes['tool:fresh'].detail).toBeUndefined()
   })
 
   it('keeps old immutable flow snapshots safe when advancing and branching their indexes', () => {

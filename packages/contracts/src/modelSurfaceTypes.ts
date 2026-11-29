@@ -25,15 +25,35 @@ export interface ModelSurfaceTurnEvent {
   turn: AgentTurn
 }
 
-export interface ModelSurfaceSnapshotEvent {
-  kind: 'snapshot'
-  sequence: number
+export interface ModelSurfaceSnapshot {
   source: ModelSurfaceSnapshotSource
   revision: number
-  fingerprint: string
   content: string
-  cleared: boolean
   createdAt: number
+}
+
+export interface ModelSurfaceSnapshotEvent extends ModelSurfaceSnapshot {
+  kind: 'snapshot'
+  sequence: number
+  fingerprint: string
+  cleared: boolean
+}
+
+export interface ModelSurfaceSnapshotAnchor {
+  turnId: string
+  afterToolResults?: true
+}
+
+export interface ModelSurfaceSnapshotPlacement {
+  after: ModelSurfaceSnapshotAnchor | null
+  snapshot: ModelSurfaceSnapshot
+}
+
+export interface ModelSurfaceSnapshotUpdate {
+  /** Move the existing snapshots together when conversation turns are replaced. */
+  relocate?: ModelSurfaceSnapshotAnchor | null
+  appended: ModelSurfaceSnapshotPlacement[]
+  preparedCompactionFilesFor?: string
 }
 
 export interface ModelSurfaceReplacementEvent {
@@ -63,6 +83,7 @@ export interface ModelSurfaceSnapshotHead {
 export interface ModelSurfaceState {
   schemaVersion: typeof MODEL_SURFACE_SCHEMA_VERSION
   generation: number
+  preparedCompactionFilesFor?: string
   nextSequence: number
   events: ModelSurfaceEvent[]
   snapshotHeads: Record<string, ModelSurfaceSnapshotHead>

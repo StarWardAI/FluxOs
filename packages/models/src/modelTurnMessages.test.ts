@@ -41,6 +41,34 @@ describe('model-facing tool invocation replay', () => {
     expect((messages[0]!.content as Array<{ input: Record<string, unknown> }>)[0]!.input.arguments_json).toBe(argumentsJson)
   })
 
+  it('preserves the provider call and result IDs after storage assigns scoped IDs', () => {
+    const operationIdentity = { callId: call.id, sessionId: 'conversation-1', turnId: 'assistant-1' }
+    const result = { toolCallId: call.id, name: call.name, output: 'observed', isError: false, operationIdentity }
+    const original: AgentTurn[] = [assistant({ ...call, operationIdentity }), {
+      id: 'result-1', role: 'tool_result', content: '', timestamp: 2, toolResults: [result],
+    }]
+    const restored: AgentTurn[] = [assistant({ ...call, id: 'stored-1', operationIdentity }), {
+      ...original[1]!, toolResults: [{ ...result, toolCallId: 'stored-1' }],
+    }]
+    const chat = original.flatMap(turn => turnToModelMessages(turn, 'openai'))
+    const restoredChat = restored.flatMap(turn => turnToModelMessages(turn, 'openai'))
+    expect(restoredChat).toEqual(chat)
+    expect(toResponsesInput(restoredChat)).toEqual(toResponsesInput(chat))
+    const anthropic = (turns: AgentTurn[]) => normalizeAnthropicToolMessages(turns.flatMap(turn => turnToModelMessages(turn, 'anthropic')))
+    expect(anthropic(restored)).toEqual(anthropic(original))
+    expect(anthropic(restored)[1]?.content).toEqual([expect.objectContaining({ type: 'tool_result', tool_use_id: call.id, is_error: false })])
+  })
+
+  it('uses the latest call type when a later Responses tool call reuses an ID', () => {
+    const output = { role: 'tool', tool_call_id: call.id, content: 'observed' }
+    const direct = (name: string, args: Record<string, unknown>) =>
+      turnToModelMessages(assistant({ id: call.id, name, arguments: args }), 'openai')[0]!
+    const messages = [direct('apply_patch', { patch: 'literal' }), output, direct('read_file', { path: 'README.md' }), output]
+    expect(toResponsesInput(messages, { apply_patch: 'patch' }).map(item => item.type)).toEqual([
+      'custom_tool_call', 'custom_tool_call_output', 'function_call', 'function_call_output',
+    ])
+  })
+
   it('uses the execution identity when no separate model invocation exists', () => {
     const direct: ToolCall = { id: 'direct', name: 'read_file', arguments: { path: 'README.md' } }
     expect(turnToModelMessages(assistant(direct), 'openai')[0]).toMatchObject({

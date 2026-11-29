@@ -80,18 +80,24 @@ describe('transcript content revisions', () => {
       data: { kind: 'command', command: 'check', stdout: 'old', expectedExitCodes: [0], process: { state: 'exited', exitCode: 0 } } }
     index.setResult(result)
     const initial = index.toolVersion('large')
+    const initialTranscript = index.version
     const clone = structuredClone(result)
     index.setResult({ isError: clone.isError, output: clone.output, data: clone.data, toolCallId: clone.toolCallId })
     expect(index.toolVersion('large')).toBe(initial)
+    expect(index.version).toBe(initialTranscript)
     if (clone.data?.kind === 'command') clone.data.process = { state: 'exited', exitCode: 1 }
     index.setResult(clone)
     const corrected = index.toolVersion('large')
     expect(corrected).toBeGreaterThan(initial)
+    expect(index.version).toBeGreaterThan(initialTranscript)
     index.setResult(structuredClone(clone))
     expect(index.toolVersion('large')).toBe(corrected)
     delete clone.data
     index.setResult(clone)
     expect(index.toolVersion('large')).toBeGreaterThan(corrected)
+    const beforeReset = index.version
+    index.reset()
+    expect(index.version).toBeGreaterThan(beforeReset)
   })
 
 })

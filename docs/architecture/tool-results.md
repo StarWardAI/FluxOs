@@ -1,6 +1,20 @@
 # 工具结果、效果收据与恢复建议
 
-更新日期：2026-10-07。内核是 FluxOs，桌面代理是 FluxAgent。
+更新日期：2026-11-24。内核是 FluxOs，桌面代理是 FluxAgent。
+
+## 编码工具的版本与验证
+
+普通行读取在捕获完整 UTF-8 文件（最多 256 KiB）后返回 `file.sourceVersion`。它与语义导航位置使用同一个内容 SHA-256。将它交给 `edit_file` 或 `multi_edit` 的 `source_version` 可以拒绝基于旧版本的写入。`apply_patch` 接受 `source_versions` 数组，使用时需要提供每个更新、删除或移动源的版本。预检通过后，现有文件锁内再次校验原始版本。新增路径和移动目标必须尚未存在。补丁最多读取单文件 8 MiB、整批 32 MiB 的源文本。已确认的补丁效果携带对应的内容版本。较大文件仍有流式读取与精确片段匹配。字节分页的版本用于同一 byte range。
+
+精确编辑复用检查时读取的原始内容与实际提交的新内容生成改动回执。编号读取可以直接供编辑使用。对统一 CRLF 的文件，接受从行读取复制的 LF 片段并保留原有行尾。回执记录 beforeVersion、afterVersion 与已有差异信息。
+
+`discover_tests` 从指定包目录向上读取 `package.json`、常规 Vitest 配置路径与本地 Vitest 入口。标准测试脚本可给出运行目录和参数，复杂脚本需要检查。请求 `run_command` 的 `verification="vitest"` 时，运行项目本地 Vitest 并通过 `--reporter=json` 写到 stdout。调用沿用现有审批和取消。验证回执区分通过、失败、零执行、结果无法确认和中断，并保留测试文件、断言计数及有上限的失败信息。`verification_paths` 记录指定源码、测试和配置在运行前后的观察版本。
+
+前台 `run_command` 能为单一、静态的 pytest 调用自动生成回执，例如 `python3 -m pytest -q tests/test_labels.py`，也支持 `pytest`、`uv run pytest` 和 `poetry run pytest`。自动捕获沿用普通 Shell 调用。用 `verification="pytest"` 和 `verification_paths` 绑定实际验证的文件版本，环境覆盖通过 `env` 传入。管道、追加命令和查询选项按原样执行。`discover_tests` 从配置文件发现候选入口，解释器与依赖需要按项目确认。
+
+宿主在同一 pytest 进程内注册独立的报告插件，使用 pytest 自带的 JUnit 记录器。命令行、项目配置和 `PYTEST_ADDOPTS` 中的项目报告路径和格式继续由 pytest 处理。宿主私有报告采用 xunit1，结束后做有界读取并清理临时文件。记录器被禁用或没能生成完整数据时，回执标记为未确认或中断。通过回执同时依赖完整报告和进程退出状态。回执分别记录实际用例结果与收集错误，行号对应测试定义。命令日志保留原始输出，回执通过 `logSource` 回链。 [pytest JUnit 记录器](https://docs.pytest.org/en/stable/_modules/_pytest/junitxml.html)
+
+验证回执随命令结果保存在当前会话事件，压缩交接保留最近一次结构化验证。若回执含 `logSource`，可在同一会话用 `read_tool_result` 取回保留的命令日志。从偏移 0 读取时，`verificationCheck` 将历史结果和当前观察分开，报告已观察输入匹配、过期或无法确认。匹配的范围等于原来记录的文件集合。日志是 JSONL，分页用 UTF-8 字节偏移。工具权限和当前工作区重新校验，日志读取沿用运行时的轮转与保留窗口。
 
 ## 状态与原始内容分开
 

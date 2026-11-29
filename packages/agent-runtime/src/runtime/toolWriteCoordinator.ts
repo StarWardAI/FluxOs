@@ -1,6 +1,8 @@
 import { realpathSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { AgentTool, ToolCall } from '@fluxos/contracts/agentTypes'
+import { parseApplyPatch } from '@fluxos/tools/applyPatch'
+import { listOwnedBackgroundCommands } from '@fluxos/tools/backgroundCommandOwnership'
 
 export interface ToolWriteScope {
   workspacePath?: string
@@ -14,6 +16,11 @@ type Resource = { kind: 'host' } | { kind: 'path'; path: string } | { kind: 'ses
 // One cooperative host process. This is neither an OS lock nor a remote lease.
 const owners = new Map<symbol, Resource[]>()
 
+function normalizePath(path: string): string {
+  return process.platform === 'darwin' ? path.normalize('NFC').toLowerCase()
+    : process.platform === 'win32' ? path.toLowerCase() : path
+}
+
 function canonicalPath(path: string): string {
   let ancestor = resolve(path)
   const missing: string[] = []
@@ -22,8 +29,7 @@ function canonicalPath(path: string): string {
       const canonical = join(realpathSync.native(ancestor), ...missing)
       // Conservative on platforms that commonly use case-insensitive volumes,
       // including not-yet-created leaves. False conflicts are safer than aliasing.
-      return process.platform === 'darwin' ? canonical.normalize('NFC').toLowerCase()
-        : process.platform === 'win32' ? canonical.toLowerCase() : canonical
+      return normalizePath(canonical)
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
       const parent = dirname(ancestor)
@@ -56,26 +62,47 @@ function resources(call: ToolCall, tool: AgentTool, scope: ToolWriteScope): Reso
     const terminal = tool.name === 'kill_terminal'
     return [{ kind: 'control', target: terminal ? 'terminal' : 'agent', id: String(call.arguments[terminal ? 'session_id' : 'agent_id'] ?? '') }]
   }
+  if (tool.access.source === 'builtin' && tool.name === 'write_terminal') {
+    const id = String(call.arguments.session_id ?? '')
+    for (const command of listOwnedBackgroundCommands()) {
+      if (command.sessionId === id) return [{ kind: 'control', target: 'terminal', id }]
+    }
+  }
   const writes = tool.access.resources.filter(resource => resource.access !== 'read')
   // Only trusted host declarations are used; never infer shell effects from text.
   if (!writes.length) return [{ kind: 'host' }]
-  const declared = writes.map<Resource>(resource => {
+  const declared = writes.flatMap<Resource>(resource => {
     if ((resource.kind === 'session' || resource.kind === 'memory') && resource.scope === 'run' && scope.sessionId) {
-      return { kind: 'session', id: scope.sessionId }
+      return [{ kind: 'session', id: scope.sessionId }]
     }
     if (resource.kind === 'memory' && resource.scope === 'profile' && scope.memoryRoot) {
-      return { kind: 'path', path: canonicalPath(scope.memoryRoot) }
+      return [{ kind: 'path', path: canonicalPath(scope.memoryRoot) }]
     }
     if (resource.kind === 'filesystem' && resource.access === 'write'
       && resource.argument === 'path' && typeof call.arguments.path === 'string' && scope.workspacePath) {
-      return { kind: 'path', path: canonicalPath(resolve(scope.workspacePath, call.arguments.path)) }
+      return [{ kind: 'path', path: canonicalPath(resolve(scope.workspacePath, call.arguments.path)) }]
+    }
+    if (resource.kind === 'filesystem' && resource.access === 'write'
+      && resource.argument === 'patch' && typeof call.arguments.patch === 'string' && scope.workspacePath) {
+      try {
+        const operations = parseApplyPatch(call.arguments.patch)
+        const targets: Resource[] = []
+        for (const op of operations) {
+          targets.push({ kind: 'path', path: canonicalPath(resolve(scope.workspacePath, op.path)) })
+          if (op.kind === 'update' && op.moveTo) {
+            targets.push({ kind: 'path', path: canonicalPath(resolve(scope.workspacePath, op.moveTo)) })
+          }
+        }
+        if (targets.length > 0) return targets
+      } catch {
+        return [{ kind: 'host' }]
+      }
     }
     if (resource.kind === 'repository' && resource.scope === 'workspace' && scope.workspacePath) {
-      return { kind: 'path', path: canonicalPath(scope.workspacePath) }
+      return [{ kind: 'path', path: canonicalPath(scope.workspacePath) }]
     }
-    // Patches and unresolved effects take the coarse host domain. A patch can
-    // touch several paths, including external paths in full-access mode.
-    return { kind: 'host' }
+    // Unresolved or unparseable effects take the coarse host domain.
+    return [{ kind: 'host' }]
   })
   if (scope.globalMemoryRoot && writes.some(resource => resource.kind === 'memory' && resource.scope === 'profile')) {
     declared.push({ kind: 'path', path: canonicalPath(scope.globalMemoryRoot) })
@@ -103,6 +130,11 @@ export function needsOperationReceipt(tool: AgentTool): boolean {
 export function acquireToolWrite(call: ToolCall, tool: AgentTool, scope: ToolWriteScope): (() => void) | undefined {
   const wanted = resources(call, tool, scope)
   if ([...owners.values()].some(held => wanted.some(left => held.some(right => overlaps(left, right))))) return undefined
+  for (const command of listOwnedBackgroundCommands()) {
+    const workspace: Resource = { kind: 'path', path: normalizePath(command.workspace) }
+    const cwd: Resource = { kind: 'path', path: normalizePath(command.cwd) }
+    if (wanted.some(resource => overlaps(resource, workspace) || overlaps(resource, cwd))) return undefined
+  }
   const token = Symbol('tool-write')
   owners.set(token, wanted)
   return () => { owners.delete(token) }

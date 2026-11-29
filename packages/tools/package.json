@@ -10,6 +10,9 @@
     "README.md",
     "LICENSE"
   ],
+  "fluxagent": {
+    "runtimeAssets": ["pytestReceiptPlugin.py"]
+  },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -19,6 +22,10 @@
       "types": "./dist/applyPatch.d.ts",
       "import": "./dist/applyPatch.js"
     },
+    "./backgroundCommandOwnership": {
+      "types": "./dist/backgroundCommandOwnership.d.ts",
+      "import": "./dist/backgroundCommandOwnership.js"
+    },
     "./capabilityBoundary": {
       "types": "./dist/capabilityBoundary.d.ts",
       "import": "./dist/capabilityBoundary.js"
@@ -26,6 +33,10 @@
     "./commandExecutionPolicy": {
       "types": "./dist/commandExecutionPolicy.d.ts",
       "import": "./dist/commandExecutionPolicy.js"
+    },
+    "./pytestCommand": {
+      "types": "./dist/pytestCommand.d.ts",
+      "import": "./dist/pytestCommand.js"
     },
     "./editHelpers": {
       "types": "./dist/editHelpers.d.ts",
@@ -119,7 +130,7 @@
   },
   "scripts": {
     "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
-    "build": "npm run clean && tsc -p tsconfig.json && node ../../scripts/fix-dist-imports.mjs dist",
+    "build": "npm run clean && tsc -p tsconfig.json && node ../../scripts/fix-dist-imports.mjs dist && node ../../scripts/copy-runtime-assets.mjs",
     "type-check": "tsc --noEmit -p tsconfig.json"
   },
   "engines": {

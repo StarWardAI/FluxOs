@@ -1,6 +1,6 @@
 import { isModelRequestRecord, isTokenUsage } from '@fluxos/contracts/modelUsage'
 import { createHash, randomUUID } from 'node:crypto'
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, renameSync, writeFileSync, writeSync } from 'node:fs'
+import { closeSync, existsSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readFileSync, readSync, renameSync, writeFileSync, writeSync } from 'node:fs'
 
 function syncFile(handle: number): void {
   try { fsyncSync(handle) } catch (error) {
@@ -13,7 +13,9 @@ import type {
   AnyConversationEventV2,
   ConversationEventPageV2,
 } from './conversationV2Types'
-import { CONVERSATION_DATA_SCHEMA_VERSION } from './conversationV2Types'
+import type { ModelSurfaceSnapshotPlacement } from '@fluxos/contracts/modelSurfaceTypes'
+import { CONVERSATION_DATA_SCHEMA_VERSION, CONVERSATION_TURN_METADATA_FIELDS } from './conversationV2Types'
+import { isConversationAttachment } from './conversationAttachments'
 import { isConversationV2Id } from './conversationV2Ids'
 import { withFileLockSync } from '@fluxos/platform/fileIO'
 import { ConversationJournalIndexes, conversationJournalVersion, type ConversationJournalIndex } from './conversationJournalIndex'
@@ -25,8 +27,8 @@ const PAGE_READ_CHUNK_BYTES = 64 * 1024
 const EVENT_TYPES = new Set([
   'conversation.created', 'conversation.renamed', 'conversation.configuration_changed', 'conversation.rewritten',
   'conversation.archived', 'conversation.restored', 'conversation.workspace_changed',
-  'run.started', 'run.state_changed', 'run.completed', 'run.recovered', 'turn.started', 'turn.completed', 'model.request_updated',
-  'item.created', 'item.updated', 'item.completed', 'item.redacted', 'input.queued', 'input.committed', 'input.removed',
+  'run.started', 'run.state_changed', 'run.completed', 'run.recovered', 'turn.started', 'turn.context_updated', 'turn.completed', 'model.request_updated', 'model.surface_updated',
+  'item.created', 'item.updated', 'item.text_appended', 'item.completed', 'item.redacted', 'input.queued', 'input.committed', 'input.removed',
   'approval.requested', 'approval.resolved', 'approval.cancelled', 'context.compaction_started', 'context.compaction_committed',
   'context.compaction_failed', 'artifact.registered', 'artifact.linked', 'artifact.missing', 'workspace.binding_changed',
   'workspace.verification_changed', 'recovery.detected', 'recovery.applied',
@@ -35,12 +37,13 @@ const ITEM_KINDS = new Set([
   'user_message', 'assistant_message', 'reasoning', 'tool_call', 'tool_result', 'approval', 'file_change', 'command_execution',
   'browser_activity', 'computer_activity', 'subagent', 'artifact', 'plan', 'context_compaction', 'notification', 'recovery',
 ])
+const TURN_METADATA_FIELDS: ReadonlySet<string> = new Set(CONVERSATION_TURN_METADATA_FIELDS)
 const EVENT_SOURCES = new Set(['user', 'agent', 'flow', 'runtime', 'recovery'])
 const EVENT_PROVENANCE = new Set(['live', 'restored', 'imported'])
 const AGENT_MODES = new Set(['vibe', 'plan'])
 const APPROVAL_POLICIES = new Set(['ask', 'agent', 'full'])
 const CONVERSATION_STATUSES = new Set(['active', 'idle', 'needs_workspace', 'archived'])
-const RUN_STATUSES = new Set(['pending', 'running', 'waiting', 'completed', 'partial', 'failed', 'cancelled', 'interrupted'])
+const RUN_STATUSES = new Set(['pending', 'running', 'waiting', 'stopping', 'completed', 'partial', 'failed', 'cancelled', 'interrupted'])
 const COMPLETED_RUN_STATUSES = new Set(['completed', 'partial', 'failed', 'cancelled', 'interrupted'])
 const ITEM_STATUSES = new Set(['pending', 'running', 'completed', 'failed', 'cancelled', 'interrupted', 'redacted'])
 const COMPLETED_ITEM_STATUSES = new Set(['completed', 'failed', 'cancelled', 'interrupted'])
@@ -78,6 +81,54 @@ function stringArray(value: unknown): boolean {
   return Array.isArray(value) && value.every(item => typeof item === 'string')
 }
 
+function validSnapshotAnchor(value: unknown): boolean {
+  if (value === null) return true
+  const anchor = objectRecord(value)
+  return Boolean(anchor && typeof anchor.turnId === 'string' && isConversationV2Id(anchor.turnId)
+    && (anchor.afterToolResults === undefined || anchor.afterToolResults === true))
+}
+
+export function isModelSurfaceSnapshotPlacement(value: unknown): value is ModelSurfaceSnapshotPlacement {
+  const placement = objectRecord(value)
+  const snapshot = objectRecord(placement?.snapshot)
+  return Boolean(placement && validSnapshotAnchor(placement.after) && snapshot
+    && stringValue(snapshot.source) && Number.isSafeInteger(snapshot.revision) && Number(snapshot.revision) > 0
+    && typeof snapshot.content === 'string' && finiteNumber(snapshot.createdAt))
+}
+
+function validContextCheckpoint(value: unknown): boolean {
+  if (value === undefined) return true
+  const checkpoint = objectRecord(value)
+  const state = objectRecord(checkpoint?.state)
+  const segment = objectRecord(checkpoint?.segment)
+  if (!state || !segment || state.phase !== 'completed' || state.recoverable !== false
+    || (state.source !== 'compact' && state.source !== 'manual')
+    || !stringValue(state.id) || !stringValue(segment.startMessageId) || !stringValue(segment.endMessageId)
+    || state.startMessageId !== segment.startMessageId || state.endMessageId !== segment.endMessageId
+    || ![state.startedAt, state.updatedAt, state.elapsedMs, segment.originalCharCount].every(finiteNumber)
+    || !optionalNumber(segment.createdAt) || typeof segment.isModelGenerated !== 'boolean' || segment.isValid !== true
+    || typeof segment.summary !== 'string' || !stringArray(segment.coveredTurnIds)) return false
+
+  if (segment.handoff === undefined) return true
+  const handoff = objectRecord(segment.handoff)
+  const facts = objectRecord(handoff?.facts)
+  if (!handoff || !facts || handoff.version !== 1 || !finiteNumber(handoff.revision) || !finiteNumber(handoff.createdAt)
+    || handoff.startMessageId !== segment.startMessageId || handoff.endMessageId !== segment.endMessageId
+    || !stringArray(handoff.coveredTurnIds) || typeof handoff.modelSummary !== 'string'
+    || typeof handoff.document !== 'string' || typeof handoff.compactDocument !== 'string'
+    || !objectRecord(facts.workspace)) return false
+  const rows = (entries: unknown, fields: string[], check: (row: Record<string, unknown>) => boolean = () => true): boolean =>
+    Array.isArray(entries) && entries.every(entry => {
+      const row = objectRecord(entry)
+      return Boolean(row && fields.every(field => typeof row[field] === 'string') && check(row))
+    })
+  return (facts.originalGoal === undefined || rows([facts.originalGoal], ['turnId', 'text']))
+    && rows(facts.userRequirements, ['turnId', 'text']) && rows(facts.progress, ['turnId', 'text'])
+    && rows(facts.files, ['path'], row => stringArray(row.operations))
+    && rows(facts.commands, ['toolCallId', 'tool', 'command', 'status'])
+    && rows(facts.errors, ['toolCallId', 'tool', 'summary']) && rows(facts.decisions, ['toolCallId', 'question', 'answer'])
+}
+
 function portablePath(value: unknown): boolean {
   const path = objectRecord(value)
   if (!path || typeof path.scheme !== 'string') return false
@@ -106,7 +157,8 @@ function validItemPayload(kind: string, value: unknown): boolean {
   const payload = objectRecord(value)
   if (!payload) return false
   switch (kind) {
-    case 'user_message': return typeof payload.text === 'string' && stringArray(payload.attachmentIds)
+    case 'user_message': return typeof payload.text === 'string'
+      && (payload.attachments === undefined || (Array.isArray(payload.attachments) && payload.attachments.every(isConversationAttachment)))
     case 'assistant_message': return typeof payload.text === 'string' && (payload.citations === undefined || stringArray(payload.citations))
     case 'reasoning': return typeof payload.omitted === 'boolean' && optionalString(payload.text) && optionalString(payload.summary)
       && optionalNumber(payload.startedAt) && (payload.startedAt === undefined || Number(payload.startedAt) >= 0)
@@ -133,6 +185,7 @@ function validItemPayload(kind: string, value: unknown): boolean {
       return Boolean(step && typeof step.id === 'string' && typeof step.title === 'string' && typeof step.status === 'string')
     })
     case 'context_compaction': return stringArray(payload.sourceItemIds) && optionalString(payload.summary) && optionalString(payload.model) && optionalString(payload.error)
+      && validContextCheckpoint(payload.checkpoint)
     case 'notification': return ['info', 'success', 'warning', 'error'].includes(String(payload.level)) && typeof payload.message === 'string'
     case 'recovery': return typeof payload.reason === 'string' && Number.isSafeInteger(payload.repairedThroughSeq)
       && Number(payload.repairedThroughSeq) >= 0 && optionalString(payload.preservedCorruptCopy)
@@ -184,21 +237,27 @@ function assertEventPayload(event: Partial<AnyConversationEventV2>): void {
         && finiteNumber(turn.createdAt) && optionalNumber(turn.completedAt))
       break
     }
+    case 'turn.context_updated': valid = stringValue(event.turnId) && typeof payload.runtimeContext === 'string'; break
     case 'turn.completed': {
       const metadata = payload.metadata === undefined ? undefined : objectRecord(payload.metadata)
       valid = number('completedAt') && (payload.interrupted === undefined || typeof payload.interrupted === 'boolean')
         && (payload.metadata === undefined || Boolean(metadata
-          && Object.keys(metadata).every(key => ['tokens', 'model', 'duration', 'modelRequestId', 'modelAttemptId', 'internal', 'internalKind', 'rawReasoningPayload', 'reasoningEnabled', 'reasoningEffort'].includes(key))
+          && Object.keys(metadata).every(key => TURN_METADATA_FIELDS.has(key))
           && (metadata.tokens === undefined || isTokenUsage(metadata.tokens))
           && (metadata.rawReasoningPayload === undefined || validRawReasoning(metadata.rawReasoningPayload))
           && (metadata.reasoningEnabled === undefined || typeof metadata.reasoningEnabled === 'boolean')
-          && optionalString(metadata.reasoningEffort)
+          && optionalString(metadata.reasoningEffort) && optionalString(metadata.runtimeContext)
           && optionalString(metadata.model) && optionalString(metadata.modelRequestId) && optionalString(metadata.modelAttemptId)
           && optionalString(metadata.internalKind) && optionalNumber(metadata.duration)
           && (metadata.internal === undefined || typeof metadata.internal === 'boolean')))
       break
     }
     case 'model.request_updated': valid = isModelRequestRecord(payload.request); break
+    case 'model.surface_updated': valid = Array.isArray(payload.appended) && payload.appended.every(isModelSurfaceSnapshotPlacement)
+      && (payload.relocate === undefined || validSnapshotAnchor(payload.relocate))
+      && (payload.preparedCompactionFilesFor === undefined
+        || typeof payload.preparedCompactionFilesFor === 'string' && isConversationV2Id(payload.preparedCompactionFilesFor))
+      && (payload.relocate !== undefined || payload.appended.length > 0 || payload.preparedCompactionFilesFor !== undefined); break
     case 'item.created': {
       const item = objectRecord(payload.item)
       valid = Boolean(item && item.schemaVersion === 1 && stringValue(item.id) && stringValue(item.conversationId)
@@ -209,6 +268,7 @@ function assertEventPayload(event: Partial<AnyConversationEventV2>): void {
     }
     case 'item.updated': valid = (payload.status === undefined || ITEM_STATUSES.has(String(payload.status))) && number('updatedAt')
       && (payload.payload === undefined || Boolean(objectRecord(payload.payload))); break
+    case 'item.text_appended': valid = stringValue(event.itemId) && stringValue(event.turnId) && string('text'); break
     case 'item.completed': valid = COMPLETED_ITEM_STATUSES.has(String(payload.status)) && number('completedAt'); break
     case 'item.redacted': valid = string('reason') && number('redactedAt'); break
     case 'input.queued': valid = string('inputId') && string('text'); break
@@ -218,7 +278,8 @@ function assertEventPayload(event: Partial<AnyConversationEventV2>): void {
     case 'approval.resolved': valid = string('requestId') && optional('decision'); break
     case 'approval.cancelled': valid = string('requestId') && string('reason'); break
     case 'context.compaction_started': valid = string('compactionId') && stringArray(payload.sourceItemIds); break
-    case 'context.compaction_committed': valid = string('compactionId') && string('itemId') && optional('summary') && optional('model'); break
+    case 'context.compaction_committed': valid = string('compactionId') && string('itemId') && optional('summary') && optional('model') && validContextCheckpoint(payload.checkpoint)
+      && (payload.snapshotAnchor === undefined || Boolean(payload.checkpoint) && validSnapshotAnchor(payload.snapshotAnchor)); break
     case 'context.compaction_failed': valid = string('compactionId') && string('error'); break
     case 'artifact.registered':
     case 'artifact.linked': valid = string('artifactId') && string('itemId'); break
@@ -399,7 +460,11 @@ export class ConversationEventStoreV2 {
     this.indexes = new ConversationJournalIndexes(this.root, options.onIndexRead)
   }
 
-  append(inputs: readonly AnyAppendConversationEventV2Input[]): ConversationEventAppendReceiptV2 {
+  append(
+    inputs: readonly AnyAppendConversationEventV2Input[],
+    onCommitted?: (events: AnyConversationEventV2[]) => void,
+    onJournalCommit?: () => void,
+  ): ConversationEventAppendReceiptV2 {
     if (inputs.length === 0) throw new Error('At least one Conversation V2 event is required')
     const conversationId = inputs[0]!.conversationId
     const profileId = inputs[0]!.profileId
@@ -446,14 +511,26 @@ export class ConversationEventStoreV2 {
         const payload = `${index.needsSeparator ? '\n' : ''}${serializedPending.join('\n')}\n`
         const handle = openSync(path, 'a', 0o600)
         try {
-          const bytes = Buffer.from(payload, 'utf8')
-          let offset = 0
-          while (offset < bytes.length) {
-            const written = writeSync(handle, bytes, offset, bytes.length - offset)
-            if (written <= 0) throw new Error('Conversation journal append made no progress')
-            offset += written
+          try {
+            const bytes = Buffer.from(payload, 'utf8')
+            let offset = 0
+            while (offset < bytes.length) {
+              const written = writeSync(handle, bytes, offset, bytes.length - offset)
+              if (written <= 0) throw new Error('Conversation journal append made no progress')
+              offset += written
+            }
+            syncFile(handle)
+          } catch (error) {
+            try {
+              ftruncateSync(handle, index.journalBytes)
+              syncFile(handle)
+            } catch (rollbackError) {
+              throw new AggregateError([error, rollbackError], `Conversation journal write and rollback failed: ${conversationId}`)
+            }
+            throw error
           }
-          syncFile(handle)
+          // The journal is authoritative from this point, before indexes and projections.
+          onJournalCommit?.()
         } finally {
           closeSync(handle)
         }
@@ -472,9 +549,14 @@ export class ConversationEventStoreV2 {
       } else if (index.journalBytes > 0 && index.dataVersion === undefined) {
         // A retry after an unacknowledged write must establish durability before it can succeed.
         const handle = openSync(this.pathFor(conversationId), 'r')
-        try { syncFile(handle) } finally { closeSync(handle) }
+        try {
+          syncFile(handle)
+          onJournalCommit?.()
+        } finally { closeSync(handle) }
         this.indexes.publish(index, existingCount)
-      }
+      } else onJournalCommit?.()
+      // Give the live projector the exact journal representation after fsync.
+      onCommitted?.(serializedPending.map(line => JSON.parse(line) as AnyConversationEventV2))
       return {
         conversationId,
         firstSeq: pending[0]?.seq ?? existingCount,
@@ -589,19 +671,24 @@ export class ConversationEventStoreV2 {
   }
 
   recover(conversationId: string): ConversationEventRecoveryV2 {
+    return this.recoverAndRead(conversationId).recovery
+  }
+
+  recoverAndRead(conversationId: string): { recovery: ConversationEventRecoveryV2; events: AnyConversationEventV2[] } {
     requireId('conversation id', conversationId)
     return this.withConversationLock(conversationId, () => {
       const path = this.pathFor(conversationId)
-      if (!existsSync(path)) return { conversationId, repaired: false, throughSeq: 0 }
+      if (!existsSync(path)) return { recovery: { conversationId, repaired: false, throughSeq: 0 }, events: [] }
       const content = readFileSync(path, 'utf8')
       const parsed = parseJournal(content, conversationId)
-      if (!parsed.truncated) return { conversationId, repaired: false, throughSeq: parsed.events.length }
+      const throughSeq = parsed.events.length
+      if (!parsed.truncated) return { recovery: { conversationId, repaired: false, throughSeq }, events: parsed.events }
       const corruptCopyPath = `${path}.corrupt-${this.now()}`
       writeFileSync(corruptCopyPath, content, { mode: 0o600 })
       const repairedPath = `${path}.repair-${this.createId()}`
       writeFileSync(repairedPath, Buffer.from(content).subarray(0, parsed.validBytes), { mode: 0o600 })
       renameSync(repairedPath, path)
-      return { conversationId, repaired: true, throughSeq: parsed.events.length, corruptCopyPath }
+      return { recovery: { conversationId, repaired: true, throughSeq, corruptCopyPath }, events: parsed.events }
     })
   }
 

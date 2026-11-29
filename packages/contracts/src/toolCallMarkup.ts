@@ -6,20 +6,24 @@ export interface TextToolCallParseResult {
   containsToolMarkup: boolean
 }
 
-const COMPLETE_TOOL_BLOCKS = [
+// Orphan closing tags are presentation noise and never create tool calls.
+const DSML_CLOSING_TAGS = [
+  /<\s*\/\s*(?:[|｜]\s*){2}DSML\s*(?:[|｜]\s*){2}(?:tool_calls|calls|invoke|parameter)\s*>/gi,
+  /<\s*\/\s*(?:[|｜]\s*){2}DSML\b[^<>]*$/i,
+]
+
+const HIDDEN_MARKUP = [
   /<\s*tool_calls\s*>[\s\S]*?<\s*\/\s*tool_calls\s*>/gi,
   /<\s*invoke\b[^>]*>[\s\S]*?<\s*\/\s*invoke\s*>/gi,
   /<｜｜DSML｜｜tool_calls>[\s\S]*?<\/｜｜DSML｜｜tool_calls>/g,
   /<｜｜DSML｜｜invoke\b[^>]*>[\s\S]*?<\/｜｜DSML｜｜invoke>/g,
-]
-
-const TOOL_MARKUP_START = /<\s*(?:tool_calls|invoke)\b|<｜｜DSML｜｜(?:tool_calls|invoke)\b/i
-
-const INTERNAL_CONTEXT_BLOCKS = [
   /<\s*runtime_context\s*>[\s\S]*?<\s*\/\s*runtime_context\s*>/gi,
   /<\s*additional_instructions\s*>[\s\S]*?<\s*\/\s*additional_instructions\s*>/gi,
   /<\s*recent_files\s*>[\s\S]*?<\s*\/\s*recent_files\s*>/gi,
+  ...DSML_CLOSING_TAGS,
 ]
+
+const TOOL_MARKUP_START = /<\s*(?:tool_calls|invoke)\b|<｜｜DSML｜｜(?:tool_calls|invoke)\b/i
 
 function decodeEntities(value: string): string {
   return value
@@ -100,10 +104,7 @@ export function stripTextToolCallMarkup(
   options: { stripIncomplete?: boolean } = {},
 ): string {
   let cleaned = text
-  for (const pattern of COMPLETE_TOOL_BLOCKS) {
-    cleaned = cleaned.replace(pattern, '')
-  }
-  for (const pattern of INTERNAL_CONTEXT_BLOCKS) {
+  for (const pattern of HIDDEN_MARKUP) {
     cleaned = cleaned.replace(pattern, '')
   }
 
@@ -127,7 +128,9 @@ export function parseTextToolCalls(text: string): TextToolCallParseResult {
     /<｜｜DSML｜｜parameter\b([^>]*)>([\s\S]*?)<\/｜｜DSML｜｜parameter>/g,
   )
   const toolCalls = [...plainCalls, ...dsmlCalls]
-  const containsToolMarkup = toolCalls.length > 0 || TOOL_MARKUP_START.test(text)
+  const containsToolMarkup = toolCalls.length > 0
+    || TOOL_MARKUP_START.test(text)
+    || DSML_CLOSING_TAGS.some(pattern => text.search(pattern) >= 0)
 
   return {
     toolCalls,

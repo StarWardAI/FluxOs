@@ -1,6 +1,7 @@
 import type { AgentMode, AgentTurn, NativeReasoningConfig, TokenUsage } from './agentTypes'
 import type { MemoryKind, MemoryScope } from './memoryTypes'
 import type { ModelCapabilities } from './modelConfigTypes'
+import type { ModelSurfaceSnapshotAnchor } from './modelSurfaceTypes'
 
 export interface APIConfig {
   provider: 'openai' | 'anthropic' | 'deepseek' | 'kimi' | 'glm' | 'openrouter' | 'custom'
@@ -49,6 +50,7 @@ export interface ContextHandoffFacts {
     command: string
     status: 'success' | 'error' | 'unknown'
     result?: string
+    verification?: import('./toolResultData').TestVerification
   }>
   decisions: Array<{ toolCallId: string; question: string; answer: string }>
   errors: Array<{ toolCallId: string; tool: string; summary: string }>
@@ -102,6 +104,13 @@ export interface ContextCompactionState {
   detail?: string
   error?: string
   recoverable: boolean
+}
+
+export interface ContextCompactionCommit {
+  state: ContextCompactionState
+  segment: ContextSegment
+  snapshotAnchor: ModelSurfaceSnapshotAnchor | null
+  runId?: string
 }
 
 export interface ContextSegment {

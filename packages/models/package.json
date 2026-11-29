@@ -83,6 +83,14 @@
       "types": "./dist/tokenCounter.d.ts",
       "import": "./dist/tokenCounter.js"
     },
+    "./contextBudgetTokens": {
+      "types": "./dist/contextBudgetTokens.d.ts",
+      "import": "./dist/contextBudgetTokens.js"
+    },
+    "./contextBudgetWorker": {
+      "types": "./dist/contextBudgetWorker.d.ts",
+      "default": "./dist/contextBudgetWorker.js"
+    },
     "./toolSchemas": {
       "types": "./dist/toolSchemas.d.ts",
       "import": "./dist/toolSchemas.js"

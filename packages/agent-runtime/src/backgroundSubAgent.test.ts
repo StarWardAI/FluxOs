@@ -127,10 +127,7 @@ describe('AgentEngine background subagent tools', () => {
       expect(runtime.subAgentTaskManager.listTasks().find(task => task.agentSessionId === agentId)?.runtimeTask.status).toBe('running')
       expect(JSON.parse(String(await dispatchTool('list_agents', {})))).toEqual(expect.arrayContaining([expect.objectContaining({ agentId, state: 'running' })]))
 
-      for (let attempt = 0; !resolveFetch && attempt < 50; attempt += 1) {
-        await new Promise(resolve => setTimeout(resolve, 5))
-      }
-      expect(resolveFetch).toBeTypeOf('function')
+      await vi.waitFor(() => expect(resolveFetch).toBeTypeOf('function'), { timeout: 2_500 })
       resolveFetch(new Response(JSON.stringify({
         choices: [{ message: { content: 'The runtime starts in agentRuntime.ts.' }, finish_reason: 'stop' }],
         output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'The runtime starts in agentRuntime.ts.' }] }],

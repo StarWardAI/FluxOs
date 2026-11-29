@@ -32,6 +32,9 @@ describe('canonical persistence hot path', () => {
     const getTurns = vi.fn(() => turns)
     const session = {id: 'conversation-performance', mode: 'vibe' as const, turns, createdAt: 100, updatedAt: 100}
     const manager = new ConversationManager({
+      setUserRuntimeContextRecorder: vi.fn(),
+      setModelSurfaceSnapshotRecorder: vi.fn(),
+      setContextCompactionRecorder: vi.fn(),
       getSession: () => session, getFullConversationTurns: getTurns,
       getContextSegments: forbidden, getContextReservoir: forbidden,
       getContextCompactionState: forbidden, getWorkExecutionSnapshot: forbidden, getModelSurfaceState: forbidden,

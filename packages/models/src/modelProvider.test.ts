@@ -87,13 +87,17 @@ describe('independent model provider adapters', () => {
 
   it.each(protocols)('%s retries a rejected optional field once before any stream bytes', async protocol => {
     const adapter = getModelProviderAdapter(protocol), request = adapter.prepare(fixture())
+    const serialize = vi.fn(() => 'fixture')
+    request.body.test_sentinel = { toJSON: serialize }
     const bodies: Record<string, unknown>[] = []
     const send = vi.fn(async (_request, serialized) => {
       bodies.push(JSON.parse(serialized))
       return bodies.length === 1 ? { success: false, status: 400, error: 'Unsupported parameter: temperature' } : { success: true, data: '' }
     })
-    await exchangeModelRequest(adapter, request, { streamId: 42, callbacks: {}, send })
+    const exchange = await exchangeModelRequest(adapter, request, { streamId: 42, callbacks: {}, send })
     expect(send).toHaveBeenCalledTimes(2)
+    expect(serialize).toHaveBeenCalledTimes(2)
+    expect(exchange.serializedBody).toBe(send.mock.calls[1][1])
     expect(bodies[0].temperature).toBe(0.3)
     expect(bodies[1].temperature).toBeUndefined()
     expect(send.mock.calls[0][0].headers['x-fixture-trace']).toBe('one')

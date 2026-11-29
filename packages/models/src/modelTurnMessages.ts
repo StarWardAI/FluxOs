@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs'
 import type { AgentAttachment, AgentTurn } from '@fluxos/contracts/agentTypes'
 import { toolResultExecutionStatus } from '@fluxos/contracts/toolResultData'
-import { formatToolResultForModel } from './modelMessages'
+import { formatToolResultForModel, type QuoteToolOutput } from './modelMessages'
 
 const VISION_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
 const MAX_DIRECT_IMAGE_BYTES = 2 * 1024 * 1024
@@ -129,20 +129,22 @@ export function turnToModelMessages(
   turn: AgentTurn,
   provider: 'openai' | 'anthropic',
   selectedVisionAttachmentIds: ReadonlySet<string> = new Set(),
+  quoteToolOutput?: QuoteToolOutput,
 ): Array<Record<string, unknown>> {
   const messages: Array<Record<string, unknown>> = []
 
   if (turn.role === 'tool_result' && turn.toolResults) {
     const openAiVisualAttachments: AgentAttachment[] = []
     for (const tr of turn.toolResults) {
-      const modelOutput = formatToolResultForModel(tr)
+      const modelOutput = formatToolResultForModel(tr, quoteToolOutput)
+      const callId = tr.operationIdentity?.callId ?? tr.toolCallId
       if (provider === 'anthropic') {
         const attachments = tr.attachments?.filter(attachment => attachment.type === 'image') ?? []
         messages.push({
           role: 'user',
           content: [{
             type: 'tool_result',
-            tool_use_id: tr.toolCallId,
+            tool_use_id: callId,
             is_error: ['failed', 'cancelled'].includes(toolResultExecutionStatus(tr)),
             content: attachments.length > 0
               ? buildToolAttachmentContent(modelOutput, attachments, provider, selectedVisionAttachmentIds)
@@ -152,7 +154,7 @@ export function turnToModelMessages(
       } else {
         messages.push({
           role: 'tool',
-          tool_call_id: tr.toolCallId,
+          tool_call_id: callId,
           content: modelOutput,
         })
         openAiVisualAttachments.push(...(tr.attachments ?? []).filter(attachment => attachment.type === 'image'))
@@ -221,7 +223,7 @@ export function turnToModelMessages(
         const invocation = tc.modelInvocation ?? tc
         content.push({
           type: 'tool_use',
-          id: tc.id,
+          id: tc.operationIdentity?.callId ?? tc.id,
           name: invocation.name,
           input: invocation.arguments,
         })
@@ -231,7 +233,7 @@ export function turnToModelMessages(
       const openaiToolCalls = turn.toolCalls.map(tc => {
         const invocation = tc.modelInvocation ?? tc
         return {
-          id: tc.id,
+          id: tc.operationIdentity?.callId ?? tc.id,
           type: 'function',
           function: {
             name: invocation.name,

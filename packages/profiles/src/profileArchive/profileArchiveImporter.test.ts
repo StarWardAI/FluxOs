@@ -1,7 +1,7 @@
 import { writeModelConfiguration } from '@fluxos/platform/modelConfigurationStorage'
 import { ConversationRuntimeRepositoryV2, persistedConversationFromProjectionV2 } from '@fluxos/conversations/conversations/conversationRuntimeRepositoryV2'
 import { ConversationRepositoryV2 } from '@fluxos/conversations/conversations/conversationRepositoryV2'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -21,7 +21,7 @@ import { ProfileArchiveImporter } from './profileArchiveImporter'
 
 const directories: string[] = []
 
-async function sourceArchive(root: string, encrypted = false, includeExecutable = false) {
+async function sourceArchive(root: string, encrypted = false, includeExecutable = false, includeAttachments = false) {
   const profile: LocalProfileRecord = {
     schemaVersion: 1, id: 'profile-source', displayName: 'Source Profile', createdAt: 1, updatedAt: 1,
     state: 'ready', lock: { kind: 'none' }, storageVersion: 1,
@@ -58,7 +58,18 @@ async function sourceArchive(root: string, encrypted = false, includeExecutable 
       { id: 'turn-2', role: 'assistant', content: 'in the same order', timestamp: 17 },
     ],
   }
-  new ConversationRuntimeRepositoryV2(layout.conversationsV2Root, profile.id, binding.id, workspacePath).persist(conversation)
+  const attachmentRoot = join(workspaceOverlayRoot(layout, binding.id), 'attachments')
+  if (includeAttachments) {
+    mkdirSync(attachmentRoot, { recursive: true })
+    const name = 'source-note.txt'
+    const path = join(attachmentRoot, name)
+    const contents = 'portable attachment'
+    writeFileSync(path, contents)
+    conversation.turns[0]!.metadata = { attachments: [{
+      id: 'source-attachment', type: 'file', path, mime: 'text/plain', filename: name, size: contents.length,
+    }] }
+  }
+  new ConversationRuntimeRepositoryV2(layout.conversationsV2Root, profile.id, binding.id, workspacePath, undefined, attachmentRoot).persist(conversation)
   const planner = new ProfileExportPlanner({
     profile, layout, conversationDataVersion: 2, appVersion: '1', coreVersion: '1', now: () => 100, createId: () => 'source-archive',
     credentialReader: () => ({ apiKey: 'source-secret' }),
@@ -70,6 +81,7 @@ async function sourceArchive(root: string, encrypted = false, includeExecutable 
     'projects',
 
     'memories',
+    ...(includeAttachments ? ['attachments'] as const : []),
     ...(encrypted ? ['credentials'] as const : []),
     ...(includeExecutable ? ['skills.user', 'plugins.packages', 'mcp.configurations'] as const : []),
   ] as const
@@ -183,7 +195,7 @@ describe('profile archive transactional importer', () => {
       eventId: 'event-message', profileId: profile.id, conversationId: 'conversation-v2', workspaceId: 'workspace-12345678', runId: 'run-1', turnId: 'turn-1', itemId: 'item-1',
       source: 'user', provenance: 'live', type: 'item.created', payload: { item: {
         schemaVersion: 1, id: 'item-1', conversationId: 'conversation-v2', runId: 'run-1', turnId: 'turn-1', kind: 'user_message', status: 'completed',
-        createdAt: 11, updatedAt: 11, payload: { text: 'History survives', attachmentIds: [] },
+        createdAt: 11, updatedAt: 11, payload: { text: 'History survives' },
       } },
     }, {
       eventId: 'event-configuration', profileId: profile.id, conversationId: 'conversation-v2', workspaceId: 'workspace-12345678',
@@ -351,6 +363,35 @@ describe('profile archive transactional importer', () => {
     const receipt = JSON.parse(readFileSync(join(layout.profileRoot, 'import-receipt.json'), 'utf8')) as Record<string, unknown>
     expect(receipt).toMatchObject({ archiveId: preview.archiveId, profileId: result.profile.id, unboundWorkspaces: 1 })
     expect(JSON.stringify(receipt)).not.toContain('source-secret')
+  })
+
+  it.each([true, false])('restores the reference only when its attachment blob was imported (%s)', async includeBlob => {
+    const root = mkdtempSync(join(tmpdir(), 'fluxagent-import-attachment-'))
+    directories.push(root)
+    const archive = await sourceArchive(root, false, false, true)
+    const registry = targetRegistry(root)
+    const importer = new ProfileArchiveImporter({ registry, createId: ids('attachment-transaction', 'attachment-imported') })
+    const preview = await importer.inspect(archive.path)
+    const selectedComponents = preview.components.map(component => component.id).filter(id => includeBlob || id !== 'attachments')
+    const plan = importer.plan(archive.path, preview, { archiveId: preview.archiveId, displayName: 'Imported attachments', selectedComponents })
+    const result = await importer.execute({ plan })
+    const layout = registry.context(result.profile.id).storage
+    const workspaceId = 'workspace-12345678'
+    const attachmentRoot = join(workspaceOverlayRoot(layout, workspaceId), 'attachments')
+    const boundPath = join(root, 'target-workspace')
+    mkdirSync(boundPath)
+    const repository = new ConversationRuntimeRepositoryV2(layout.conversationsV2Root, layout.profileId, workspaceId, boundPath, undefined, attachmentRoot)
+    const restored = repository.load('conversation-import')!
+    expect(restored.turns[0]?.content).toBe('history survives')
+    if (includeBlob) {
+      const path = join(attachmentRoot, 'source-note.txt')
+      expect(restored.turns[0]?.metadata?.attachments).toEqual([{
+        id: 'source-attachment', type: 'file', path: realpathSync.native(path), mime: 'text/plain', filename: 'source-note.txt', size: 19,
+      }])
+      expect(readFileSync(path, 'utf8')).toBe('portable attachment')
+    } else {
+      expect(restored.turns[0]?.metadata?.attachments).toBeUndefined()
+    }
   })
 
   it.each(['scan', 'extraction'] as const)('does not commit and removes staging when authentication fails during %s', async phase => {

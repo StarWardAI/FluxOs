@@ -103,9 +103,13 @@
       "types": "./dist/conversations/conversationRuntimeEvents.d.ts",
       "import": "./dist/conversations/conversationRuntimeEvents.js"
     },
-    "./conversations/conversationMemoryIndex": {
-      "types": "./dist/conversations/conversationMemoryIndex.d.ts",
-      "import": "./dist/conversations/conversationMemoryIndex.js"
+    "./conversations/conversationMemoryHistory": {
+      "types": "./dist/conversations/conversationMemoryHistory.d.ts",
+      "import": "./dist/conversations/conversationMemoryHistory.js"
+    },
+    "./conversations/conversationMemoryHistoryWorker": {
+      "types": "./dist/conversations/conversationMemoryHistoryWorker.d.ts",
+      "default": "./dist/conversations/conversationMemoryHistoryWorker.js"
     }
   },
   "scripts": {

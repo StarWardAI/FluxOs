@@ -28,6 +28,7 @@ describe('text tool call markup', () => {
 </｜｜DSML｜｜tool_calls>`)
 
     expect(parsed.toolCalls).toHaveLength(1)
+    expect(parsed.cleanedText).toBe('')
     expect(parsed.toolCalls[0]?.name).toBe('read_file')
     expect(parsed.toolCalls[0]?.arguments).toEqual({ path: 'README.md' })
   })
@@ -44,5 +45,23 @@ done`
 
   it('hides incomplete markup from the streaming display', () => {
     expect(stripTextToolCallMarkup('好的。\n<tool_calls>\n<invoke', { stripIncomplete: true })).toBe('好的。')
+  })
+
+  it.each([
+    '</｜｜DSML｜｜parameter>\n</｜｜DSML｜｜invoke>\n</｜｜DSML｜｜calls>',
+    '</ | | DSML | | parameter>\n</ | | DSML | | invoke>\n</ | | DSML | | tool_calls>',
+    '</｜｜DSML｜｜para',
+  ])('filters orphan DSML closing markup %j from streaming and final text', fragment => {
+    const text = `已完成检查。${fragment}`
+    expect(stripTextToolCallMarkup(text, { stripIncomplete: true })).toBe('已完成检查。')
+    expect(parseTextToolCalls(text)).toEqual({
+      toolCalls: [], cleanedText: '已完成检查。', containsToolMarkup: true,
+    })
+  })
+
+  it('preserves text following an orphan tag and unrelated mentions of DSML', () => {
+    const text = 'DSML 状态</｜｜DSML｜｜calls>已经更新。'
+    expect(stripTextToolCallMarkup(text)).toBe('DSML 状态已经更新。')
+    expect(parseTextToolCalls('普通 DSML 说明。').containsToolMarkup).toBe(false)
   })
 })

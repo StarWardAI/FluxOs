@@ -1,5 +1,7 @@
-import type { AgentMode, AgentTurn, ApprovalPolicy, ModelRequestRecord, ToolCall, ToolResult } from '@fluxos/contracts/agentTypes'
+import type { AgentAttachment, AgentMode, AgentTurn, ApprovalPolicy, ModelRequestRecord, ToolCall, ToolResult } from '@fluxos/contracts/agentTypes'
+import type { ContextCompactionState, ContextSegment } from '@fluxos/contracts/stateTypes'
 import type { ResponseMode, WorkExecutionSegment } from '@fluxos/contracts/workExecutionTypes'
+import type { ModelSurfaceSnapshotAnchor, ModelSurfaceSnapshotPlacement, ModelSurfaceSnapshotUpdate } from '@fluxos/contracts/modelSurfaceTypes'
 
 export const CONVERSATION_DATA_SCHEMA_VERSION = 2 as const
 export const CONVERSATION_ITEM_SCHEMA_VERSION = 1 as const
@@ -7,7 +9,7 @@ export const CONVERSATION_ITEM_SCHEMA_VERSION = 1 as const
 export type ConversationV2Status = 'active' | 'idle' | 'needs_workspace' | 'archived'
 export type ConversationV2Source = 'user' | 'agent' | 'flow' | 'runtime' | 'recovery'
 export type ConversationV2Provenance = 'live' | 'restored' | 'imported'
-export type ConversationV2RunStatus = 'pending' | 'running' | 'waiting' | 'completed' | 'partial' | 'failed' | 'cancelled' | 'interrupted'
+export type ConversationV2RunStatus = 'pending' | 'running' | 'waiting' | 'stopping' | 'completed' | 'partial' | 'failed' | 'cancelled' | 'interrupted'
 export type ConversationV2ItemStatus = 'pending' | 'running' | 'completed' | 'failed' | 'cancelled' | 'interrupted' | 'redacted'
 
 export interface ConversationRecordV2 {
@@ -72,6 +74,11 @@ export interface ConversationWorkspaceProjectionV2 {
   updatedAt: number
 }
 
+export const CONVERSATION_TURN_METADATA_FIELDS = [
+  'tokens', 'model', 'duration', 'modelRequestId', 'modelAttemptId', 'internal', 'internalKind',
+  'rawReasoningPayload', 'reasoningEnabled', 'reasoningEffort', 'runtimeContext',
+] as const
+
 export interface ConversationTurnV2 {
   id: string
   conversationId: string
@@ -80,7 +87,7 @@ export interface ConversationTurnV2 {
   status: 'started' | 'completed' | 'interrupted'
   createdAt: number
   completedAt?: number
-  metadata?: Pick<NonNullable<AgentTurn['metadata']>, 'tokens' | 'model' | 'duration' | 'modelRequestId' | 'modelAttemptId' | 'internal' | 'internalKind' | 'rawReasoningPayload' | 'reasoningEnabled' | 'reasoningEffort'>
+  metadata?: Pick<NonNullable<AgentTurn['metadata']>, typeof CONVERSATION_TURN_METADATA_FIELDS[number]>
 }
 
 export type PortablePathRef =
@@ -88,6 +95,11 @@ export type PortablePathRef =
   | { scheme: 'artifact'; artifactId: string }
   | { scheme: 'profile'; relativePath: string }
   | { scheme: 'external'; displayPath: string; portability: 'redacted' | 'unavailable' }
+
+/** File reference relative to the conversation workspace's attachment store. */
+export type ConversationAttachmentV2 = Pick<AgentAttachment, 'id' | 'type' | 'mime' | 'filename' | 'size'> & {
+  relativePath: string
+}
 
 interface ConversationItemBase<Kind extends string, Payload> {
   schemaVersion: typeof CONVERSATION_ITEM_SCHEMA_VERSION
@@ -103,7 +115,7 @@ interface ConversationItemBase<Kind extends string, Payload> {
 }
 
 export type ConversationItemV2 =
-  | ConversationItemBase<'user_message', { text: string; attachmentIds: string[] }>
+  | ConversationItemBase<'user_message', { text: string; attachments?: ConversationAttachmentV2[] }>
   | ConversationItemBase<'assistant_message', { text: string; citations?: string[] }>
   | ConversationItemBase<'reasoning', { text?: string; omitted: boolean; summary?: string; startedAt?: number; durationMs?: number }>
   | ConversationItemBase<'tool_call', { toolCallId: string; toolName: string; arguments: Record<string, unknown>; modelInvocation?: ToolCall['modelInvocation']; operationIdentity?: ToolCall['operationIdentity']; pathRefs?: PortablePathRef[]; requiresReview?: boolean }>
@@ -116,7 +128,7 @@ export type ConversationItemV2 =
   | ConversationItemBase<'subagent', { agentId: string; task: string; result?: string }>
   | ConversationItemBase<'artifact', { artifactId: string; name: string; mime?: string; path?: PortablePathRef; digest?: string; size?: number }>
   | ConversationItemBase<'plan', { steps: Array<{ id: string; title: string; status: string }> }>
-  | ConversationItemBase<'context_compaction', { sourceItemIds: string[]; summary?: string; model?: string; error?: string }>
+  | ConversationItemBase<'context_compaction', { sourceItemIds: string[]; summary?: string; model?: string; error?: string; checkpoint?: ConversationContextCheckpointV2 }>
   | ConversationItemBase<'notification', { level: 'info' | 'success' | 'warning' | 'error'; message: string }>
   | ConversationItemBase<'recovery', { reason: string; repairedThroughSeq: number; preservedCorruptCopy?: string }>
 
@@ -133,10 +145,13 @@ export interface ConversationEventPayloadMapV2 {
   'run.completed': { status: Extract<ConversationV2RunStatus, 'completed' | 'partial' | 'failed' | 'cancelled' | 'interrupted'>; completedAt: number; outcome?: string; responseMode?: ResponseMode; executionSegments?: WorkExecutionSegment[] }
   'run.recovered': { reason: string; recoveredAt: number }
   'turn.started': { turn: ConversationTurnV2 }
+  'turn.context_updated': { runtimeContext: string }
   'turn.completed': { completedAt: number; interrupted?: boolean; metadata?: ConversationTurnV2['metadata'] }
   'model.request_updated': { request: ModelRequestRecord }
+  'model.surface_updated': ModelSurfaceSnapshotUpdate
   'item.created': { item: ConversationItemV2 }
   'item.updated': { status?: ConversationV2ItemStatus; updatedAt: number; payload?: ConversationItemV2['payload'] }
+  'item.text_appended': { text: string }
   'item.completed': { status: Extract<ConversationV2ItemStatus, 'completed' | 'failed' | 'cancelled' | 'interrupted'>; completedAt: number }
   'item.redacted': { reason: string; redactedAt: number }
   'input.queued': { inputId: string; text: string }
@@ -146,7 +161,7 @@ export interface ConversationEventPayloadMapV2 {
   'approval.resolved': { requestId: string; decision?: string }
   'approval.cancelled': { requestId: string; reason: string }
   'context.compaction_started': { compactionId: string; sourceItemIds: string[] }
-  'context.compaction_committed': { compactionId: string; itemId: string; summary?: string; model?: string }
+  'context.compaction_committed': { compactionId: string; itemId: string; summary?: string; model?: string; checkpoint?: ConversationContextCheckpointV2; snapshotAnchor?: ModelSurfaceSnapshotAnchor | null }
   'context.compaction_failed': { compactionId: string; error: string }
   'artifact.registered': { artifactId: string; itemId: string }
   'artifact.linked': { artifactId: string; itemId: string }
@@ -195,6 +210,11 @@ export interface ConversationEventPageV2 {
   nextSeq: number | null
 }
 
+export interface ConversationContextCheckpointV2 {
+  state: ContextCompactionState
+  segment: ContextSegment
+}
+
 export interface ConversationTranscriptProjectionV2 {
   conversation: ConversationRecordV2 | null
   runs: ConversationRunV2[]
@@ -206,4 +226,6 @@ export interface ConversationTranscriptProjectionV2 {
   queuedInputIds: string[]
   throughSeq: number
   modelRequests?: ModelRequestRecord[]
+  modelSurfaceSnapshots?: ModelSurfaceSnapshotPlacement[]
+  preparedCompactionFilesFor?: string
 }

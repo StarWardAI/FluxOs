@@ -1,8 +1,10 @@
 import { summarizeModelRequests } from '@fluxos/contracts/modelUsage'
+import { createHash } from 'node:crypto'
 import { describe, expect, it, vi } from 'vitest'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Worker } from 'node:worker_threads'
 import type { AgentTurn, ToolCall, ToolResult } from '@fluxos/contracts/agentTypes'
 import { COMPUTER_DETAIL_REDACTED, COMPUTER_RESULT_REDACTED } from '@fluxos/contracts/computerPrivacy'
 import type { ToolExecutor } from '@fluxos/contracts/toolExecutor'
@@ -2199,6 +2201,81 @@ describe('AgentEngine repeated tool failure loop breaker', () => {
       engine.destroy()
     }
   })
+
+  it('stops repeated identical execution/MCP failures and repeated identical read-only oscillation loops', async () => {
+    const workspace = process.cwd()
+    const stateProvider = new DefaultAgentStateProvider({
+      provider: 'custom',
+      apiKey: 'test',
+      baseUrl: 'http://example.test',
+      model: 'test-model',
+      contextWindow: 100_000,
+      maxTokens: 4096,
+    }, workspace)
+    const engine = new AgentEngine({ mode: 'vibe', approvalPolicy: 'full', workspacePath: workspace }, {} as ToolExecutor, stateProvider)
+    let iteration = 0
+    vi.spyOn(engine as any, 'callModel').mockImplementation(async () => {
+      iteration += 1
+      return {
+        id: `assistant-exec-${iteration}`,
+        role: 'assistant',
+        content: 'Retrying edit.',
+        timestamp: 100 + iteration,
+        toolCalls: [{ id: `tool-exec-${iteration}`, name: 'edit_file', arguments: { path: 'src/a.ts', old_content: 'missing', new_content: 'next' } }],
+      } as AgentTurn
+    })
+    vi.spyOn(engine as any, 'executeToolCalls').mockImplementation(async (calls: ToolCall[]) => (
+      calls.map(call => ({
+        toolCallId: call.id,
+        name: call.name,
+        output: 'Error: old_string not found in src/a.ts',
+        isError: true,
+        errorKind: 'execution' as const,
+      }))
+    ))
+    vi.spyOn(engine as any, 'initializeGit').mockResolvedValue(undefined)
+    vi.spyOn(engine as any, 'prepareContextWindow').mockResolvedValue(undefined)
+
+    try {
+      const turns = await engine.run('fix src/a.ts')
+      expect(iteration).toBe(3)
+      expect(turns.at(-1)).toMatchObject({
+        role: 'assistant',
+        content: expect.stringContaining('Stopped a repeated tool-call loop after 3 identical failures'),
+      })
+    } finally {
+      engine.destroy()
+    }
+
+    const readEngine = new AgentEngine({ mode: 'vibe', approvalPolicy: 'full', workspacePath: workspace }, {} as ToolExecutor, stateProvider)
+    let readIteration = 0
+    vi.spyOn(readEngine as any, 'callModel').mockImplementation(async () => {
+      readIteration += 1
+      return {
+        id: `assistant-read-${readIteration}`,
+        role: 'assistant',
+        content: 'Re-reading same file.',
+        timestamp: 200 + readIteration,
+        toolCalls: [{ id: `tool-read-${readIteration}`, name: 'read_file', arguments: { path: 'src/same.ts' } }],
+      } as AgentTurn
+    })
+    vi.spyOn(readEngine as any, 'executeToolCalls').mockImplementation(async (calls: ToolCall[]) => (
+      calls.map(call => ({ toolCallId: call.id, name: call.name, output: '1→export const x = 1', isError: false }))
+    ))
+    vi.spyOn(readEngine as any, 'initializeGit').mockResolvedValue(undefined)
+    vi.spyOn(readEngine as any, 'prepareContextWindow').mockResolvedValue(undefined)
+
+    try {
+      const turns = await readEngine.run('inspect same file repeatedly')
+      expect(readIteration).toBe(4)
+      expect(turns.at(-1)).toMatchObject({
+        role: 'assistant',
+        content: expect.stringContaining('Stopped a repeated read-only tool loop after 4 identical calls'),
+      })
+    } finally {
+      readEngine.destroy()
+    }
+  })
 })
 
 describe('AgentEngine successful tool loop breaker', () => {
@@ -3076,6 +3153,40 @@ describe('AgentEngine model protocol compatibility', () => {
     return { engine, executor, stateProvider, events, callModel }
   }
 
+  async function startModelAndWaitForRetry(harness: ReturnType<typeof createProtocolHarness>) {
+    let unsubscribe = () => {}
+    const waiting = new Promise<void>(resolve => {
+      unsubscribe = harness.engine.subscribe(event => {
+        if (event.type === 'notification' && event.message.includes('retrying the same protocol')) resolve()
+      })
+    })
+    const pending = harness.callModel()
+    try {
+      await Promise.race([waiting, pending.then(() => { throw new Error('Expected provider retry before the run settled') })])
+      return { pending }
+    } finally {
+      unsubscribe()
+    }
+  }
+
+  it('does not dispatch a model request when stopped during context budgeting', async () => {
+    const harness = createProtocolHarness('anthropic', 'claude-fable-5', async () => {
+      throw new Error('A stopped request reached the provider')
+    })
+    const send = Worker.prototype.postMessage
+    const posting = vi.spyOn(Worker.prototype, 'postMessage').mockImplementation(function (this: Worker, message, transfer) {
+      send.call(this, message, transfer)
+      if (Array.isArray(message?.texts)) queueMicrotask(() => harness.engine.abort())
+    })
+    try {
+      await expect(harness.callModel()).rejects.toMatchObject({ aborted: true })
+      expect(harness.executor.streamMessage).not.toHaveBeenCalled()
+    } finally {
+      posting.mockRestore()
+      await harness.engine.destroy()
+    }
+  })
+
   it('tracks transport retries separately and measures the successful response chunks', async () => {
     const harness = createProtocolHarness('custom', 'gpt-5.6-sol', async (_url, _headers, _body, onLine, options) => {
       options?.onAttempt?.(0)
@@ -3320,7 +3431,7 @@ describe('AgentEngine model protocol compatibility', () => {
     })
 
     try {
-      const pending = harness.callModel()
+      const { pending } = await startModelAndWaitForRetry(harness)
       await vi.advanceTimersByTimeAsync(2_499)
       expect(calls).toBe(1)
       await vi.advanceTimersByTimeAsync(1)
@@ -3349,7 +3460,7 @@ describe('AgentEngine model protocol compatibility', () => {
     })
 
     try {
-      const pending = harness.callModel()
+      const { pending } = await startModelAndWaitForRetry(harness)
       await vi.runAllTimersAsync()
       await expect(pending).resolves.toMatchObject({ content: `reconnected-${status}` })
       expect(calls).toBe(2)
@@ -3372,7 +3483,7 @@ describe('AgentEngine model protocol compatibility', () => {
     })
 
     try {
-      const pending = harness.callModel()
+      const { pending } = await startModelAndWaitForRetry(harness)
       await vi.runAllTimersAsync()
       await expect(pending).resolves.toMatchObject({ content: 'network-reconnected' })
       expect(calls).toBe(2)
@@ -3396,7 +3507,7 @@ describe('AgentEngine model protocol compatibility', () => {
     })
 
     try {
-      const pending = harness.callModel()
+      const { pending } = await startModelAndWaitForRetry(harness)
       await vi.advanceTimersByTimeAsync(500)
       harness.engine.abort()
       await expect(pending).rejects.toMatchObject({ aborted: true })
@@ -3420,7 +3531,7 @@ describe('AgentEngine model protocol compatibility', () => {
     })
 
     try {
-      const pending = harness.callModel()
+      const { pending } = await startModelAndWaitForRetry(harness)
       await vi.runAllTimersAsync()
       const turn = await pending
       expect(turn.content).toContain('All compatible model protocols failed')
@@ -3750,8 +3861,10 @@ describe('AgentEngine model protocol compatibility', () => {
 
   it('diagnoses cache changes from the final accepted Responses request after a 400 retry', async () => {
     const bodies: Array<Record<string, any>> = []
+    const fingerprints: string[] = []
     const harness = createProtocolHarness('custom', 'gpt-5.6-sol', async (_url, _headers, body, onLine) => {
       bodies.push(JSON.parse(body))
+      fingerprints.push(createHash('sha256').update(body).digest('hex'))
       if (bodies.length === 2) {
         return { success: false, status: 400, error: 'HTTP 400: Unsupported parameter: prompt_cache_options' }
       }
@@ -3773,6 +3886,10 @@ describe('AgentEngine model protocol compatibility', () => {
       expect(bodies[0].prompt_cache_options).toEqual({ ttl: '30m' })
       expect(bodies[1].prompt_cache_options).toEqual({ ttl: '30m' })
       expect(bodies[2].prompt_cache_options).toBeUndefined()
+      const dispatched = new Map(harness.events.flatMap(event =>
+        event.type === 'model:request' && event.request.status === 'running'
+          ? [[event.request.id, event.request.requestFingerprint] as const] : []))
+      expect([...dispatched.values()]).toEqual(fingerprints)
       const diagnostics = harness.events.filter(event => event.type === 'cache:diagnostic')
       expect(diagnostics).toHaveLength(1)
       expect(diagnostics[0]).toMatchObject({ result: { tokenDrop: 6000, reason: expect.stringContaining('request params changed') } })
@@ -4188,7 +4305,7 @@ describe('context compaction boundaries', () => {
 
       let preservedAtModelCall: Array<{ path: string; content: string }> = []
       vi.spyOn(engine as any, 'callModel').mockImplementation(async () => {
-        preservedAtModelCall = (engine as any).preservedFiles
+        preservedAtModelCall = (engine as any).contextCoordinator.pendingCompactionFiles?.files ?? []
         return { id: 'final', role: 'assistant', content: 'done', timestamp: Date.now() } satisfies AgentTurn
       })
       await engine.run('continue from the compacted context')

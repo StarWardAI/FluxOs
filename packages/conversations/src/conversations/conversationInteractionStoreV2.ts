@@ -1,12 +1,13 @@
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync, type BigIntStats } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
+import type { ConversationInteractionState } from './types'
 
 function syncFile(handle: number): void {
   try { fsyncSync(handle) } catch (error) {
     if (process.platform !== 'win32' || (error as NodeJS.ErrnoException).code !== 'EPERM') throw error
   }
 }
-import { join, resolve } from 'node:path'
-import type { ConversationInteractionState } from './types'
 
 const INTERACTION_SCHEMA_VERSION = 1 as const
 const SAFE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u
@@ -28,16 +29,31 @@ function emptyState(): ConversationInteractionState {
   return { queuedInputs: [], draft: { text: '' }, pendingSteering: [], pendingApprovals: [] }
 }
 
-function durableJson(path: string, value: unknown): void {
+function durableJson(path: string, value: unknown): BigIntStats | undefined {
   const temporary = `${path}.${process.pid}.${Date.now()}.tmp`
   writeFileSync(temporary, `${JSON.stringify(value)}\n`, { mode: 0o600 })
   const handle = openSync(temporary, 'r')
+  let file: BigIntStats | undefined
   try {
     syncFile(handle)
+    // Capture the inode we wrote, even if another writer later replaces the path.
+    try { file = fstatSync(handle, { bigint: true }) } catch {}
   } finally {
     closeSync(handle)
   }
   renameSync(temporary, path)
+  return file
+}
+
+function stillPublished(path: string, saved: BigIntStats): boolean {
+  if (saved.ino === 0n) return false
+  try {
+    const current = lstatSync(path, { bigint: true })
+    return current.isFile() && current.ino === saved.ino && current.dev === saved.dev
+      && current.size === saved.size && current.mtimeNs === saved.mtimeNs && current.birthtimeNs === saved.birthtimeNs
+  } catch {
+    return false
+  }
 }
 
 function recoverableState(value: ConversationInteractionState): ConversationInteractionState {
@@ -52,6 +68,7 @@ function recoverableState(value: ConversationInteractionState): ConversationInte
 
 export class ConversationInteractionStoreV2 {
   private readonly root: string
+  private lastSave?: { conversationId: string; state: ConversationInteractionState; file: BigIntStats }
 
   constructor(
     root: string,
@@ -78,14 +95,20 @@ export class ConversationInteractionStoreV2 {
   }
 
   save(conversationId: string, state: ConversationInteractionState): void {
-    const safeConversationId = assertId('conversation identity', conversationId)
-    durableJson(this.pathFor(safeConversationId), {
+    const path = this.pathFor(conversationId)
+    const next = recoverableState(state)
+    const previous = this.lastSave
+    if (previous?.conversationId === conversationId && isDeepStrictEqual(previous.state, next)
+      && stillPublished(path, previous.file)) return
+
+    const file = durableJson(path, {
       schemaVersion: INTERACTION_SCHEMA_VERSION,
       profileId: this.profileId,
-      conversationId: safeConversationId,
+      conversationId,
       updatedAt: this.now(),
-      state: recoverableState(state),
+      state: next,
     } satisfies ConversationInteractionFileV2)
+    this.lastSave = file && { conversationId, state: next, file }
   }
 
   private pathFor(conversationId: string): string {

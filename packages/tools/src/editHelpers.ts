@@ -55,20 +55,37 @@ export function applyEdit(
   if (typeof newContent !== 'string') {
     return { error: `new_string must be a string (${pathLabel})` }
   }
+  // Numbered reads show LF. Preserve a uniform CRLF source for edits copied
+  // from that view, while leaving explicitly supplied CR characters literal.
+  if (!oldContent.includes('\r') && !newContent.includes('\r')
+      && source.includes('\r\n') && !/(?<!\r)\n|\r(?!\n)/.test(source)) {
+    oldContent = oldContent.replace(/\n/g, '\r\n')
+    newContent = newContent.replace(/\n/g, '\r\n')
+  }
   if (oldContent === newContent) {
     return { error: `old_string and new_string are identical - no-op edit not allowed (${pathLabel})` }
   }
-  const occurrenceCount = source.split(oldContent).length - 1
-  if (occurrenceCount === 0) {
+  const firstMatch = source.indexOf(oldContent)
+  if (firstMatch < 0) {
     return { error: `old_string not found in ${pathLabel}. Match must be exact (indentation + whitespace).` }
   }
-  if (occurrenceCount > 1 && !replaceAll) {
-    return { error: `found ${occurrenceCount} occurrences of old_string in ${pathLabel}. Either add more surrounding context to make the match unique, or pass replace_all=true.` }
+  if (!replaceAll) {
+    const secondMatch = source.indexOf(oldContent, firstMatch + 1)
+    if (secondMatch >= 0) {
+      let overlappingCount = 0
+      let cursor = 0
+      while ((cursor = source.indexOf(oldContent, cursor)) !== -1) {
+        overlappingCount += 1
+        cursor += 1
+      }
+      return {
+        error: `found ${overlappingCount} occurrences of old_string in ${pathLabel}. Either add more surrounding context to make the match unique, or pass replace_all=true.`,
+      }
+    }
+    // Replacement text is literal source code. The string overload expands
+    // $&, $$, $` and $' even when the search value is not a RegExp.
+    return { content: source.replace(oldContent, () => newContent), replacements: 1 }
   }
-  if (replaceAll) {
-    return { content: source.split(oldContent).join(newContent), replacements: occurrenceCount }
-  }
-  // Replacement text is literal source code. The string overload expands
-  // $&, $$, $` and $' even when the search value is not a RegExp.
-  return { content: source.replace(oldContent, () => newContent), replacements: 1 }
+  const occurrenceCount = source.split(oldContent).length - 1
+  return { content: source.split(oldContent).join(newContent), replacements: occurrenceCount }
 }

@@ -29,7 +29,7 @@ describe('AgentContextCoordinator', () => {
     expect(coordinator.collectPreservedFiles(turns.slice(2))).toEqual([])
   })
 
-  it('preserves the wire prefix and full tool evidence when a follow-up fits the context window', () => {
+  it('preserves the wire prefix and full tool evidence when a follow-up fits the context window', async () => {
     const { coordinator } = createCoordinator()
     const surface = new ModelSurface()
     const evidence = 'verified source line\n'.repeat(400)
@@ -41,12 +41,12 @@ describe('AgentContextCoordinator', () => {
     ]
     const options = { modelSurface: surface, candidateTurns: turns, workExecutionContext: '', supportsVision: false }
     const first = coordinator.prepareModelSurface(options)
-    const before = coordinator.manager.buildMessages(first.turns, 'stable instructions', 100_000, 'openai', 4096)
+    const before = await coordinator.manager.buildMessages(first.turns, 'stable instructions', 100_000, 'openai', 4096)
     const next = coordinator.prepareModelSurface({
       ...options,
       candidateTurns: [...turns, { id: 'u2', role: 'user', content: 'explain the evidence', timestamp: 5 }],
     })
-    const after = coordinator.manager.buildMessages(next.turns, 'stable instructions', 100_000, 'openai', 4096)
+    const after = await coordinator.manager.buildMessages(next.turns, 'stable instructions', 100_000, 'openai', 4096)
 
     expect(next.turns[2]?.toolResults?.[0]?.output).toBe(evidence)
     expect(after.slice(0, before.length)).toEqual(before)
@@ -72,12 +72,12 @@ describe('AgentContextCoordinator', () => {
     const { coordinator } = createCoordinator()
     coordinator.setSegments([{ id: 'segment-1', summary: 'summary', startMessageId: 'a', endMessageId: 'b', createdAt: 1 }])
     coordinator.setReservoir([{ id: 'entry-1', startMessageId: 'a', endMessageId: 'b', turns: [], source: 'compact', originalCharCount: 0 }])
-    coordinator.preservedFiles = [{ path: 'README.md', content: 'content' }]
+    coordinator.pendingCompactionFiles = { compactionId: 'checkpoint', files: [{ path: 'README.md', content: 'content' }] }
     coordinator.compressionPreparedTurnCount = 4
 
     expect(coordinator.getSegments()).toHaveLength(1)
     expect(coordinator.getReservoir()).toHaveLength(1)
-    expect(coordinator.preservedFiles).toEqual([{ path: 'README.md', content: 'content' }])
+    expect(coordinator.pendingCompactionFiles?.files).toEqual([{ path: 'README.md', content: 'content' }])
     expect(coordinator.compressionPreparedTurnCount).toBe(4)
   })
 

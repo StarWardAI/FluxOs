@@ -30,7 +30,7 @@ export interface ContinuumRecallInput {
 export interface ContinuumRecallDeps {
   store: ContinuumStore
   summaries?: () => MemoryContinuitySummary[]
-  searchMessages?: (query: string, limit: number) => MemoryHistoryHit[]
+  searchMessages?: (query: string, limit: number) => Promise<MemoryHistoryHit[]>
   memories?: (query: string, limit: number) => Memory[]
   validateRefs?: (refs: ContinuumReference[]) => boolean[]
   /** Policy-aware evidence readability; gates cross-workspace person events. */
@@ -48,8 +48,7 @@ function nextReadsFrom(refs: ContinuumReference[]): ContinuumNextRead[] {
 
 /**
  * Read-time evidence filtering. Refs are validated in one batched call per
- * document (the underlying index refreshes its catalog on every validate
- * call, so per-detail calls would scale with detail count); entity events
+ * document. Entity events
  * additionally require the evidence to be readable under the current
  * workspace's history policy, which is what keeps cross-workspace person
  * timelines from showing unverifiable entries.
@@ -115,7 +114,7 @@ function messageSection(hit: MemoryHistoryHit): ContinuumRecallSection {
 }
 
 /** Deterministic three-depth recall router over the Continuum layers. */
-export function routeRecall(input: ContinuumRecallInput, deps: ContinuumRecallDeps): ContinuumRecallResult {
+export async function routeRecall(input: ContinuumRecallInput, deps: ContinuumRecallDeps): Promise<ContinuumRecallResult> {
   const now = (deps.now ?? Date.now)()
   const sections: ContinuumRecallSection[] = []
   let used = 0
@@ -167,7 +166,10 @@ export function routeRecall(input: ContinuumRecallInput, deps: ContinuumRecallDe
     return { depth: input.depth, sections, truncated }
   }
 
-  // deep
+  // Await the full-text lookup before collecting the other views of this history.
+  const query = (input.query ?? '').trim()
+  const limit = Math.min(Math.max(1, input.limit ?? 10), 50)
+  const messages = query ? await deps.searchMessages?.(query, limit) ?? [] : []
   if (input.date) {
     const rollup = deps.store.readDaily(input.date)
     if (rollup) {
@@ -176,7 +178,6 @@ export function routeRecall(input: ContinuumRecallInput, deps: ContinuumRecallDe
       push({ kind: 'hint', title: 'No rollup for date', text: `No daily rollup exists for ${input.date}.`, refs: [] })
     }
   }
-  const query = (input.query ?? '').trim()
   if (query) {
     for (const match of searchDailySections(deps, evidence, query, input.date ? 2 : 5)) {
       push({ kind: 'rollup', title: `Daily rollup ${match.rollup.date}`, text: match.text, refs: collectRollupRefs(match.rollup), nextReads: nextReadsFrom(collectRollupRefs(match.rollup)) })
@@ -186,8 +187,7 @@ export function routeRecall(input: ContinuumRecallInput, deps: ContinuumRecallDe
       const text = [dossier.summary, '', ...events.slice(-ENTITY_EVENTS_SHOWN).map(event => `[${event.date}] ${event.text}`)].join('\n')
       push({ kind: 'entity', title: `${dossier.name} (${dossier.kind})`, text, refs: events.slice(-ENTITY_EVENTS_SHOWN).flatMap(event => event.refs).slice(0, 8) })
     }
-    const limit = Math.min(Math.max(1, input.limit ?? 10), 50)
-    for (const hit of deps.searchMessages?.(query, limit) ?? []) push(messageSection(hit))
+    for (const hit of messages) push(messageSection(hit))
     if (!sections.length) push({ kind: 'hint', title: 'No deep match', text: `Nothing matched "${query}" across rollups, entities or message history. Try search_history with alternate wording.`, refs: [] })
   }
   return { depth: input.depth, sections, truncated }

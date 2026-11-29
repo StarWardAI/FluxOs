@@ -1,4 +1,5 @@
 import { getEncoding, type Tiktoken, type TiktokenEncoding } from 'js-tiktoken'
+import { createHash } from 'node:crypto'
 import { createFluxAgentRequestHeaders } from './clientIdentity'
 
 export type TokenCountSource = 'provider' | 'tokenizer' | 'unavailable'
@@ -19,6 +20,10 @@ interface CountOptions {
 // model; exact counts come from provider usage.
 const TOKENIZER_ENCODING: TiktokenEncoding = 'o200k_base'
 const encoderCache = new Map<TiktokenEncoding, Tiktoken>()
+const MAX_CACHED_COUNTS = 4096
+const MAX_INLINE_CACHE_KEY = 1024
+export const MODEL_MESSAGE_TOKEN_OVERHEAD = 4
+const tokenCounts = new Map<string, number>()
 
 function getEncoder(name: TiktokenEncoding): Tiktoken {
   const cached = encoderCache.get(name)
@@ -30,8 +35,22 @@ function getEncoder(name: TiktokenEncoding): Tiktoken {
 
 export function countTextTokens(text: string, options: CountOptions = {}): TokenCountResult {
   void options
+  const input = text || ''
+  // Long tool outputs are revisited each round. Keep the cache bounded without
+  // making a long history evict all of its own previously encoded messages.
+  const key = input.length <= MAX_INLINE_CACHE_KEY
+    ? `s:${input}`
+    : `h:${input.length}:${createHash('sha256').update(input, 'utf16le').digest('base64')}`
+  let tokens = tokenCounts.get(key)
+  if (tokens !== undefined) {
+    tokenCounts.delete(key)
+  } else {
+    tokens = getEncoder(TOKENIZER_ENCODING).encode(input).length
+    if (tokenCounts.size >= MAX_CACHED_COUNTS) tokenCounts.delete(tokenCounts.keys().next().value!)
+  }
+  tokenCounts.set(key, tokens)
   return {
-    tokens: getEncoder(TOKENIZER_ENCODING).encode(text || '').length,
+    tokens,
     source: 'tokenizer',
     tokenizer: TOKENIZER_ENCODING,
   }
@@ -47,7 +66,7 @@ export function countMessagesTokens(messages: Array<Record<string, unknown>>, op
   for (const message of messages) {
     const count = countValueTokens(message, options)
     if (count.source === 'unavailable') return count
-    total += count.tokens + 4
+    total += count.tokens + MODEL_MESSAGE_TOKEN_OVERHEAD
   }
   return { tokens: total, source: 'tokenizer', tokenizer: TOKENIZER_ENCODING }
 }

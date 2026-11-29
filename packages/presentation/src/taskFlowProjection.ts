@@ -140,7 +140,7 @@ function taskNodeForWorkNode(node: WorkNode, activeRunId?: string): TaskFlowNode
     phase: phaseForKind(kind),
     status: staleOpenNode ? 'interrupted' : node.status,
     content: node.content,
-    detail: node.detail,
+    detail: node.toolResult?.output ?? node.detail,
     createdAt: node.startedAt,
     updatedAt: node.updatedAt,
     settled: node.settled || staleOpenNode,

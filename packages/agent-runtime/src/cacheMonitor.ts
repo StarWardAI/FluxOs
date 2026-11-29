@@ -10,6 +10,8 @@
  *   - Emit a compact diagnostic string for the UI or console
  */
 
+import { createHash } from 'node:crypto'
+
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
@@ -31,16 +33,8 @@ function minimumCacheableTokens(model: string): number {
 }
 
 // ---------------------------------------------------------------------------
-// Hash helpers (fast, dependency-free)
+// Hash helpers
 // ---------------------------------------------------------------------------
-
-function djb2Hash(str: string): number {
-  let hash = 5381
-  for (let i = 0; i < str.length; i++) {
-    hash = ((hash << 5) + hash) + str.charCodeAt(i)
-  }
-  return hash >>> 0
-}
 
 function normalizeForHash(data: unknown): unknown {
   if (Array.isArray(data)) {
@@ -59,7 +53,7 @@ function normalizeForHash(data: unknown): unknown {
 
 function computeHash(data: unknown): number {
   try {
-    return djb2Hash(JSON.stringify(normalizeForHash(data)))
+    return createHash('sha256').update(JSON.stringify(normalizeForHash(data))).digest().readUInt32BE(0)
   } catch {
     return 0
   }

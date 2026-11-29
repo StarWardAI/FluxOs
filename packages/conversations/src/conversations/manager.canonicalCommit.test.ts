@@ -36,6 +36,9 @@ function fixture() {
   }
   const create = () => {
     const manager = new ConversationManager({
+      setUserRuntimeContextRecorder: vi.fn(),
+      setModelSurfaceSnapshotRecorder: vi.fn(),
+      setContextCompactionRecorder: vi.fn(),
       getSession: () => session,
       getFullConversationTurns: () => turns,
       getContextSegments: () => [],

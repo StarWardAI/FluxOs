@@ -154,16 +154,21 @@ describe('Conversation V2 journal indexes', () => {
     expect(fs.readdirSync(root).some(name => name.endsWith('.tmp'))).toBe(false)
   })
 
-  it('does not acknowledge a failed journal fsync or publish an index ahead of it', () => {
-    const { root, store, indexPath } = setup()
+  it('discards an append whose journal fsync failed and never reports it committed', () => {
+    const { root, store, path, indexPath } = setup()
     store.append([event('one')])
+    const priorBytes = fs.readFileSync(path)
     const before = fs.existsSync(indexPath) ? fs.readFileSync(indexPath) : undefined
+    const onCommit = vi.fn()
     vi.mocked(fs.fsyncSync).mockImplementationOnce(() => { throw new Error('Journal sync failed') })
-    expect(() => store.append([event('two')])).toThrow('Journal sync failed')
+    expect(() => store.append([event('two')], undefined, onCommit)).toThrow('Journal sync failed')
+    expect(onCommit).not.toHaveBeenCalled()
+    expect(fs.readFileSync(path)).toEqual(priorBytes)
     if (before) expect(fs.readFileSync(indexPath)).toEqual(before)
     vi.mocked(fs.fsyncSync).mockReset()
     const restarted = new ConversationEventStoreV2(root)
-    expect(restarted.append([event('two')])).toMatchObject({ appended: 0, lastSeq: 2 })
+    expect(restarted.append([event('two')], undefined, onCommit)).toMatchObject({ appended: 1, lastSeq: 2 })
+    expect(onCommit).toHaveBeenCalledTimes(1)
     expect(fs.fsyncSync).toHaveBeenCalled()
     expect(restarted.readAll('c').map(value => value.eventId)).toEqual(['one', 'two'])
   })

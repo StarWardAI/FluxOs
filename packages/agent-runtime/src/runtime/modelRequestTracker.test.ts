@@ -1,8 +1,10 @@
 import { describe, expect, it, vi } from 'vitest'
-import { ModelRequestTracker } from './modelRequestTracker'
+import { ModelRequestTracker, prepareModelRequestTracking } from './modelRequestTracker'
 import type { ModelRequestRecord } from '@fluxos/contracts/agentTypes'
 
-const input={requestId:'logical',protocol:'openai_responses' as const,provider:'custom',model:'test',purpose:'turn' as const,serializedBody:'{"input":"private conversation","model":"test"}'}
+const track = (body: Record<string, unknown>) => prepareModelRequestTracking(body, JSON.stringify(body))
+const input = { requestId: 'logical', protocol: 'openai_responses' as const, provider: 'custom', model: 'test',
+  purpose: 'turn' as const, tracking: track({ input: 'private conversation', model: 'test' }) }
 describe('ModelRequestTracker',()=>{
   it('creates distinct physical attempts, isolates emitted data, and keeps unknown consumption',()=>{
     const events:ModelRequestRecord[]=[];const tracker=new ModelRequestTracker(r=>events.push(r))
@@ -25,7 +27,7 @@ describe('ModelRequestTracker',()=>{
 it('records first semantic chunks once, without token-event amplification or private settings', () => {
   const events: ModelRequestRecord[] = []
   const attempt = new ModelRequestTracker(record => events.push(record)).begin({ ...input,
-    serializedBody: JSON.stringify({ input: 'PRIVATE', max_output_tokens: 2000, reasoning: { effort: 'high' }, temperature: .5, api_key: 'SECRET' }),
+    tracking: track({ input: 'PRIVATE', max_output_tokens: 2000, reasoning: { effort: 'high' }, temperature: .5, api_key: 'SECRET' }),
   })
   attempt.outputChunk('answer', false)
   expect(attempt.record.outputTiming).toBeUndefined()
@@ -46,7 +48,9 @@ it('records first semantic chunks once, without token-event amplification or pri
 })
 
 it('captures Anthropic reasoning budget and leaves no-output failure latency unknown', () => {
-  const attempt = new ModelRequestTracker(() => {}).begin({ ...input, serializedBody: JSON.stringify({ max_tokens: 100, thinking: { type: 'enabled', budget_tokens: 60 } }) })
+  const attempt = new ModelRequestTracker(() => {}).begin({ ...input,
+    tracking: track({ max_tokens: 100, thinking: { type: 'enabled', budget_tokens: 60 } }),
+  })
   expect(attempt.finish('failed').outputTiming).toBeUndefined()
   expect(attempt.record.requestSettings).toEqual({ maxOutputTokens: 100, reasoningBudgetTokens: 60, thinkingType: 'enabled' })
 })

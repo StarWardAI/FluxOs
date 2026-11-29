@@ -89,6 +89,11 @@ describe('applyEdit', () => {
     expect(result).toEqual({ error: expect.stringContaining('2 occurrences') })
   })
 
+  it('rejects overlapping ambiguous matches (e.g. aa in aaa) when replace_all=false', () => {
+    const result = applyEdit('aaa', 'aa', 'b', false, 'a.ts')
+    expect(result).toEqual({ error: expect.stringContaining('2 occurrences') })
+  })
+
   it('replaces all occurrences when replace_all=true', () => {
     const result = applyEdit('foo bar foo baz foo', 'foo', 'X', true, 'a.ts')
     expect(result).toEqual({ content: 'X bar X baz X', replacements: 3 })

@@ -2,7 +2,7 @@ import type { ToolResult } from '@fluxos/contracts/agentTypes'
 import { toolRecovery, type ToolRecovery } from '@fluxos/contracts/toolResultData'
 import type { FileMutationResult } from '@fluxos/contracts/toolExecutor'
 
-export type ToolDispatchResult = Pick<ToolResult, 'output' | 'isError' | 'errorKind' | 'recovery' | 'attachments' | 'retrieval' | 'data' | 'outputSource'>
+export type ToolDispatchResult = Pick<ToolResult, 'output' | 'isError' | 'errorKind' | 'recovery' | 'attachments' | 'retrieval' | 'data' | 'outputSource' | 'changeSummary'>
 /** Plain strings are successful content, regardless of their text. Failures must be explicit. */
 export type ToolDispatchOutput = string | ToolDispatchResult
 

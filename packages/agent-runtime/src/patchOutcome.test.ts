@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import type { AgentTurn, ToolCall, ToolResult } from '@fluxos/contracts/agentTypes'
 import { toResponsesInput } from '@fluxos/models/modelProtocol'
 import { NodeToolExecutor } from '@fluxos/tools/nodeToolExecutor'
+import { hashText } from '@fluxos/platform/fileIO'
 import { AgentEngine } from './agentEngine'
 import { DefaultAgentStateProvider } from './runtime/stateProvider'
 import { AgentSessionRehydrator } from './runtime/agentSessionRehydrator'
@@ -122,6 +123,43 @@ describe('patch commit receipts', () => {
     expect(existsSync(join(root, 'first'))).toBe(false)
   })
 
+  it('validates all model-observed versions before publishing any target', async () => {
+    writeFileSync(join(root, 'first.ts'), '\uFEFFconst first = "🙂"\r\n')
+    writeFileSync(join(root, 'second.ts'), 'const second = 1\n')
+    const versions = await Promise.all(['first.ts', 'second.ts'].map(async path => {
+      const result = await execute({ id: `read-${path}`, name: 'read_file', arguments: { path } })
+      const source_version = result.retrieval?.resources[0].sourceVersion
+      expect(source_version).toMatch(/^[a-f0-9]{64}$/)
+      return { path: `./${path}`, source_version }
+    }))
+    const patch = '*** Begin Patch\n*** Update File: first.ts\n@@\n-\uFEFFconst first = "🙂"\n+\uFEFFconst first = "新"\n*** Update File: second.ts\n@@\n-const second = 1\n+const second = 2\n*** End Patch'
+    const change = (id: string, source_versions = versions) => execute({ id, name: 'apply_patch', arguments: { patch, source_versions } })
+    writeFileSync(join(root, 'second.ts'), '// user edit outside the matching hunk\nconst second = 1\n')
+    const stale = await change('stale')
+    expect(stale.data).toMatchObject({ status: 'failed', committed: [], pending: [effect('first.ts'), effect('second.ts')],
+      failure: { stage: 'preflight', message: expect.stringContaining('Source version changed for second.ts') } })
+    expect(readFileSync(join(root, 'first.ts'), 'utf8')).toBe('\uFEFFconst first = "🙂"\r\n')
+    expect((await change('missing', versions.slice(0, 1))).output).toContain('Missing source version: second.ts')
+    expect((await change('duplicate', [versions[0], { ...versions[0], path: 'first.ts' }])).output).toContain('Duplicate source version')
+    versions[1].source_version = hashText(readFileSync(join(root, 'second.ts'), 'utf8'))
+    const result = await change('current')
+    const updated = '\uFEFFconst first = "新"\r\n'
+    expect(readFileSync(join(root, 'first.ts'), 'utf8')).toBe(updated)
+    expect(result.data).toMatchObject({ status: 'completed', committed: [{ displayPath: 'first.ts', beforeVersion: versions[0].source_version,
+      afterVersion: hashText(updated) }, { displayPath: 'second.ts', beforeVersion: versions[1].source_version }] })
+  })
+
+  it('rejects an occupied add or move destination and a source exceeding the byte budget', async () => {
+    writeFileSync(join(root, 'source'), 'old\n')
+    writeFileSync(join(root, 'target'), 'existing\n')
+    expect((await apply('*** Add File: target\n+replacement')).output).toContain('Add destination already exists')
+    expect((await apply('*** Update File: source\n*** Move to: target\n@@\n-old\n+new')).output).toContain('Move destination already exists')
+    expect(readFileSync(join(root, 'target'), 'utf8')).toBe('existing\n')
+    truncateSync(join(root, 'source'), 8 * 1024 * 1024 + 1)
+    expect((await apply('*** Delete File: source')).output).toContain('read budget')
+    expect(existsSync(join(root, 'source'))).toBe(true)
+  })
+
   it('preserves real partial facts in rehydration and all model message formats', async () => {
     const write = executor.writeFile.bind(executor)
     vi.spyOn(executor, 'writeFile').mockImplementation(async (path, text, metadata) => basename(path) === 'second'
@@ -138,9 +176,9 @@ describe('patch commit receipts', () => {
       systemTurns: [], taskManager: new TaskManager(),
     })
     expect(restored.flatMap(turn => turn.toolResults ?? [])[0]?.data).toEqual(result.data)
-    const internal = engine as unknown as { buildApiMessages(system: string, provider: 'openai' | 'anthropic', turns: AgentTurn[]): Array<Record<string, unknown>> }
-    const chat = internal.buildApiMessages('Fixture system', 'openai', restored)
-    const anthropic = internal.buildApiMessages('Fixture system', 'anthropic', restored)
+    const internal = engine as unknown as { buildApiMessages(system: string, provider: 'openai' | 'anthropic', turns: AgentTurn[]): Promise<Array<Record<string, unknown>>> }
+    const chat = await internal.buildApiMessages('Fixture system', 'openai', restored)
+    const anthropic = await internal.buildApiMessages('Fixture system', 'anthropic', restored)
     for (const payload of [chat, anthropic, toResponsesInput(chat), toResponsesInput(chat, { apply_patch: 'patch' })]) {
       const serialized = JSON.stringify(payload)
       expect(serialized).toContain('Patch status: partial')
@@ -171,8 +209,7 @@ describe('patch commit receipts', () => {
 
   it('preserves full typed receipts and complete status counts when model text is capped', async () => {
     const names = Array.from({ length: 200 }, (_, index) => `file-${index}-${'x'.repeat(150)}`)
-    vi.spyOn(executor, 'resolvePatchPaths').mockImplementation(async paths => ({ success: true, data: paths.map(name => ({ path: join(root, name), relativePath: name, identity: name })) }))
-    vi.spyOn(executor, 'readFile').mockResolvedValue({ success: false, error: 'File not found' })
+    vi.spyOn(executor, 'resolvePatchPaths').mockImplementation(async paths => ({ success: true, data: paths.map(name => ({ path: join(root, name), relativePath: name, identity: name, exists: false })) }))
     vi.spyOn(executor, 'writeFile').mockImplementation(async path => path.endsWith(names[199])
       ? { success: false, mutation: 'unknown', error: 'fixture final acknowledgement lost' }
       : { success: true, mutation: 'committed' })

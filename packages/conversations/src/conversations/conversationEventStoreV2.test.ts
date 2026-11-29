@@ -202,7 +202,7 @@ describe('ConversationEventStoreV2', () => {
     ['configuration payload', { eventId: 'event-invalid-configuration', profileId: 'profile-1', conversationId: 'conversation-1', source: 'runtime', provenance: 'live', type: 'conversation.configuration_changed', payload: { mode: 'automatic', provider: 'openai', model: 'gpt-test' } }],
     ['rewrite payload', { eventId: 'event-invalid-rewrite', profileId: 'profile-1', conversationId: 'conversation-1', source: 'runtime', provenance: 'live', type: 'conversation.rewritten', payload: { retainedTurnIds: 'turn-1', rewrittenAt: 20 } }],
     ['completed run status', { eventId: 'event-invalid-run', profileId: 'profile-1', conversationId: 'conversation-1', runId: 'run-1', source: 'agent', provenance: 'live', type: 'run.completed', payload: { status: 'running', completedAt: 20 } }],
-    ['message payload', { eventId: 'event-invalid-item', profileId: 'profile-1', conversationId: 'conversation-1', itemId: 'item-1', source: 'user', provenance: 'live', type: 'item.created', payload: { item: { schemaVersion: 1, id: 'item-1', conversationId: 'conversation-1', kind: 'user_message', status: 'completed', createdAt: 20, updatedAt: 20, payload: { text: 'Hello', attachmentIds: 'not-an-array' } } } }],
+    ['message payload', { eventId: 'event-invalid-item', profileId: 'profile-1', conversationId: 'conversation-1', itemId: 'item-1', source: 'user', provenance: 'live', type: 'item.created', payload: { item: { schemaVersion: 1, id: 'item-1', conversationId: 'conversation-1', kind: 'user_message', status: 'completed', createdAt: 20, updatedAt: 20, payload: { text: 'Hello', attachments: 'not-an-array' } } } }],
     ['approval policy', { eventId: 'event-invalid-approval', profileId: 'profile-1', conversationId: 'conversation-1', itemId: 'item-approval', source: 'agent', provenance: 'live', type: 'item.created', payload: { item: { schemaVersion: 1, id: 'item-approval', conversationId: 'conversation-1', kind: 'approval', status: 'pending', createdAt: 20, updatedAt: 20, payload: { requestId: 'request-1', requestKind: 'permission', question: 'Allow?', policy: 'always' } } } }],
     ['workspace state', { eventId: 'event-invalid-workspace', profileId: 'profile-1', conversationId: 'conversation-1', workspaceId: 'workspace-1', source: 'runtime', provenance: 'live', type: 'workspace.binding_changed', payload: { workspaceId: 'workspace-1', state: 'trusted', at: 20 } }],
     ['negative recovery sequence', { eventId: 'event-invalid-recovery', profileId: 'profile-1', conversationId: 'conversation-1', source: 'recovery', provenance: 'restored', type: 'recovery.applied', payload: { reason: 'repair', throughSeq: -1 } }],
@@ -242,7 +242,7 @@ describe('ConversationEventStoreV2', () => {
     }])).toThrow('Conversation V2 turn identity does not match its event envelope')
     expect(() => store.append([{
       eventId: 'event-item-mismatch', profileId: 'profile-1', conversationId: 'conversation-1', runId: 'run-envelope', turnId: 'turn-1', itemId: 'item-1', source: 'user', provenance: 'live', type: 'item.created',
-      payload: { item: { schemaVersion: 1, id: 'item-1', conversationId: 'conversation-1', runId: 'run-payload', turnId: 'turn-1', kind: 'user_message', status: 'completed', createdAt: 30, updatedAt: 30, payload: { text: 'Mismatch', attachmentIds: [] } } },
+      payload: { item: { schemaVersion: 1, id: 'item-1', conversationId: 'conversation-1', runId: 'run-payload', turnId: 'turn-1', kind: 'user_message', status: 'completed', createdAt: 30, updatedAt: 30, payload: { text: 'Mismatch' } } },
     }])).toThrow('Conversation V2 item identity does not match its event envelope')
     expect(existsSync(join(directory, 'conversation-1.jsonl'))).toBe(false)
   })
@@ -264,7 +264,7 @@ describe('ConversationEventStoreV2', () => {
       },
       {
         profileId: 'profile-1', conversationId: 'conversation-1', source: 'user', provenance: 'live', type: 'item.created', runId: 'run-1', turnId: 'turn-1', itemId: 'item-1',
-        payload: { item: { schemaVersion: 1, id: 'item-1', conversationId: 'conversation-1', runId: 'run-1', turnId: 'turn-1', kind: 'user_message', status: 'completed', createdAt: 30, updatedAt: 30, payload: { text: 'Hello', attachmentIds: [] } } },
+        payload: { item: { schemaVersion: 1, id: 'item-1', conversationId: 'conversation-1', runId: 'run-1', turnId: 'turn-1', kind: 'user_message', status: 'completed', createdAt: 30, updatedAt: 30, payload: { text: 'Hello' } } },
       },
       {
         profileId: 'profile-1', conversationId: 'conversation-1', source: 'agent', provenance: 'live', type: 'run.completed', runId: 'run-1',

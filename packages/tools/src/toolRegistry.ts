@@ -11,7 +11,7 @@ const NON_EMPTY_STRING_SCHEMA = { type: 'string', minLength: 1 }
 const definitions: Omit<EnhancedToolDef, 'access'>[] = [
   {
     name: 'read_file',
-    description: 'Read a numbered line range, up to 200 lines by default within a strict byte budget. For giant lines or exact UTF-8 text, use byte_offset=0, then returned byte offsets and source_version. Byte mode preserves raw line endings and never splits a character. Do not mix byte mode with line offset/limit. Numbered snippets can be pasted directly into edit_file or multi_edit.',
+    description: 'Read a bounded numbered line range, up to 200 lines by default. When line mode returns file.sourceVersion, pass it to edit_file or multi_edit as source_version. For giant lines or exact UTF-8 text use byte_offset=0. The byteRange.version is only for byte pagination. Numbered snippets can be pasted directly into edit_file or multi_edit.',
     category: 'read',
     parameters: [
       { name: 'path', type: 'string', description: 'File path (relative to workspace root)', required: true, schema: NON_EMPTY_STRING_SCHEMA },
@@ -28,12 +28,12 @@ const definitions: Omit<EnhancedToolDef, 'access'>[] = [
   },
   {
     name: 'read_tool_result',
-    description: 'Read an immutable text snapshot of a previously truncated tool result without rerunning the tool. Use its source ID and nextOffset. Offsets count UTF-16 code units; character pairs stay intact. Sources expire after 10 minutes, eviction, or session reset. Successful reading does not mean the source tool succeeded.',
+    description: 'Read a previous tool-output snapshot or a retained command log in this conversation without rerunning it. Use offset 0 to recheck the recorded inputs of a test run before using it as current evidence. A match applies only to the observed inputs. Reuse nextOffset to page the original log.',
     category: 'read',
     parameters: [
-      { name: 'source_id', type: 'string', description: 'Opaque outputSource.id from a truncated result.', required: true, schema: NON_EMPTY_STRING_SCHEMA },
-      { name: 'offset', type: 'number', description: 'Zero-based UTF-16 offset, default 0; use nextOffset.', required: false, schema: { type: 'integer', minimum: 0, maximum: Number.MAX_SAFE_INTEGER } },
-      { name: 'limit', type: 'number', description: 'Maximum UTF-16 code units, default 12000, range 2 to 16000.', required: false, schema: { type: 'integer', minimum: 2, maximum: 16000 } },
+      { name: 'source_id', type: 'string', description: 'Opaque outputSource.id or verification.logSource returned by a tool in this conversation.', required: true, schema: NON_EMPTY_STRING_SCHEMA },
+      { name: 'offset', type: 'number', description: 'Zero-based offset, default 0. Command logs use UTF-8 bytes; other snapshots use UTF-16 units. Use nextOffset to continue.', required: false, schema: { type: 'integer', minimum: 0, maximum: Number.MAX_SAFE_INTEGER } },
+      { name: 'limit', type: 'number', description: 'Maximum bytes for a command log or UTF-16 units for a snapshot, default 12000, range 2 to 16000.', required: false, schema: { type: 'integer', minimum: 2, maximum: 16000 } },
     ],
     isReadOnly: true, isDestructive: false, isConcurrencySafe: false,
     maxResultSizeChars: 20_000,
@@ -49,7 +49,7 @@ const definitions: Omit<EnhancedToolDef, 'access'>[] = [
     isReadOnly: false,
     isDestructive: true,
     isConcurrencySafe: false,
-    requiredMode: ['vibe', 'plan'],
+    requiredMode: ['vibe'],
   },
   {
     name: 'replace_file',
@@ -62,7 +62,7 @@ const definitions: Omit<EnhancedToolDef, 'access'>[] = [
     isReadOnly: false,
     isDestructive: true,
     isConcurrencySafe: false,
-    requiredMode: ['vibe', 'plan'],
+    requiredMode: ['vibe'],
   },
   {
     name: 'edit_file',
@@ -72,12 +72,13 @@ const definitions: Omit<EnhancedToolDef, 'access'>[] = [
       { name: 'path', type: 'string', description: 'File path (relative to workspace root)', required: true, schema: NON_EMPTY_STRING_SCHEMA },
       { name: 'old_content', type: 'string', description: 'Exact content to replace, optionally copied with read_file line-number prefixes. Whitespace and indentation must otherwise match.', required: true, schema: NON_EMPTY_STRING_SCHEMA },
       { name: 'new_content', type: 'string', description: 'Replacement content; use an empty string to delete the match. Must differ from old_content.', required: true },
+      { name: 'source_version', type: 'string', description: 'File content SHA-256 from line-mode read_file or a code_navigation location for this path. If the file changed, the edit is rejected. Do not use a byteRange.version here.', required: false, schema: { type: 'string', pattern: '^[a-f0-9]{64}$' } },
       { name: 'replace_all', type: 'boolean', description: 'When true, replace every occurrence of old_content. Default false (requires unique match). Use for variable/identifier renames.', required: false, default: false },
     ],
     isReadOnly: false,
     isDestructive: false,
     isConcurrencySafe: false,
-    requiredMode: ['vibe', 'plan'],
+    requiredMode: ['vibe'],
   },
   {
     name: 'multi_edit',
@@ -85,24 +86,29 @@ const definitions: Omit<EnhancedToolDef, 'access'>[] = [
     category: 'write',
     parameters: [
       { name: 'path', type: 'string', description: 'File path (relative to workspace root)', required: true, schema: NON_EMPTY_STRING_SCHEMA },
+      { name: 'source_version', type: 'string', description: 'File content SHA-256 from line-mode read_file or a code_navigation location for this path. Applies to the file before the first edit.', required: false, schema: { type: 'string', pattern: '^[a-f0-9]{64}$' } },
       { name: 'edits', type: 'array', description: 'Array of edit steps. Each item is {old_string: string, new_string: string, replace_all?: boolean}. Applied in order.', required: true, schema: { type: 'array', minItems: 1, items: { type: 'object', properties: { old_string: { type: 'string', minLength: 1 }, new_string: { type: 'string' }, replace_all: { type: ['boolean', 'null'] } }, required: ['old_string', 'new_string', 'replace_all'], additionalProperties: false } } },
     ],
     isReadOnly: false,
     isDestructive: false,
     isConcurrencySafe: false,
-    requiredMode: ['vibe', 'plan'],
+    requiredMode: ['vibe'],
   },
   {
     name: 'apply_patch',
-    description: 'Apply a structured patch with add, update, move, or delete file operations. Hunks follow original source order. Use @@ <exact source line> to advance past a literal anchor, and *** End of File to require the final source suffix. Ambiguous matches fail; add exact context. All hunks are preflighted and file contents checked before writes. Multi-file writes are not atomic. Results report committed, pending and unknown effects with the failure stage. After partial/unknown outcomes, inspect current files and apply only the remaining changes; never blindly retry or roll back the full patch.',
+    description: 'Apply a structured patch with add, update, move, or delete operations. Pass observed source_versions for updates, moves, and deletes to reject stale observations before writing. Add and move destinations must be absent. Hunks follow original source order. Use @@ <exact source line> as an anchor and *** End of File to require the final source suffix. Ambiguous matches fail. Multi-file writes are not atomic. Inspect committed, pending and unknown effects before retrying a partial patch.',
     category: 'write',
     parameters: [
       { name: 'patch', type: 'string', description: "Patch text wrapped in '*** Begin Patch' and '*** End Patch'. Update hunks use '@@' or '@@ <exact source line>'; context lines start with a space, removals with '-', additions with '+'. Optional '*** End of File' ends the file's last hunk. Do not supply a unified diff or Markdown fence.", required: true, schema: NON_EMPTY_STRING_SCHEMA },
+      { name: 'source_versions', type: 'array', description: 'One entry per observed existing source. Use the sourceVersion from read_file line mode or code_navigation for each path. With this parameter, all existing patch sources require a version. Omit destinations and new files.', required: false,
+        schema: { type: 'array', minItems: 1, maxItems: 200, items: { type: 'object', properties: {
+          path: { type: 'string', minLength: 1, maxLength: 4096 }, source_version: { type: 'string', pattern: '^[a-f0-9]{64}$' },
+        }, required: ['path', 'source_version'], additionalProperties: false } } },
     ],
     isReadOnly: false,
     isDestructive: true,
     isConcurrencySafe: false,
-    requiredMode: ['vibe', 'plan'],
+    requiredMode: ['vibe'],
     maxResultSizeChars: 20_000,
   },
   {
@@ -115,7 +121,7 @@ const definitions: Omit<EnhancedToolDef, 'access'>[] = [
     isReadOnly: false,
     isDestructive: true,
     isConcurrencySafe: false,
-    requiredMode: ['vibe', 'plan'],
+    requiredMode: ['vibe'],
   },
   {
     name: 'list_directory',
@@ -170,6 +176,15 @@ const definitions: Omit<EnhancedToolDef, 'access'>[] = [
     isReadOnly: true,
     isDestructive: false,
     isConcurrencySafe: true,
+  },
+  {
+    name: 'discover_tests',
+    description: 'Inspect nearby package.json test scripts, local Vitest availability and pytest configuration. Returns candidate cwd, command and verification type. Pytest candidates require selecting an interpreter with the project dependencies. Reads evidence only and does not run scripts or evaluate configuration.',
+    category: 'read',
+    parameters: [
+      { name: 'path', type: 'string', description: 'Workspace-relative package directory, default ".". For monorepos, supply the package containing the test and inspect the candidates up to the workspace root.', required: false, schema: { type: 'string', minLength: 1, maxLength: 1024 } },
+    ],
+    isReadOnly: true, isDestructive: false, isConcurrencySafe: false,
   },
   {
     name: 'code_navigation',
@@ -497,11 +512,14 @@ const definitions: Omit<EnhancedToolDef, 'access'>[] = [
   },
   {
     name: 'run_command',
-    description: 'Run a shell command. Optional display_kind/display_title describe intent; the host supplies defaults when omitted. Pass env as [{name, value}] entries, not a dictionary. Long-running dependency installs, builds, tests, and toolchain commands are automatically moved to a durable background session unless run_in_background is explicitly false. Background mode returns a session_id immediately; use read_terminal to monitor it.',
+    description: 'Run a shell command. Optional display_kind/display_title describe intent. Pass env as [{name, value}] entries. Long-running installs, builds and tests use durable background sessions by default. Use read_terminal until the process exits. Direct foreground pytest commands and npm scripts that directly run node --test can produce structured receipts. Run tests without a pipe or chained command to preserve their exit status. Read the command log if the output is truncated.',
     category: 'execute',
     parameters: [
       { name: 'command', type: 'string', description: 'Shell command to execute', required: true, schema: NON_EMPTY_STRING_SCHEMA },
       { name: 'expected_exit_codes', type: 'array', description: 'Expected process exit codes for this invocation; defaults to [0]. For a query where no matches is expected, explicitly include 1. This does not verify task completion.', required: false, schema: { type: 'array', items: { type: 'integer', minimum: 0, maximum: 255 }, minItems: 1, maxItems: 16 } },
+      { name: 'verification', type: 'string', description: 'Use vitest with --reporter=json or node-test with --test-reporter=tap. Direct node --test npm scripts get TAP automatically. The host captures a separate JUnit receipt for direct foreground pytest invocations, including python3 -m pytest, uv run pytest or poetry run pytest. Set pytest explicitly when supplying verification_paths. Use one command without a pipe and pass overrides in env.', required: false, enum: ['vitest', 'node-test', 'pytest'] },
+      { name: 'verification_paths', type: 'array', description: 'Optional workspace-relative source paths to fingerprint before and after verification, e.g. the files just edited. These observations do not establish test coverage.', required: false,
+        schema: { type: 'array', maxItems: 12, items: { type: 'string', minLength: 1, maxLength: 512 } } },
       { name: 'display_kind', type: 'string', description: 'Optional user-facing category. Omit for the host default; describe intent rather than the shell or executable.', required: false, enum: ['work', 'install', 'build', 'check', 'service', 'export'] },
       { name: 'display_title', type: 'string', description: 'Optional short action title in the user language. Omit for the host default. Never include raw commands, terminal, shell, PID, or ports here.', required: false, schema: { type: 'string', minLength: 2, maxLength: 80 } },
       { name: 'display_detail', type: 'string', description: 'Optional concise explanation of why this work is running or what result it prepares.', required: false, schema: { type: 'string', minLength: 2, maxLength: 160 } },
@@ -518,7 +536,7 @@ const definitions: Omit<EnhancedToolDef, 'access'>[] = [
     isReadOnly: false,
     isDestructive: true,
     isConcurrencySafe: false,
-    requiredMode: ['vibe', 'plan'],
+    requiredMode: ['vibe'],
     maxResultSizeChars: 30_000,
     // Shell text cannot establish effect independence: redirects, substitutions,
     // aliases/functions and command flags may write even with a read-like prefix.
@@ -526,7 +544,7 @@ const definitions: Omit<EnhancedToolDef, 'access'>[] = [
   },
   {
     name: 'read_terminal',
-    description: 'Read bounded output from a background command session. Use since_seq for incremental polling; omitted bytes remain available in the durable log.',
+    description: 'Read bounded output and process status from a background command session. Use since_seq for incremental polling. A completed supported test command includes its verification receipt.',
     category: 'read',
     parameters: [
       { name: 'session_id', type: 'string', description: 'Terminal session id (returned by run_command(run_in_background=true) or list_terminals).', required: true, schema: NON_EMPTY_STRING_SCHEMA },
@@ -562,7 +580,7 @@ const definitions: Omit<EnhancedToolDef, 'access'>[] = [
     isReadOnly: false,
     isDestructive: false,
     isConcurrencySafe: false,
-    requiredMode: ['vibe', 'plan'],
+    requiredMode: ['vibe'],
   },
   {
     name: 'list_terminals',
@@ -590,7 +608,7 @@ const definitions: Omit<EnhancedToolDef, 'access'>[] = [
     isReadOnly: false,
     isDestructive: false,
     isConcurrencySafe: false,
-    requiredMode: ['vibe', 'plan'],
+    requiredMode: ['vibe'],
   },
   {
     name: 'update_task',
@@ -605,7 +623,7 @@ const definitions: Omit<EnhancedToolDef, 'access'>[] = [
     isReadOnly: false,
     isDestructive: false,
     isConcurrencySafe: false,
-    requiredMode: ['vibe', 'plan'],
+    requiredMode: ['vibe'],
   },
   {
     name: 'add_task_dependency',
@@ -618,7 +636,7 @@ const definitions: Omit<EnhancedToolDef, 'access'>[] = [
     isReadOnly: false,
     isDestructive: false,
     isConcurrencySafe: false,
-    requiredMode: ['vibe', 'plan'],
+    requiredMode: ['vibe'],
   },
   {
     name: 'remove_task_dependency',
@@ -631,7 +649,7 @@ const definitions: Omit<EnhancedToolDef, 'access'>[] = [
     isReadOnly: false,
     isDestructive: false,
     isConcurrencySafe: false,
-    requiredMode: ['vibe', 'plan'],
+    requiredMode: ['vibe'],
   },
   {
     name: 'list_tasks',
@@ -887,7 +905,6 @@ export function validateToolArgs(toolName: string, args: Record<string, unknown>
     if (args.entity != null && depth !== 'topic') return { valid: false, error: 'entity is only valid with topic depth' }
     if (depth === 'topic' && args.query == null && args.entity == null) return { valid: false, error: 'topic recall requires a query or entity' }
     if (depth === 'deep' && args.query == null && args.date == null) return { valid: false, error: 'deep recall requires a query or a date' }
-    if (depth === 'deep' && args.query == null && args.date == null) return { valid: false, error: 'deep recall requires a query or a date' }
     if (args.query != null && typeof args.query !== 'string') return { valid: false, error: 'query must be a string' }
     if (args.date != null && !/^\d{4}-\d{2}-\d{2}$/.test(String(args.date))) return { valid: false, error: 'date must be YYYY-MM-DD' }
   }
@@ -901,6 +918,10 @@ export function validateToolArgs(toolName: string, args: Record<string, unknown>
     if (byteMode && (args.offset != null || args.limit != null)) return { valid: false, error: 'Do not mix byte_offset with line offset/limit' }
     if (!byteMode && (args.byte_limit != null || args.source_version != null)) return { valid: false, error: 'byte_limit/source_version require byte_offset' }
     if (byteMode && Number(args.byte_offset) > 0 && args.source_version == null) return { valid: false, error: 'Nonzero byte_offset requires source_version' }
+  }
+  if (toolName === 'run_command') {
+    if (args.verification_paths != null && args.verification == null) return { valid: false, error: 'verification_paths requires verification' }
+    if (args.verification != null && args.run_in_background === true) return { valid: false, error: 'Structured verification requires foreground execution' }
   }
   return { valid: true }
 }

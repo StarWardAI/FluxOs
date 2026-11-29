@@ -16,40 +16,116 @@ export function validateNavigation(request: CodeNavigationRequest): string | und
   return undefined
 }
 
-/** One disposable compiler worker per invocation; never blocks the host event loop. */
+/** Warm pooled compiler workers (up to 2 concurrent, 30s idle eviction); never blocks the host event loop. */
 export class CodeNavigationService {
+  private static readonly MAX_CONCURRENCY = 2
+  private static readonly IDLE_TTL_MS = 30_000
   private active = 0
+  private sequence = 0
+  private readonly idlePool: Array<{ worker: Worker; timer: ReturnType<typeof setTimeout> }> = []
+
   constructor(private readonly timeoutMs = 10_000) {}
+
+  private acquireWorker(): Worker {
+    const entry = this.idlePool.pop()
+    if (entry) {
+      clearTimeout(entry.timer)
+      entry.worker.ref()
+      return entry.worker
+    }
+    const workerPath = require.resolve('@fluxos/tools/codeNavigationWorker').replace(/\.asar([\\/])/, '.asar.unpacked$1')
+    return new Worker(workerPath, {
+      resourceLimits: { maxOldGenerationSizeMb: 256, stackSizeMb: 8 },
+    })
+  }
+
+  private releaseWorker(worker: Worker): void {
+    if (this.idlePool.length >= CodeNavigationService.MAX_CONCURRENCY) {
+      void worker.terminate()
+      return
+    }
+    worker.unref()
+    const timer = setTimeout(() => {
+      const idx = this.idlePool.findIndex(item => item.worker === worker)
+      if (idx >= 0) this.idlePool.splice(idx, 1)
+      void worker.terminate()
+    }, CodeNavigationService.IDLE_TTL_MS)
+    timer.unref?.()
+    this.idlePool.push({ worker, timer })
+  }
 
   async run(workspace: string, request: CodeNavigationRequest): Promise<Result<CodeNavigationResult>> {
     const invalid = validateNavigation(request)
     if (invalid) return { success: false, errorKind: 'validation', error: invalid }
     if (request.signal?.aborted) return { success: false, errorKind: 'abort', error: 'Code navigation cancelled' }
-    if (this.active >= 2) return { success: false, errorKind: 'environment', error: 'Two compiler queries are already running; retry after one completes' }
+    if (this.active >= CodeNavigationService.MAX_CONCURRENCY) {
+      return { success: false, errorKind: 'environment', error: 'Two compiler queries are already running; retry after one completes' }
+    }
     this.active++
+    let worker: Worker | undefined
     try {
       const { signal, ...input } = request
-      const workerPath = require.resolve('@fluxos/tools/codeNavigationWorker').replace(/\.asar([\\/])/, '.asar.unpacked$1')
-      const worker = new Worker(workerPath, { workerData: { workspace, request: input },
-        resourceLimits: { maxOldGenerationSizeMb: 256, stackSizeMb: 8 } })
+      worker = this.acquireWorker()
+      const activeWorker = worker
+      const queryId = ++this.sequence
       return await new Promise<Result<CodeNavigationResult>>(resolveResult => {
         let settled = false
-        const finish = async (result: Result<CodeNavigationResult>) => {
-          if (settled) return
-          settled = true; clearTimeout(timer); signal?.removeEventListener('abort', abort)
-          try { await worker.terminate() } finally { resolveResult(result) }
+        const cleanupListeners = () => {
+          clearTimeout(timer)
+          signal?.removeEventListener('abort', abort)
+          activeWorker.off('message', onMessage)
+          activeWorker.off('error', onError)
+          activeWorker.off('exit', onExit)
         }
-        const abort = () => { void finish({ success: false, errorKind: 'abort', error: 'Code navigation cancelled; compiler worker terminated' }) }
+        const finishKeepWarm = (result: Result<CodeNavigationResult>) => {
+          if (settled) return
+          settled = true
+          cleanupListeners()
+          this.releaseWorker(activeWorker)
+          resolveResult(result)
+        }
+        const finishTerminate = async (result: Result<CodeNavigationResult>) => {
+          if (settled) return
+          settled = true
+          cleanupListeners()
+          try { await activeWorker.terminate() } finally { resolveResult(result) }
+        }
+        const onMessage = (payload: { id?: number; result?: Result<CodeNavigationResult> } | Result<CodeNavigationResult>) => {
+          if (payload && typeof payload === 'object' && 'id' in payload && payload.result) {
+            if (payload.id !== queryId) return
+            finishKeepWarm(payload.result)
+            return
+          }
+          finishKeepWarm(payload as Result<CodeNavigationResult>)
+        }
+        const onError = (error: Error) => {
+          void finishTerminate({ success: false, errorKind: 'environment', error: `Compiler worker failed: ${error.message}` })
+        }
+        const onExit = (code: number) => {
+          if (!settled) void finishTerminate({ success: false, errorKind: 'environment', error: `Compiler worker exited without a result (${code})` })
+        }
+        const abort = () => {
+          void finishTerminate({ success: false, errorKind: 'abort', error: 'Code navigation cancelled; compiler worker terminated' })
+        }
         const timeoutMs = Number.isFinite(this.timeoutMs) ? Math.max(1, Math.min(10_000, this.timeoutMs)) : 10_000
-        const timer = setTimeout(() => { void finish({ success: false, errorKind: 'environment', error: `Code navigation exceeded ${timeoutMs} ms; compiler worker terminated. Narrow the project.` }) }, timeoutMs)
-        worker.once('message', (result: Result<CodeNavigationResult>) => { void finish(result) })
-        worker.once('error', error => { void finish({ success: false, errorKind: 'environment', error: `Compiler worker failed: ${error.message}` }) })
-        worker.once('exit', code => { if (!settled) void finish({ success: false, errorKind: 'environment', error: `Compiler worker exited without a result (${code})` }) })
+        const timer = setTimeout(() => {
+          void finishTerminate({ success: false, errorKind: 'environment', error: `Code navigation exceeded ${timeoutMs} ms; compiler worker terminated. Narrow the project.` })
+        }, timeoutMs)
+        activeWorker.on('message', onMessage)
+        activeWorker.once('error', onError)
+        activeWorker.once('exit', onExit)
         signal?.addEventListener('abort', abort, { once: true })
-        if (signal?.aborted) abort()
+        if (signal?.aborted) {
+          abort()
+          return
+        }
+        activeWorker.postMessage({ id: queryId, workspace, request: input })
       })
     } catch (error) {
+      if (worker) await worker.terminate().catch(() => undefined)
       return { success: false, errorKind: 'environment', error: error instanceof Error ? error.message : String(error) }
-    } finally { this.active-- }
+    } finally {
+      this.active--
+    }
   }
 }

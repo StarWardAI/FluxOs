@@ -13,6 +13,7 @@ export interface TerminalOutputChunk {
   seq: number
   data: string
   timestamp: number
+  channel?: 'stdout' | 'stderr'
 }
 
 export interface TerminalSessionInfo {

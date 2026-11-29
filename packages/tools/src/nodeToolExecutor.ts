@@ -2,9 +2,11 @@ import { createReadStream, readFileSync, existsSync, mkdirSync, rmSync, renameSy
 import { createHash } from 'node:crypto'
 import { basename, join, dirname, relative, resolve as resolveNativePath, isAbsolute } from 'path'
 import { spawn, type ChildProcessWithoutNullStreams } from 'child_process'
-import { constants as osConstants, setPriority } from 'node:os'
+import { constants as osConstants, setPriority, tmpdir } from 'node:os'
 import { StringDecoder } from 'node:string_decoder'
-import { assertTextFile, decodeText, decodeTextStream } from './textFile'
+import { assertTextFile, decodeText, decodeTextStream, readBoundedTextSnapshot } from './textFile'
+import { recordBackgroundCommand } from './backgroundCommandOwnership'
+import { isAutomaticPytestCommand, preparePytestReporter, pytestCommandArgs, readPytestReport } from './pytestCommand'
 
 import type {
   ToolExecutor,
@@ -91,6 +93,7 @@ interface BackgroundTerminalSession {
   terminationPromise?: Promise<ProcessTerminationReceipt>
   termination?: ProcessTerminationReceipt
   finalize?: Promise<void>
+  releaseOwnership?: () => void
 }
 
 const MAX_TERMINAL_CHUNKS = 500
@@ -173,8 +176,14 @@ export class NodeToolExecutor implements ToolExecutor {
     }
   }
 
-  async readFile(path: string): Promise<Result<string>> {
+  async readFile(path: string, options?: { maxBytes: number }): Promise<Result<string>> {
     try {
+      if (options) {
+        const snapshot = await readBoundedTextSnapshot(() => this.resolvePath(path), options.maxBytes)
+        return snapshot === undefined
+          ? { success: false, error: `File exceeds the ${options.maxBytes}-byte read budget`, errorKind: 'validation' }
+          : { success: true, data: snapshot }
+      }
       const safePath = this.resolvePath(path)
       if (!existsSync(safePath)) return { success: false, error: 'File not found' }
       if (!statSync(safePath).isFile()) return { success: false, error: 'Path is not a file' }
@@ -192,10 +201,18 @@ export class NodeToolExecutor implements ToolExecutor {
       if (!existsSync(safePath)) return { success: false, error: 'File not found' }
       if (!statSync(safePath).isFile()) return { success: false, error: 'Path is not a file' }
       if (![offset, limit, maxBytes].every(Number.isFinite)) return { success: false, error: 'File range limits must be finite numbers', errorKind: 'validation' }
+      const start = Math.max(0, Math.floor(offset))
+      const lines = Math.max(1, Math.min(2000, Math.floor(limit)))
+      const bytes = Math.max(4096, Math.min(2 * 1024 * 1024, Math.floor(maxBytes)))
+      const snapshot = await readBoundedTextSnapshot(() => this.resolvePath(path), 256 * 1024)
+      if (snapshot !== undefined) {
+        const chunks = (async function* () { yield snapshot })()
+        const result = await readTextLineRange(chunks, start, lines, bytes)
+        return { success: true, data: { ...result, sourceVersion: hashText(snapshot) } }
+      }
       await assertTextFile(safePath)
       stream = createReadStream(safePath, { highWaterMark: 16 * 1024 })
-      const result = await readTextLineRange(decodeTextStream(stream as AsyncIterable<Buffer>), Math.max(0, Math.floor(offset)),
-        Math.max(1, Math.min(2000, Math.floor(limit))), Math.max(4096, Math.min(2 * 1024 * 1024, Math.floor(maxBytes))))
+      const result = await readTextLineRange(decodeTextStream(stream as AsyncIterable<Buffer>), start, lines, bytes)
       return { success: true, data: result }
     } catch (error) {
       return { success: false, error: error instanceof Error ? error.message : String(error) }
@@ -229,7 +246,7 @@ export class NodeToolExecutor implements ToolExecutor {
           }
           if (typeof metadata?.expectedHash === 'string') {
             if (!existsSync(safePath)) throw new Error(`Write conflict: file was deleted: ${path}`)
-            if (hashText(readFileSync(safePath, 'utf-8')) !== metadata.expectedHash) {
+            if (createHash('sha256').update(readFileSync(safePath)).digest('hex') !== metadata.expectedHash) {
               throw new Error(`Write conflict: file changed since it was read: ${path}`)
             }
           }
@@ -369,10 +386,10 @@ export class NodeToolExecutor implements ToolExecutor {
   }
   async memoryConsolidate(generate: (prompt: string, maxTokens: number, signal: AbortSignal) => Promise<string>, signal: AbortSignal) {
     try { return await this.memoryService.longTerm?.consolidate(generate, signal) ?? false }
-    catch (error) { this.memoryService.longTerm?.reportError(error); return false }
+    catch (error) { if (!signal.aborted) this.memoryService.longTerm?.reportError(error); return false }
   }
-  async memorySearchHistory(query: { query: string; limit?: number; from?: number; to?: number }) {
-    return { success: true, data: { items: this.memoryService.longTerm?.search(query.query, query.limit, query.from, query.to) ?? [] } }
+  async memorySearchHistory(query: { query: string; limit?: number; from?: number; to?: number }, signal?: AbortSignal) {
+    return { success: true, data: { items: await this.memoryService.longTerm?.search(query.query, query.limit, query.from, query.to, signal) ?? [] } }
   }
   async memoryReadHistory(query: { conversationId: string; messageId: string; offset?: number }) {
     const item = this.memoryService.longTerm?.read(query.conversationId, query.messageId, query.offset)
@@ -386,8 +403,9 @@ export class NodeToolExecutor implements ToolExecutor {
     const store = this.memoryService.continuum
     return { success: true, data: { ...store?.status() ?? { dailyCount: 0, entityCount: 0, dirtyEntities: [], callsToday: 0 }, enabled: Boolean(store), policy: this.memoryService.getPolicy() ?? null } }
   }
-  async memoryRecall(query: { depth: 'recent' | 'topic' | 'deep'; query?: string; entity?: string; date?: string; limit?: number }): Promise<Result<ContinuumRecallResult>> {
+  async memoryRecall(query: { depth: 'recent' | 'topic' | 'deep'; query?: string; entity?: string; date?: string; limit?: number }, signal?: AbortSignal): Promise<Result<ContinuumRecallResult>> {
     try {
+      signal?.throwIfAborted()
       const store = this.memoryService.continuum
       const longTerm = this.memoryService.longTerm
       if (!store) return { success: false, error: 'Continuum memory is unavailable for this workspace' }
@@ -396,10 +414,10 @@ export class NodeToolExecutor implements ToolExecutor {
       if (query.depth === 'topic' && topicQuery) {
         memories = await this.memoryService.query({ workspacePath: this.workspaceRoot, query: topicQuery, limit: 6 })
       }
-      const result = routeRecall(query, {
+      const result = await routeRecall(query, {
         store,
         summaries: () => longTerm?.status().summaries ?? [],
-        searchMessages: (text, limit) => longTerm?.search(text, limit) ?? [],
+        searchMessages: async (text, limit) => await longTerm?.search(text, limit, undefined, undefined, signal) ?? [],
         memories: () => memories,
         validateRefs: refs => this.memoryService.validateContinuumRefs(refs),
         readRef: ref => {
@@ -407,6 +425,7 @@ export class NodeToolExecutor implements ToolExecutor {
           return Boolean(live && live.digest === ref.digest)
         },
       })
+      signal?.throwIfAborted()
       return { success: true, data: result }
     } catch (e) {
       return { success: false, error: e instanceof Error ? e.message : String(e) }
@@ -516,10 +535,10 @@ export class NodeToolExecutor implements ToolExecutor {
     }
   }
 
-  async memoryGetRelevantInjection(params: { workspacePath: string; query: string }): Promise<Result<{ text: string; tokens: number }>> {
+  async memoryGetRelevantInjection(params: { workspacePath: string; query: string }, signal?: AbortSignal): Promise<Result<{ text: string; tokens: number }>> {
     try {
       const safeWorkspacePath = this.resolvePath(params.workspacePath)
-      const result = await this.memoryService.getRelevantInjection(safeWorkspacePath, params.query)
+      const result = await this.memoryService.getRelevantInjection(safeWorkspacePath, params.query, { signal })
       return { success: true, data: { text: result.text, tokens: result.tokens } }
     } catch (e) {
       return { success: false, error: e instanceof Error ? e.message : String(e) }
@@ -535,6 +554,7 @@ export class NodeToolExecutor implements ToolExecutor {
     signal?: AbortSignal,
     expectedExitCodes: number[] = [0],
     presentation?: RuntimeTaskPresentation,
+    reporter?: 'pytest' | 'auto-pytest',
   ): Promise<Result<CommandOutput>> {
     let safeCwd: string
     try {
@@ -550,7 +570,38 @@ export class NodeToolExecutor implements ToolExecutor {
     } catch (error) {
       return { success: false, error: error instanceof Error ? error.message : String(error) }
     }
-    return this.executeCommand(command, safeCwd, env, timeout, signal, expectedExitCodes, presentation)
+    if (!reporter || (reporter === 'auto-pytest' && !isAutomaticPytestCommand(command))) {
+      return this.executeCommand(command, safeCwd, env, timeout, signal, expectedExitCodes, presentation)
+    }
+
+    const direct = reporter === 'pytest' ? pytestCommandArgs(command) : undefined
+    if (reporter === 'pytest' && !direct) {
+      return { success: false, error: 'pytest verification needs one static pytest invocation',
+        errorKind: 'validation', recovery: toolRecovery('validation', 'none') }
+    }
+    if (signal?.aborted) return this.preCancelledCommand()
+    let directory: string | undefined
+    try {
+      let reporterEnv: Record<string, string>
+      try {
+        directory = await fsPromises.mkdtemp(join(tmpdir(), 'fluxos-pytest-'))
+        reporterEnv = await preparePytestReporter(directory, this.buildChildEnvironment(env))
+      } catch (error) {
+        if (reporter === 'auto-pytest') return await this.executeCommand(command, safeCwd, env, timeout, signal, expectedExitCodes, presentation)
+        return { success: false, error: error instanceof Error ? error.message : String(error) }
+      }
+      const invocation = direct ? { shell: direct.argv[0]!, shellArgs: direct.argv.slice(1) } : undefined
+      const result = await this.executeCommand(command, safeCwd, { ...env, ...reporterEnv }, timeout, signal, expectedExitCodes, presentation,
+        invocation)
+      if (result.data && result.data.exitCode !== null && !result.data.timedOut && !result.data.aborted) {
+        result.data.pytestReport = await readPytestReport(join(directory, 'report.xml'))
+      }
+      return result
+    } catch (error) {
+      return { success: false, error: error instanceof Error ? error.message : String(error) }
+    } finally {
+      if (directory) await fsPromises.rm(directory, { recursive: true, force: true }).catch(() => undefined)
+    }
   }
 
   private async executeCommand(
@@ -561,9 +612,10 @@ export class NodeToolExecutor implements ToolExecutor {
     signal?: AbortSignal,
     expectedExitCodes: number[] = [0],
     presentation?: RuntimeTaskPresentation,
+    invocation = getShellCommand(command),
   ): Promise<Result<CommandOutput>> {
     if (signal?.aborted) return this.preCancelledCommand()
-    const { shell, shellArgs } = getShellCommand(command)
+    const { shell, shellArgs } = invocation
     const runtimeTask = this.runtimeTaskManager.createTask({
       kind: 'shell',
       command,
@@ -591,7 +643,7 @@ export class NodeToolExecutor implements ToolExecutor {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       this.runtimeTaskManager.failTask(runtimeTask.id, message, { logPath, outputBytes: 0 })
-      return { success: false, error: message, data: { stdout: '', stderr: message, exitCode: null, logPath, outputBytes: 0 } }
+      return { success: false, error: message, data: { stdout: '', stderr: message, exitCode: null, logPath, outputBytes: 0, runtimeTaskId: runtimeTask.id } }
     }
   }
 
@@ -701,7 +753,7 @@ export class NodeToolExecutor implements ToolExecutor {
           ...(error ? { error: termination?.status === 'unknown' ? `${error}; local termination unconfirmed: ${termination.error}` : error } : {}),
           ...((aborted || timedOut) ? { errorKind: aborted ? 'abort' as const : 'timeout' as const,
             recovery: toolRecovery(aborted ? 'abort' : 'timeout', 'unknown') } : {}),
-          data: { stdout: parts.stdout.join(''), stderr: parts.stderr.join(''), exitCode,
+          data: { stdout: parts.stdout.join(''), stderr: parts.stderr.join(''), exitCode, runtimeTaskId,
             ...(exitSignal ? { exitSignal } : {}), ...(termination ? { termination } : {}),
             timedOut, aborted, truncated, logPath, outputBytes },
         }
@@ -1012,6 +1064,7 @@ export class NodeToolExecutor implements ToolExecutor {
           seq: seq!,
           data: text,
           timestamp: Date.now(),
+          channel,
         })
         session.bufferChars += text.length
         if (session.chunks.length > MAX_TERMINAL_CHUNKS) {
@@ -1105,10 +1158,13 @@ export class NodeToolExecutor implements ToolExecutor {
             session.info.error!,
             patch,
           )
-          if (session.termination?.status !== 'unknown') this.backgroundTerminals.delete(sessionId)
-        })()
+        })().finally(() => {
+          if (!session.stopRequested || session.termination?.status === 'confirmed') this.releaseBackgroundTerminal(session)
+        })
+        void session.finalize.catch(error => { session.logError ??= error instanceof Error ? error.message : String(error) })
       })
 
+      if (options.commandSession) session.releaseOwnership = recordBackgroundCommand({ sessionId, workspace: this.workspaceRoot, cwd: options.cwd })
       return { success: true, data: { sessionId, session: info }, session, sessionId }
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e)
@@ -1116,6 +1172,11 @@ export class NodeToolExecutor implements ToolExecutor {
       if (runtimeTaskId) this.runtimeTaskManager.failTask(runtimeTaskId, message)
       return { success: false, error: message }
     }
+  }
+
+  private releaseBackgroundTerminal(session: BackgroundTerminalSession): void {
+    session.releaseOwnership?.()
+    this.backgroundTerminals.delete(session.info.id)
   }
 
   async ptyWrite(sessionId: string, data: string): Promise<Result<void>> {
@@ -1186,7 +1247,8 @@ export class NodeToolExecutor implements ToolExecutor {
     const session = this.backgroundTerminals.get(sessionId)
     if (!session) {
       const task = this.runtimeTaskManager.listTasks({ kind: 'terminal' }).find(item => item.metadata?.sessionId === sessionId)
-      return task?.status === 'stopped' || task?.status === 'completed'
+      const exitedWithFailure = task?.status === 'failed' && (typeof task.exitCode === 'number' || typeof task.metadata?.exitSignal === 'string')
+      return task?.status === 'stopped' || task?.status === 'completed' || exitedWithFailure
         ? { success: true } : { success: false, error: `Terminal not found or termination unconfirmed: ${sessionId}` }
     }
     if (session.stopPromise) return session.stopPromise
@@ -1201,9 +1263,12 @@ export class NodeToolExecutor implements ToolExecutor {
         this.runtimeTaskManager.interruptTask(session.runtimeTaskId, error, { metadata: { termination: session.termination } })
         return { success: false, error, recovery: toolRecovery('execution', 'unknown') }
       }
-      await session.finalize
-      await session.writer.close()
-      this.backgroundTerminals.delete(sessionId)
+      try {
+        await session.finalize
+        await session.writer.close()
+      } finally {
+        this.releaseBackgroundTerminal(session)
+      }
       return { success: true }
     }).catch(error => ({ success: false, error: error instanceof Error ? error.message : String(error) })).then(result => {
       if (!result.success) session.stopPromise = undefined
@@ -1255,6 +1320,36 @@ export class NodeToolExecutor implements ToolExecutor {
     return { success: true, data: sessions, sessions }
   }
 
+  readCommandLog(taskId: string, conversationId: string, offset: number, maxBytes: number,
+    authorize: (command: string, cwd: string) => void): ReturnType<NonNullable<ToolExecutor['readCommandLog']>> {
+    if (!/^[a-zA-Z0-9_-]{1,96}$/.test(taskId)) {
+      return { success: false, error: 'Invalid command log identity', errorKind: 'validation' }
+    }
+    const task = this.runtimeTaskManager.getTask(taskId)
+    const isCommand = task?.kind === 'shell' || (task?.kind === 'terminal' && task.metadata?.commandSession === true)
+    if (!task || task.ownerSessionId !== conversationId || !isCommand || !task.command || !task.cwd || !task.logPath) {
+      return { success: false, error: 'Command log is unavailable in this conversation', errorKind: 'environment' }
+    }
+    authorize(task.command, task.cwd)
+    try {
+      this.resolvePath(task.cwd)
+      const expected = this.runtimeLogsRoot
+        ? join(this.runtimeLogsRoot, `${taskId}.jsonl`)
+        : this.resolvePath(join(this.workspaceRoot, RUNTIME_LOG_DIRECTORY, `${taskId}.jsonl`))
+      if (task.logPath !== expected) {
+        return { success: false, error: 'Command log does not belong to the runtime log directory', errorKind: 'permission' }
+      }
+      const page = this.runtimeTaskManager.readTaskOutput(taskId, offset, maxBytes)
+      if (!page.endOffset && (task.outputBytes ?? 0) > 0) {
+        return { success: false, error: 'Recorded command log output is no longer available', errorKind: 'environment' }
+      }
+      return { success: true, data: page }
+    } catch (error) {
+      return { success: false, error: error instanceof Error ? error.message : String(error),
+        errorKind: error instanceof CapabilityViolationError ? 'permission' : 'environment' }
+    }
+  }
+
   private readRecoveredTerminal(sessionId: string, sinceSeq: number): Result<string> {
     const task = this.runtimeTaskManager.listTasks({ kind: 'terminal' }).find(item => item.metadata?.sessionId === sessionId)
     if (!task) return { success: false, error: `Terminal not found: ${sessionId}` }
@@ -1272,11 +1367,12 @@ export class NodeToolExecutor implements ToolExecutor {
       if (output.offset > output.startOffset && this.runtimeTaskManager.readTaskOutput(task.id, output.offset - 1, 1).content !== '\n') lines.shift()
       const records = lines.filter(Boolean).flatMap((line, index) => {
         try {
-          const record = JSON.parse(line) as { timestamp?: number; data?: string; seq?: number }
+          const record = JSON.parse(line) as Partial<TerminalOutputChunk>
           return [{
             seq: typeof record.seq === 'number' ? record.seq : index + 1,
             timestamp: record.timestamp || task.startedAt,
             data: String(record.data || ''),
+            channel: record.channel,
           }]
         } catch {
           return []
@@ -1696,8 +1792,34 @@ export class NodeToolExecutor implements ToolExecutor {
     return normalized.startsWith('.env') && !SAFE_ENV_TEMPLATE_NAMES.has(normalized)
   }
 
+  private static readonly SCRUBBED_CHILD_ENV_NAMES = new Set([
+    'ELECTRON_RUN_AS_NODE',
+    'FLUXAGENT_API_KEY',
+    'FLUXAGENT_CLOUD_SECRET',
+    'FLUXAGENT_MANAGED_SECRET',
+    'OPENAI_API_KEY',
+    'ANTHROPIC_API_KEY',
+    'ANTHROPIC_AUTH_TOKEN',
+    'DEEPSEEK_API_KEY',
+    'GEMINI_API_KEY',
+    'GOOGLE_API_KEY',
+    'OPENROUTER_API_KEY',
+    'DASHSCOPE_API_KEY',
+    'MOONSHOT_API_KEY',
+    'ZHIPU_API_KEY',
+    'TAVILY_API_KEY',
+  ])
+
   private buildChildEnvironment(overrides?: Record<string, string>): NodeJS.ProcessEnv {
-    return { ...process.env, ...overrides }
+    const sanitized: NodeJS.ProcessEnv = {}
+    for (const [key, value] of Object.entries(process.env)) {
+      if (value === undefined) continue
+      const upper = key.toUpperCase()
+      if (NodeToolExecutor.SCRUBBED_CHILD_ENV_NAMES.has(upper)) continue
+      if (upper.startsWith('FLUXAGENT_ACCOUNT_') || upper.startsWith('FLUXAGENT_CLOUD_')) continue
+      sanitized[key] = value
+    }
+    return { ...sanitized, ...overrides }
   }
 
   private delay(ms: number, signal?: AbortSignal): Promise<void> {

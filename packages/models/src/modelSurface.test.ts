@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { AgentTurn } from '@fluxos/contracts/agentTypes'
+import type { ModelSurfaceSnapshotUpdate } from '@fluxos/contracts/modelSurfaceTypes'
 import { ModelSurface } from './modelSurface'
 
 function turn(id: string, role: AgentTurn['role'], content: string, timestamp: number): AgentTurn {
@@ -70,6 +71,30 @@ describe('ModelSurface', () => {
     expect(replacement).toMatchObject({ kind: 'replacement', generation: 1, reason: 'turn_divergence' })
     expect(surface.projectConversationTurns().map(item => item.content)).toEqual(['after'])
     expect(surface.projectTurns().some(item => item.content.includes('workspace A'))).toBe(true)
+  })
+
+  it('retries the same snapshot commit before writing a later relocation and append', () => {
+    const surface = new ModelSurface(undefined, [turn('user-1', 'user', 'before', 1)])
+    const record = vi.fn<(id: string, update: ModelSurfaceSnapshotUpdate) => void>()
+      .mockImplementationOnce(() => { throw new Error('projection acknowledgement failed') })
+    surface.setSnapshotRecorder(record)
+    surface.appendSnapshot('work_execution', 'step one', 2)
+    expect(() => surface.flushSnapshots()).toThrow('projection acknowledgement failed')
+
+    surface.syncTurns([turn('user-1', 'user', 'revised', 1), turn('user-2', 'user', 'continue', 3)])
+    surface.appendSnapshot('activated_skill:tests', 'run tests', 4)
+    surface.flushSnapshots()
+    surface.flushSnapshots()
+
+    expect(record).toHaveBeenCalledTimes(3)
+    expect(record.mock.calls[1]).toEqual(record.mock.calls[0])
+    expect(record.mock.calls[0]?.[1]).toMatchObject({
+      appended: [{ after: { turnId: 'user-1' }, snapshot: { revision: 1, content: 'step one' } }],
+    })
+    expect(record.mock.calls[2]?.[1]).toMatchObject({
+      relocate: { turnId: 'user-2' }, appended: [{ after: { turnId: 'user-2' }, snapshot: { revision: 1, content: 'run tests' } }],
+    })
+    expect(record.mock.calls[2]?.[0]).not.toBe(record.mock.calls[0]?.[0])
   })
 
   it('prunes stale tool output through a replacement generation', () => {

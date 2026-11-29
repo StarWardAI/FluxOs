@@ -23,7 +23,10 @@ function fixture(extra: AnyAppendConversationEventV2Input[] = []) {
   const root = fs.mkdtempSync(join(tmpdir(), 'tf-incremental-projection-'))
   roots.push(root)
   const replays: Array<[number, string]> = []
-  const repository = new ConversationRepositoryV2(root, () => 1, { onProjectionReplay: (count, mode) => replays.push([count, mode]) })
+  const pageReads: number[] = []
+  const repository = new ConversationRepositoryV2(root, () => 1, {
+    onProjectionReplay: (count, mode) => replays.push([count, mode]), onEventPageRead: bytes => pageReads.push(bytes),
+  })
   repository.append([
     { ...common, eventId: 'created', type: 'conversation.created', payload: { record: {
       schemaVersion: 2, id: 'c', profileId: 'p', workspaceId: 'w', title: 'Before', titleSource: 'custom', mode: 'vibe', provider: 'fixture', model: 'fixture',
@@ -36,7 +39,7 @@ function fixture(extra: AnyAppendConversationEventV2Input[] = []) {
     })),
     ...extra,
   ])
-  return { root, repository, replays, snapshot: join(root, 'snapshots', 'c.json'), delta: join(root, 'snapshots', 'c.delta.json'), search: join(root, 'search-index.json') }
+  return { root, repository, replays, pageReads, snapshot: join(root, 'snapshots', 'c.json'), search: join(root, 'search-index.json') }
 }
 const json = <T>(value: T): T => JSON.parse(JSON.stringify(value))
 function canonical(root: string) { return projectConversationEvents(new ConversationEventStoreV2(join(root, 'events')).readAll('c')) }
@@ -44,19 +47,24 @@ afterEach(() => { vi.resetAllMocks(); for (const root of roots.splice(0)) fs.rmS
 
 describe('incremental projection persistence', () => {
   it('commits only new events and small derived files on a warm append, with current reads after restart', () => {
-    const { root, repository, replays, snapshot, search } = fixture()
+    const { root, repository, replays, pageReads, snapshot, search } = fixture()
     const beforeSnapshot = fs.readFileSync(snapshot)
+    expect(fs.existsSync(search)).toBe(false)
+    repository.search({ query: 'Before' })
     const beforeSearch = fs.readFileSync(search)
     replays.length = 0
+    pageReads.length = 0
     vi.mocked(fs.readFileSync).mockClear()
     vi.mocked(fs.writeFileSync).mockClear()
     repository.append([rename('After')])
     expect(replays).toEqual([[1, 'delta']])
+    expect(pageReads).toHaveLength(0)
     expect(vi.mocked(fs.readFileSync).mock.calls.some(([path]) => [snapshot, search, join(root, 'events', 'c.jsonl')].includes(String(path)))).toBe(false)
     const bytesWritten = vi.mocked(fs.writeFileSync).mock.calls.reduce((total, [, data]) => total + Buffer.byteLength(typeof data === 'string' ? data : data as Buffer), 0)
     expect(bytesWritten).toBeLessThan(16 * 1024)
     expect(fs.readFileSync(snapshot)).toEqual(beforeSnapshot)
     expect(fs.readFileSync(search)).toEqual(beforeSearch)
+    expect(fs.readdirSync(join(root, 'snapshots'))).toEqual(['c.json'])
     const restarted = new ConversationRepositoryV2(root)
     expect(json(restarted.projection('c'))).toEqual(json(canonical(root)))
     expect(restarted.list().conversations[0]?.title).toBe('After')
@@ -88,33 +96,37 @@ describe('incremental projection persistence', () => {
   it('bounds the pending event window and folds it into a checkpoint without replaying old events', () => {
     const { root, repository, replays, snapshot } = fixture()
     replays.length = 0
-    for (let i = 0; i < 65; i += 1) repository.append([rename(`rename-${i}`)])
-    expect(JSON.parse(fs.readFileSync(snapshot, 'utf8')).throughSeq).toBe(266)
-    expect(replays.every(([count, mode]) => count === 1 && mode === 'delta')).toBe(true)
+    repository.append(Array.from({ length: 511 }, (_, i) => rename(`rename-${i}`)))
+    expect(JSON.parse(fs.readFileSync(snapshot, 'utf8')).throughSeq).toBe(201)
+    repository.append([rename('rename-511')])
+    expect(JSON.parse(fs.readFileSync(snapshot, 'utf8')).throughSeq).toBe(713)
+    expect(replays).toEqual([[511, 'delta'], [1, 'delta']])
     expect(json(new ConversationRepositoryV2(root).projection('c'))).toEqual(json(canonical(root)))
-    expect(repository.search({ query: 'rename-64' })).toHaveLength(1)
+    expect(repository.search({ query: 'rename-511' })).toHaveLength(1)
     repository.append([rename('after-checkpoint')])
     expect(new ConversationRepositoryV2(root).search({ query: 'after-checkpoint' })).toHaveLength(1)
   })
 
-  it('checkpoints a large delta and immediately removes redacted content from search results', () => {
-    const { root, repository, snapshot } = fixture()
+  it('replays large events from the journal and immediately invalidates the search file on redaction', () => {
+    const { root, repository, snapshot, search } = fixture()
+    expect(repository.search({ query: 'Message 199' })).toHaveLength(1)
     repository.append([{ ...common, eventId: 'large', type: 'recovery.applied', payload: { reason: 'x'.repeat(256 * 1024), throughSeq: 201 } }])
-    expect(JSON.parse(fs.readFileSync(snapshot, 'utf8')).throughSeq).toBe(202)
+    expect(JSON.parse(fs.readFileSync(snapshot, 'utf8')).throughSeq).toBe(201)
+    expect(new ConversationRepositoryV2(root).projection('c').throughSeq).toBe(202)
     repository.append([{ ...common, eventId: 'redact', itemId: 'item-199', type: 'item.redacted', payload: { reason: 'private', redactedAt: 1000 } }])
     expect(JSON.parse(fs.readFileSync(snapshot, 'utf8')).throughSeq).toBe(203)
+    expect(fs.existsSync(search)).toBe(false)
     expect(new ConversationRepositoryV2(root).search({ query: 'Message 199' })).toEqual([])
     expect(repository.search({ query: 'Message 198' })).toHaveLength(1)
   })
 
-  it.each(['missing', 'corrupt', 'stale'] as const)('repairs a %s delta even when the journal checkpoint is current', kind => {
-    const { root, repository, delta } = fixture()
-    repository.append([rename('first-delta')])
-    const first = fs.readFileSync(delta)
+  it('rebuilds when a derived watermark points past the end of the journal', () => {
+    const { root, repository } = fixture()
     repository.append([rename('latest')])
-    if (kind === 'missing') fs.rmSync(delta)
-    if (kind === 'corrupt') fs.writeFileSync(delta, '{broken')
-    if (kind === 'stale') fs.writeFileSync(delta, first)
+    const path = join(root, 'projection-watermarks.json')
+    const watermarks = JSON.parse(fs.readFileSync(path, 'utf8'))
+    watermarks.conversations.c.throughSeq++
+    fs.writeFileSync(path, JSON.stringify(watermarks))
     const restarted = new ConversationRepositoryV2(root)
     expect(restarted.search({ query: 'latest' })).toHaveLength(1)
     expect(json(restarted.projection('c'))).toEqual(json(canonical(root)))
@@ -171,10 +183,10 @@ describe('incremental projection persistence', () => {
 
   it('recovers a failed full checkpoint after the delta window fills', async () => {
     const { root, repository } = fixture()
-    repository.append(Array.from({ length: 64 }, (_, i) => rename(`rename-${i}`)))
+    repository.append(Array.from({ length: 511 }, (_, i) => rename(`rename-${i}`)))
     const actual = await vi.importActual<typeof import('node:fs')>('node:fs')
     vi.mocked(fs.renameSync).mockImplementation((source, destination) => {
-      if (basename(String(destination)) === 'search-index.json') throw new Error('Full checkpoint failed')
+      if (basename(String(destination)) === 'c.json') throw new Error('Full checkpoint failed')
       actual.renameSync(source, destination)
     })
     expect(() => repository.append([rename('checkpoint')])).toThrow('Full checkpoint failed')
@@ -274,7 +286,7 @@ describe('incremental projection persistence', () => {
   }, 15_000)
 
   for (const recovery of ['retry', 'projection', 'list', 'search'] as const) {
-    it.each(['c.delta.json', 'catalog.json', 'projection-watermarks.json'])(`repairs failure publishing %s via ${recovery}`, async target => {
+    it.each(['catalog.json', 'projection-watermarks.json'])(`repairs failure publishing %s via ${recovery}`, async target => {
       const { root, repository } = fixture()
       repository.append([rename('existing-delta')])
       const actual = await vi.importActual<typeof import('node:fs')>('node:fs')

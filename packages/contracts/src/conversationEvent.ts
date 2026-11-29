@@ -25,7 +25,8 @@ export interface ConversationEventPayloadMap {
   'conversation.activated': { previousConversationId?: string }
   'run.started': { objective?: string }
   'run.state_changed': { state: AgentRunState }
-  'run.completed': { outcome: ConversationRunOutcome; error?: string; run?: WorkRun; state?: AgentRunState }
+  // As with execution.updated, run.activities carries only changed entries.
+  'run.completed': { outcome: ConversationRunOutcome; error?: string; run?: WorkRun; removedActivityIds?: string[]; state?: AgentRunState }
   'execution.updated': { update: WorkExecutionUpdate }
   'turn.started': { turn: AgentTurn }
   'turn.completed': { turn: AgentTurn }

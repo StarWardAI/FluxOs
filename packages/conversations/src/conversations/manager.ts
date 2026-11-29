@@ -32,19 +32,20 @@ import { writeConversationRecoveryBundle } from './recoveryExport'
 import { redactComputerAgentEvent, redactComputerConversation } from '../privacy/computerPrivacy'
 import { ConversationInteractionStoreV2 } from './conversationInteractionStoreV2'
 import { ConversationRuntimeRepositoryV2, type CanonicalConversationContext } from './conversationRuntimeRepositoryV2'
-import { redactComputerContextSegments } from '@fluxos/contracts/computerPrivacy'
 import { generatedConversationTitle, normalizeConversationTitleText } from '@fluxos/presentation/conversationTitle'
 
 export type ConversationPersistenceStatusHandler = (error: Error | null) => void
 
 export interface ConversationManagerOptions {
   batchJournalStreaming?: boolean
+  persistAnswerDeltas?: boolean
   conversationsRoot?: string
   now?: () => number
   profileId?: string
   interactionRoot?: string
   conversationV2Root?: string
   workspaceId?: string
+  attachmentRoot?: string
 }
 
 export interface ConversationPersistenceHealth {
@@ -94,6 +95,7 @@ export class ConversationManager {
   private readonly conversationsRoot?: string
   private readonly interactionStore?: ConversationInteractionStoreV2
   private readonly runtimeRepositoryV2?: ConversationRuntimeRepositoryV2
+  private readonly persistAnswerDeltas: boolean
   private conversationCatalogInitialization: Promise<void> | null = null
 
   constructor(
@@ -105,18 +107,39 @@ export class ConversationManager {
     options: ConversationManagerOptions = {},
   ) {
     this.now = options.now ?? Date.now
+    this.persistAnswerDeltas = options.persistAnswerDeltas ?? false
     this.conversationsRoot = options.conversationsRoot
     if (options.profileId && options.interactionRoot) {
       this.interactionStore = new ConversationInteractionStoreV2(options.interactionRoot, options.profileId, this.now)
     }
     if (options.profileId && options.conversationV2Root && options.workspaceId) {
-      this.runtimeRepositoryV2 = new ConversationRuntimeRepositoryV2(
+      const repository = this.runtimeRepositoryV2 = new ConversationRuntimeRepositoryV2(
         options.conversationV2Root,
         options.profileId,
         options.workspaceId,
         this.workspacePath,
         this.now,
+        options.attachmentRoot,
       )
+      const persistContext = (commit: () => void) => {
+        if (this.pendingCanonicalEvent) throw (this.persistenceError ?? new Error('Canonical persistence is pending'))
+        try {
+          commit()
+          this.reportPersistenceSuccess()
+        } catch (error) {
+          this.reportPersistenceFailure(error)
+          throw error
+        }
+      }
+      this.engine.setUserRuntimeContextRecorder((turnId, context) => {
+        persistContext(() => repository.recordUserRuntimeContext(this.currentId, turnId, context))
+      })
+      this.engine.setModelSurfaceSnapshotRecorder((id, update) => {
+        persistContext(() => repository.recordModelSurfaceUpdate(this.currentId, id, update))
+      })
+      this.engine.setContextCompactionRecorder(commit => {
+        persistContext(() => repository.recordCompactionCheckpoint(this.currentId, commit))
+      })
     }
     this.conversationCatalog = new ConversationCatalog(getConversationsDir(this.conversationsRoot))
     this.sessionRegistry = sessionRegistry || new SessionRegistry()
@@ -205,8 +228,7 @@ export class ConversationManager {
       : undefined
     if (persistEvent && this.runtimeRepositoryV2) {
       try {
-        this.runtimeRepositoryV2.appendCanonical(committedEvent,
-          () => this.buildCanonicalContext(event.type === 'context.compaction', committedEvent))
+        this.runtimeRepositoryV2.appendCanonical(committedEvent, () => this.buildCanonicalContext(committedEvent), this.persistAnswerDeltas)
       } catch (error) {
         this.pendingCanonicalEvent = committedEvent
         this.reportPersistenceFailure(error)
@@ -520,8 +542,8 @@ export class ConversationManager {
     return listConversations(undefined, this.conversationsRoot)
   }
 
-  listAsync(): Promise<ConversationMeta[]> {
-    if (this.runtimeRepositoryV2) return Promise.resolve(this.runtimeRepositoryV2.list())
+  listAsync(includeActive = false): Promise<ConversationMeta[]> {
+    if (this.runtimeRepositoryV2) return Promise.resolve(this.runtimeRepositoryV2.list(includeActive))
     return this.listFromCatalogAsync()
   }
 
@@ -664,6 +686,11 @@ export class ConversationManager {
     this.persist()
     this.journalWriter.close()
     this.unsubscribeSessionIdentity()
+    if (this.runtimeRepositoryV2) {
+      this.engine.setUserRuntimeContextRecorder(undefined)
+      this.engine.setModelSurfaceSnapshotRecorder(undefined)
+      this.engine.setContextCompactionRecorder(undefined)
+    }
   }
 
   flushJournal(): void {
@@ -838,7 +865,7 @@ export class ConversationManager {
     }
   }
 
-  private buildCanonicalContext(includeContext = false, pendingEvent?: AnyConversationEvent): CanonicalConversationContext {
+  private buildCanonicalContext(pendingEvent?: AnyConversationEvent): CanonicalConversationContext {
     const session = this.engine.getSession()
     return {
       id: this.currentId,
@@ -850,9 +877,6 @@ export class ConversationManager {
       mode: session.mode,
       model: this.config.model,
       provider: this.config.provider,
-      ...(includeContext ? {
-        contextSegments: redactComputerContextSegments(this.engine.getContextSegments(), this.engine.getFullConversationTurns()),
-      } : {}),
     }
   }
 
@@ -908,7 +932,7 @@ export class ConversationManager {
       emitRunState: false,
       emitRuntimeEvents: false,
     })
-    this.engine.restoreModelSurfaceState?.(conv.modelSurface, conv.activeTurns ?? conv.turns)
+    this.engine.restoreModelSurfaceState?.(conv.modelSurface, conv.modelSurfaceSnapshots, conv.preparedCompactionFilesFor)
     this.engine.setContextSegments(conv.contextSegments ?? [])
     this.engine.setContextReservoir(conv.contextReservoir ?? [])
     this.engine.setContextCompactionState?.(conv.contextCompactionState ?? null)

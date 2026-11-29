@@ -1,8 +1,10 @@
 import type { ToolResult } from '@fluxos/contracts/agentTypes'
 import { toolResultExecutionStatus } from '@fluxos/contracts/toolResultData'
 
+export type QuoteToolOutput = (result: ToolResult) => string | undefined
+
 /** Provider-independent control metadata; output stays a quoted, uninterpreted payload. */
-export function formatToolResultForModel(result: ToolResult): string {
+export function formatToolResultForModel(result: ToolResult, quoteOutput?: QuoteToolOutput): string {
   const data = result.data
   const receipt = data?.kind === 'patch' ? {
     kind: data.kind, status: data.status,
@@ -11,7 +13,9 @@ export function formatToolResultForModel(result: ToolResult): string {
   } : data?.kind === 'tasks' ? {
     kind: data.kind, status: data.status, acknowledgedTasks: data.tasks.length, failures: data.failures.length,
   } : undefined
-  return JSON.stringify({
+  const file = result.retrieval?.operation === 'read_file' && result.retrieval.resources[0]
+  const change = result.changeSummary
+  const metadata = {
     status: toolResultExecutionStatus(result),
     isError: result.isError,
     ...(result.errorKind ? { errorKind: result.errorKind } : {}),
@@ -23,10 +27,16 @@ export function formatToolResultForModel(result: ToolResult): string {
     ...(result.retrieval?.snapshot ? { search: { snapshot: result.retrieval.snapshot, nextCursor: result.retrieval.nextCursor,
       total: result.retrieval.total, totalIsExact: result.retrieval.totalIsExact, truncated: result.retrieval.truncated, incompleteReasons: result.retrieval.incompleteReasons } } : {}),
     ...(result.retrieval?.byteRange ? { byteRange: result.retrieval.byteRange } : {}),
-    ...(data?.kind === 'command' ? { process: data.process, expectedExitCodes: data.expectedExitCodes, ...(data.sessionId ? { sessionId: data.sessionId } : {}) } : {}),
+    ...(file && file.sourceVersion ? { file: { path: file.path, sourceVersion: file.sourceVersion } } : {}),
+    ...(change?.afterVersion ? { fileChange: { path: change.path, beforeVersion: change.beforeVersion, afterVersion: change.afterVersion } } : {}),
+    ...(data?.kind === 'command' ? { process: data.process, expectedExitCodes: data.expectedExitCodes,
+      ...(data.sessionId ? { sessionId: data.sessionId } : {}), ...(data.verification ? { verification: data.verification } : {}) } : {}),
+    ...(data?.kind === 'verification_check' ? { verificationCheck: data } : {}),
     ...(receipt ? { receipt } : {}),
-    output: result.output,
-  })
+  }
+  const quotedOutput = typeof result.output === 'string' ? quoteOutput?.(result) : undefined
+  if (quotedOutput === undefined) return JSON.stringify(Object.assign(metadata, { output: result.output }))
+  return `${JSON.stringify(metadata).slice(0, -1)},"output":${quotedOutput}}`
 }
 
 export const UNAVAILABLE_TOOL_RESULT_TEXT = 'The tool result is unavailable. Inspect current state before deciding whether any work can be retried.'

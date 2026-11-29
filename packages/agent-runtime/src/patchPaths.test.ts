@@ -63,7 +63,7 @@ describe('native patch path identity', () => {
     // it is not a claim that the host volume or another OS was case-sensitive.
     const files = new Map([['A.ts', 'UPPER\n'], ['a.ts', 'lower\n']])
     const virtualExecutor = {
-      resolvePatchPaths: async (paths: string[]) => ({ success: true, data: paths.map(path => ({ path, relativePath: path, identity: path })) }),
+      resolvePatchPaths: async (paths: string[]) => ({ success: true, data: paths.map(path => ({ path, relativePath: path, identity: path, exists: files.has(path) })) }),
       readFile: async (path: string) => files.has(path) ? { success: true, data: files.get(path)! } : { success: false, error: 'File not found' },
       writeFile: async (path: string, content: string) => { files.set(path, content); return { success: true, mutation: 'committed' } },
     } as unknown as ToolExecutor

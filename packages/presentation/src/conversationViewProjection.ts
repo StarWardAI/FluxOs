@@ -1,5 +1,5 @@
 import type { AgentRunState } from '@fluxos/contracts/agentTypes'
-import type { WorkExecutionSnapshot, WorkRun } from '@fluxos/contracts/workExecutionTypes'
+import type { WorkActivity, WorkExecutionSnapshot, WorkRun } from '@fluxos/contracts/workExecutionTypes'
 import type { AnyConversationEvent } from '@fluxos/contracts/conversationEvent'
 import { applyTaskFlowEvent, withTaskFlowDraft, type TaskFlowProjectionState } from './taskFlowProjection'
 
@@ -40,13 +40,19 @@ export function applyConversationViewSnapshot(
   return incoming
 }
 
+function mergeExecutionRun(run: WorkRun, previous: WorkRun | undefined, removedActivityIds: readonly string[] = []): WorkRun {
+  const activities: Record<string, WorkActivity> = { ...previous?.activities, ...run.activities }
+  for (const id of removedActivityIds) delete activities[id]
+  return { ...run, activities }
+}
+
 function completedExecution(execution: WorkExecutionSnapshot, event: Extract<AnyConversationEvent, { type: 'run.completed' }>): WorkExecutionSnapshot {
   const previous = execution.runs.find(run => run.id === event.runId)
   // Old journals lack the run payload. Their timestamp and outcome remain
   // sufficient to settle timing without inventing a successful result.
   const status = event.payload.outcome === 'interrupted' ? 'partial' : event.payload.outcome
   const outcome = status === 'cancelled' ? 'stopped' : status === 'partial' ? 'interrupted' : status
-  const run: WorkRun | undefined = event.payload.run || (previous ? {
+  const run: WorkRun | undefined = event.payload.run ? mergeExecutionRun(event.payload.run, previous, event.payload.removedActivityIds) : previous ? {
     ...previous,
     status,
     phase: status,
@@ -56,7 +62,7 @@ function completedExecution(execution: WorkExecutionSnapshot, event: Extract<Any
     executionSegments: previous.executionSegments?.map(segment => segment.endedAt !== undefined
       ? segment
       : { ...segment, endedAt: event.at, outcome }),
-  } : undefined)
+  } : undefined
   return {
     ...execution,
     currentRunId: execution.currentRunId === event.runId ? null : execution.currentRunId,
@@ -83,9 +89,7 @@ export function applyConversationViewEvent(current: ConversationViewState, event
     for (const run of update.runs) {
       const previous = runs.get(run.id)
       if (run.id !== flow.activeRunId && ['pending', 'running', 'waiting', 'paused'].includes(run.status)) continue
-      const activities = {...previous?.activities, ...run.activities}
-      for (const id of update.removedActivityIds[run.id] ?? []) delete activities[id]
-      runs.set(run.id, {...run, activities})
+      runs.set(run.id, mergeExecutionRun(run, previous, update.removedActivityIds[run.id]))
     }
     next.execution = {schemaVersion: 1, currentRunId: flow.activeRunId || null, runs: [...runs.values()]}
   }

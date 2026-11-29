@@ -269,6 +269,11 @@ export interface ToolCall {
 export interface ChangeSummary {
   path: string
   operation: 'write' | 'edit' | 'delete'
+  /** True when `write_file` created a file that did not exist before the run started. */
+  createdNewFile?: boolean
+  /** Exact UTF-8 versions observed before and published by a targeted edit. */
+  beforeVersion?: string
+  afterVersion?: string
   addedLines?: number
   removedLines?: number
   totalLines?: number

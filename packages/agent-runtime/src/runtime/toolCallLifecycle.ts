@@ -66,7 +66,7 @@ export class ToolCallLifecycle {
         const writing = needsWriteCoordination(currentTool)
         const release = writing ? acquireToolWrite(toolCall, currentTool, this.options.writeScope?.() ?? {}) : undefined
         if (writing && !release) return {
-          toolCallId: toolCall.id, name: toolCall.name, output: 'Write conflict: another invocation owns an overlapping resource in this host process. This call was not dispatched; wait for its settlement and inspect current state before issuing a new call.',
+          toolCallId: toolCall.id, name: toolCall.name, output: 'Write conflict: another invocation or a background command owns an overlapping resource. This call was not dispatched. Confirm the earlier work has ended with read_terminal or stop it if needed, then inspect current state before retrying.',
           isError: true, errorKind: 'environment', recovery: { effects: 'none', retry: 'after_environment' },
         }
         try {

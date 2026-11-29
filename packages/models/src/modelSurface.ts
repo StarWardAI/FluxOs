@@ -1,11 +1,15 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { AgentAttachment, AgentTurn, ToolResult } from '@fluxos/contracts/agentTypes'
 import {
   MODEL_SURFACE_SCHEMA_VERSION,
   type ModelSurfaceDifference,
   type ModelSurfaceReplacementReason,
+  type ModelSurfaceSnapshot,
+  type ModelSurfaceSnapshotAnchor,
   type ModelSurfaceSnapshotEvent,
+  type ModelSurfaceSnapshotPlacement,
   type ModelSurfaceSnapshotSource,
+  type ModelSurfaceSnapshotUpdate,
   type ModelSurfaceState,
 } from '@fluxos/contracts/modelSurfaceTypes'
 
@@ -16,7 +20,7 @@ const DEFAULT_MAX_REQUEST_IMAGE_BYTES = 3 * 1024 * 1024
 const DEFAULT_MAX_REQUEST_IMAGES = 3
 
 function clone<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T
+  return structuredClone(value)
 }
 
 function normalize(value: unknown): unknown {
@@ -68,6 +72,28 @@ function isSnapshotTurn(turn: AgentTurn): boolean {
   return turn.id.startsWith(MODEL_SNAPSHOT_TURN_PREFIX)
 }
 
+function turnAnchor(turn: AgentTurn, assistantId: string | undefined): ModelSurfaceSnapshotAnchor | null {
+  // A restored tool result gets a new turn ID. Its assistant turn remains stable.
+  if (turn.role === 'tool_result') return assistantId ? { turnId: assistantId, afterToolResults: true } : null
+  // Child completion messages are replayed by the separate delivery inbox.
+  if (turn.role === 'system' || turn.metadata?.internalKind === 'subagent_completion') return null
+  return { turnId: turn.id }
+}
+
+export function modelSurfaceSnapshotAnchor(turns: readonly AgentTurn[]): ModelSurfaceSnapshotAnchor | null {
+  for (let index = turns.length - 1; index >= 0; index--) {
+    const turn = turns[index]!
+    const previous = turns[index - 1]
+    const anchor = turnAnchor(turn, previous?.role === 'assistant' ? previous.id : undefined)
+    if (anchor) return anchor
+  }
+  return null
+}
+
+function anchorKey(anchor: ModelSurfaceSnapshotAnchor | null): string {
+  return !anchor ? '' : `${anchor.afterToolResults ? 'result' : 'turn'}:${anchor.turnId}`
+}
+
 function appendOmission(content: string, line: string): string {
   if (content.includes(line)) return content
   return content ? `${content}\n\n${line}` : line
@@ -103,12 +129,19 @@ function attachmentCandidates(turns: readonly AgentTurn[]): Array<{ attachment: 
 
 export class ModelSurface {
   private state: ModelSurfaceState = this.createEmptyState()
+  private snapshotRecorder?: (id: string, update: ModelSurfaceSnapshotUpdate) => void
+  private snapshotAnchor: ModelSurfaceSnapshotAnchor | null = null
+  private snapshotUpdate: ModelSurfaceSnapshotUpdate = { appended: [] }
+  private snapshotCommit?: { id: string; update: ModelSurfaceSnapshotUpdate }
 
   constructor(state?: ModelSurfaceState, fallbackTurns: readonly AgentTurn[] = []) {
     this.restore(state, fallbackTurns)
   }
 
   restore(state: ModelSurfaceState | undefined, fallbackTurns: readonly AgentTurn[] = []): void {
+    this.snapshotAnchor = null
+    this.snapshotUpdate = { appended: [] }
+    this.snapshotCommit = undefined
     const restoredPersistedState = state?.schemaVersion === MODEL_SURFACE_SCHEMA_VERSION && Array.isArray(state.events)
     if (restoredPersistedState) {
       this.state = clone({
@@ -124,8 +157,59 @@ export class ModelSurface {
   }
 
   reset(turns: readonly AgentTurn[] = []): void {
-    this.state = this.createEmptyState()
-    this.syncTurns(turns, 'restore')
+    this.restore(undefined, turns)
+  }
+
+  setSnapshotRecorder(recorder: ((id: string, update: ModelSurfaceSnapshotUpdate) => void) | undefined): void {
+    this.snapshotRecorder = recorder
+  }
+
+  flushSnapshots(): void {
+    if (!this.snapshotRecorder) return
+    if (this.snapshotCommit) {
+      this.snapshotRecorder(this.snapshotCommit.id, this.snapshotCommit.update)
+      this.snapshotCommit = undefined
+    }
+    if (this.snapshotUpdate.relocate === undefined && this.snapshotUpdate.appended.length === 0
+      && this.snapshotUpdate.preparedCompactionFilesFor === undefined) return
+    this.snapshotCommit = { id: randomUUID(), update: this.snapshotUpdate }
+    this.snapshotUpdate = { appended: [] }
+    this.snapshotRecorder(this.snapshotCommit.id, this.snapshotCommit.update)
+    this.snapshotCommit = undefined
+  }
+
+  hasPreparedCompactionFiles(compactionId: string): boolean {
+    return this.state.preparedCompactionFilesFor === compactionId
+  }
+
+  markCompactionFilesPrepared(compactionId: string): void {
+    this.state.preparedCompactionFilesFor = compactionId
+    if (this.snapshotRecorder) this.snapshotUpdate.preparedCompactionFilesFor = compactionId
+  }
+
+  restoreSnapshots(placements: readonly ModelSurfaceSnapshotPlacement[], turns: readonly AgentTurn[], preparedCompactionFilesFor?: string): void {
+    this.reset()
+    this.state.preparedCompactionFilesFor = preparedCompactionFilesFor
+    const byAnchor = new Map<string, ModelSurfaceSnapshot[]>()
+    for (const placement of placements) {
+      const key = anchorKey(placement.after)
+      const snapshots = byAnchor.get(key) ?? []
+      snapshots.push(placement.snapshot)
+      byAnchor.set(key, snapshots)
+    }
+    const replay = (anchor: ModelSurfaceSnapshotAnchor | null) => {
+      const key = anchorKey(anchor)
+      for (const snapshot of byAnchor.get(key) ?? []) this.addSnapshot(snapshot)
+      byAnchor.delete(key)
+    }
+    replay(null)
+    for (let index = 0; index < turns.length; index++) {
+      const turn = turns[index]!
+      this.appendSourceTurn(turn)
+      const previous = turns[index - 1]
+      replay(turnAnchor(turn, previous?.role === 'assistant' ? previous.id : undefined))
+    }
+    this.snapshotAnchor = modelSurfaceSnapshotAnchor(turns)
   }
 
   getState(): ModelSurfaceState {
@@ -160,6 +244,7 @@ export class ModelSurface {
   }
 
   syncTurns(turns: readonly AgentTurn[], reason: ModelSurfaceReplacementReason = 'turn_divergence'): boolean {
+    this.snapshotAnchor = modelSurfaceSnapshotAnchor(turns)
     const currentFingerprints = this.state.sourceTurnFingerprints
     const currentLength = currentFingerprints.length
     const shared = Math.min(currentFingerprints.length, turns.length)
@@ -174,51 +259,63 @@ export class ModelSurface {
       return true
     }
     for (let index = currentFingerprints.length; index < turns.length; index += 1) {
-      const turn = clone(turns[index]!)
-      const fingerprint = turnFingerprint(turn)
-      this.state.events.push({
-        kind: 'turn',
-        sequence: this.nextSequence(),
-        fingerprint,
-        turn,
-      })
-      this.state.sourceTurnIds.push(turn.id)
-      this.state.sourceTurnFingerprints.push(fingerprint)
+      this.appendSourceTurn(turns[index]!)
     }
     return turns.length > currentLength
+  }
+
+  private appendSourceTurn(source: AgentTurn): void {
+    const turn = clone(source)
+    const fingerprint = turnFingerprint(turn)
+    this.state.events.push({ kind: 'turn', sequence: this.nextSequence(), fingerprint, turn })
+    this.state.sourceTurnIds.push(turn.id)
+    this.state.sourceTurnFingerprints.push(fingerprint)
   }
 
   appendSnapshot(source: ModelSurfaceSnapshotSource, content: string | null | undefined, createdAt = Date.now()): boolean {
     const normalizedContent = content?.trim() ?? ''
     const cleared = normalizedContent.length === 0
     const fingerprint = modelSurfaceFingerprint({ source, content: normalizedContent, cleared })
-    const previous = this.state.snapshotHeads[source]
+    const previous = Object.hasOwn(this.state.snapshotHeads, source) ? this.state.snapshotHeads[source] : undefined
     if (previous?.fingerprint === fingerprint) return false
     if (!previous && cleared) return false
 
-    const revision = (previous?.revision ?? 0) + 1
-    this.state.events.push({
-      kind: 'snapshot',
-      sequence: this.nextSequence(),
-      source,
-      revision,
-      fingerprint,
-      content: normalizedContent,
-      cleared,
-      createdAt,
-    })
-    this.state.snapshotHeads[source] = { fingerprint, revision, cleared }
+    const snapshot = { source, revision: (previous?.revision ?? 0) + 1, content: normalizedContent, createdAt }
+    this.addSnapshot(snapshot, fingerprint)
+    if (this.snapshotRecorder) this.snapshotUpdate.appended.push({ after: this.snapshotAnchor, snapshot })
     return true
   }
 
+  private addSnapshot(snapshot: ModelSurfaceSnapshot, fingerprint = modelSurfaceFingerprint({
+    source: snapshot.source, content: snapshot.content, cleared: snapshot.content.length === 0,
+  })): void {
+    const cleared = snapshot.content.length === 0
+    this.state.events.push({
+      ...snapshot,
+      kind: 'snapshot',
+      sequence: this.nextSequence(),
+      fingerprint,
+      cleared,
+    })
+    Object.defineProperty(this.state.snapshotHeads, snapshot.source, {
+      value: { fingerprint, revision: snapshot.revision, cleared }, writable: true, enumerable: true, configurable: true,
+    })
+  }
+
   replaceConversationTurns(turns: readonly AgentTurn[], reason: ModelSurfaceReplacementReason): void {
+    this.snapshotAnchor = modelSurfaceSnapshotAnchor(turns)
     this.state.sourceTurnIds = turns.map(turn => turn.id)
     this.state.sourceTurnFingerprints = turns.map(turnFingerprint)
     const snapshots = this.projectTurns().filter(isSnapshotTurn)
+    // V2 applies compaction relocation with the durable compacted-window event.
+    if (this.snapshotRecorder && snapshots.length && reason !== 'context_compaction') {
+      this.snapshotUpdate.relocate = this.snapshotAnchor
+      for (const placement of this.snapshotUpdate.appended) placement.after = this.snapshotAnchor
+    }
     this.replaceProjectedTurns([...clone(turns), ...snapshots], reason)
   }
 
-  replaceProjectedTurns(turns: readonly AgentTurn[], reason: ModelSurfaceReplacementReason): void {
+  private replaceProjectedTurns(turns: readonly AgentTurn[], reason: ModelSurfaceReplacementReason): void {
     const previous = this.projectTurns()
     const next = clone([...turns])
     this.state.generation += 1

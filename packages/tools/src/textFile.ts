@@ -1,4 +1,4 @@
-import { open } from 'node:fs/promises'
+import { open, stat } from 'node:fs/promises'
 
 export const UNSUPPORTED_TEXT_FILE = 'Binary documents are not supported by text reading. Use a format-aware document parser; this result does not extract PDF/Office content or OCR.'
 
@@ -23,6 +23,32 @@ export function decodeText(bytes: Uint8Array): string {
   assertTextBytes(bytes)
   try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes) }
   catch { throw new Error('File is not valid UTF-8 text. Use an explicit encoding-aware parser; no lossy text was returned.') }
+}
+
+/** Capture a small editable file without extending a ranged read to unbounded input. */
+export async function readBoundedTextSnapshot(resolvePath: () => string, maxBytes: number): Promise<string | undefined> {
+  const path = resolvePath()
+  if (!(await stat(path)).isFile()) throw new Error('Path is not a file')
+  const file = await open(path, 'r')
+  try {
+    const before = await file.stat({ bigint: true })
+    if (!before.isFile()) throw new Error('Path is not a file')
+    if (before.size > BigInt(maxBytes)) return undefined
+    const bytes = Buffer.alloc(Number(before.size) + 1)
+    let length = 0
+    while (length < bytes.length) {
+      const { bytesRead } = await file.read(bytes, length, bytes.length - length, length)
+      if (!bytesRead) break
+      length += bytesRead
+    }
+    const currentPath = resolvePath()
+    const current = await stat(currentPath, { bigint: true })
+    if (path !== currentPath || length !== Number(before.size) || before.dev !== current.dev || before.ino !== current.ino
+      || before.size !== current.size || before.mtimeNs !== current.mtimeNs || before.ctimeNs !== current.ctimeNs) {
+      throw new Error('Source changed while reading; read the file again.')
+    }
+    return decodeText(bytes.subarray(0, length))
+  } finally { await file.close() }
 }
 
 export async function* decodeTextStream(chunks: AsyncIterable<Uint8Array>): AsyncIterable<string> {

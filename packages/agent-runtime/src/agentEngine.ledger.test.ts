@@ -14,7 +14,7 @@ it('returns current file and search facts after compaction removes the original 
   const engine = new AgentEngine({ mode: 'vibe', approvalPolicy: 'full', workspacePath: workspace, gitEnabled: false }, executor, state)
   const internals = engine as unknown as {
     session: { turns: AgentTurn[]; modelSurface: unknown }
-    preservedFiles: Array<{ path: string }>
+    contextCoordinator: { pendingCompactionFiles?: { files: Array<{ path: string }> } }
     executeSingleTool(call: ToolCall): Promise<ToolResult>
     collectContinuationWorkspaceSnapshot(): Promise<{ workspacePath: string }>
     generateContinuationSummary(): Promise<{ text: string; source: string }>
@@ -41,8 +41,9 @@ it('returns current file and search facts after compaction removes the original 
     vi.spyOn(internals, 'generateContinuationSummary').mockResolvedValue({ text: 'Continue inspection.', source: 'deterministic' })
     await engine.compactContext()
     expect(internals.session.turns.some(turn => turn.id === 'result-0')).toBe(false)
-    expect(internals.preservedFiles).toHaveLength(5)
-    expect(internals.preservedFiles.some(file => file.path === 'file-0.txt')).toBe(false)
+    const preserved = internals.contextCoordinator.pendingCompactionFiles?.files
+    expect(preserved).toHaveLength(5)
+    expect(preserved?.some(file => file.path === 'file-0.txt')).toBe(false)
     expect(JSON.stringify(internals.session.modelSurface)).not.toContain('UNIQUE_FACT_7319')
     expect((await internals.executeSingleTool({ id: 'new-read', name: 'read_file', arguments: { path: 'file-0.txt' } })).output).toContain('UNIQUE_FACT_7319')
 

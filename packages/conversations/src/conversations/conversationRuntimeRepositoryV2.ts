@@ -1,22 +1,31 @@
 import { isTokenUsage } from '@fluxos/contracts/modelUsage'
 import type { ModelRequestRecord } from '@fluxos/contracts/agentTypes'
 import type { AgentTurn, ToolCall, ToolResult } from '@fluxos/contracts/agentTypes'
+import type { ModelSurfaceSnapshotAnchor, ModelSurfaceSnapshotUpdate } from '@fluxos/contracts/modelSurfaceTypes'
+import type { ContextCompactionCommit } from '@fluxos/contracts/stateTypes'
 import { copyToolResultDetails, toolResultCallStatus, toolResultExecutionStatus } from '@fluxos/contracts/toolResultData'
 import { ConversationRepositoryV2 } from './conversationRepositoryV2'
+import { conversationUserMessage, restoreConversationAttachments } from './conversationAttachments'
+import { contextCheckpoint, contextCheckpointEventId, restoreContextCheckpoints } from './conversationContextCheckpoint'
 import { planConversationRuntimeEvents } from './conversationRuntimeEvents'
 import { portablePathRefsForToolValue } from './conversationRuntimeEvents'
 import { conversationToolCallId, conversationV2IdFactory } from './conversationV2Ids'
+import { CONVERSATION_TURN_METADATA_FIELDS } from './conversationV2Types'
 import type { AnyAppendConversationEventV2Input, ConversationItemV2, ConversationRunV2, ConversationTranscriptProjectionV2, ConversationTurnV2, ConversationV2ItemStatus, ConversationV2RunStatus } from './conversationV2Types'
 import type { ConversationMeta, PersistedConversation } from './types'
 import type { AnyConversationEvent } from '@fluxos/contracts/conversationEvent'
 import type { WorkActivity, WorkExecutionSnapshot, WorkRun, WorkRunStatus, WorkStep, WorkStepStatus } from '@fluxos/contracts/workExecutionTypes'
 
 export type CanonicalConversationContext = Pick<PersistedConversation,
-  'id' | 'title' | 'titleSource' | 'createdAt' | 'updatedAt' | 'mode' | 'provider' | 'model' | 'contextSegments'>
+  'id' | 'title' | 'titleSource' | 'createdAt' | 'updatedAt' | 'mode' | 'provider' | 'model'>
 
-// These are live presentation events. V2 persists their committed content instead.
+function portableSnapshotAnchor(conversationId: string, anchor: ModelSurfaceSnapshotAnchor | null): ModelSurfaceSnapshotAnchor | null {
+  return anchor && { ...anchor, turnId: conversationV2IdFactory(conversationId).normalize('turn', anchor.turnId) }
+}
+
+// These live presentation events are separate from committed conversation content.
 const TRANSIENT_CANONICAL_EVENTS = new Set<AnyConversationEvent['type']>([
-  'stream.started', 'stream.delta', 'stream.ended', 'tool.delta', 'usage.updated',
+  'stream.started', 'stream.ended', 'tool.delta', 'usage.updated',
   'step.started', 'step.completed', 'notification.acknowledged',
 ])
 
@@ -27,7 +36,7 @@ function canonicalEventId(event: AnyConversationEvent, suffix: string = event.ty
 function runStatus(phase: Extract<AnyConversationEvent, { type: 'run.state_changed' }>['payload']['state']['phase']): ConversationV2RunStatus {
   if (phase === 'completed') return 'completed'
   if (phase === 'recoverable_error') return 'failed'
-  if (phase === 'aborting') return 'cancelled'
+  if (phase === 'aborting') return 'stopping'
   if (phase === 'awaiting_approval' || phase === 'awaiting_input' || phase === 'paused') return 'waiting'
   if (phase === 'idle') return 'pending'
   return 'running'
@@ -127,8 +136,9 @@ function semanticToolItem(
   return null
 }
 
-function turnFromProjection(turn: ConversationTurnV2, items: ConversationItemV2[]): AgentTurn {
-  const message = items.find(item => item.kind === (turn.role === 'assistant' ? 'assistant_message' : 'user_message'))
+function turnFromProjection(turn: ConversationTurnV2, items: ConversationItemV2[], attachmentRoot?: string): AgentTurn {
+  const message = items.find(item => item.status !== 'redacted'
+    && item.kind === (turn.role === 'assistant' ? 'assistant_message' : 'user_message'))
   const reasoning = items.find(item => item.kind === 'reasoning')
   const thinking = reasoning?.kind === 'reasoning' && reasoning.payload.text ? {
     content: reasoning.payload.text,
@@ -148,6 +158,9 @@ function turnFromProjection(turn: ConversationTurnV2, items: ConversationItemV2[
     return { toolCallId: payload.toolCallId, name: payload.toolName, output: payload.output, isError: payload.isError, ...copyToolResultDetails(payload) } satisfies ToolResult
   })
   const content = message && (message.kind === 'assistant_message' || message.kind === 'user_message') ? message.payload.text : ''
+  const attachments = message?.kind === 'user_message'
+    ? restoreConversationAttachments(message.payload.attachments, attachmentRoot)
+    : []
   return {
     id: turn.id,
     role: turn.role === 'system' && toolResults.length > 0 ? 'tool_result' : turn.role,
@@ -155,8 +168,9 @@ function turnFromProjection(turn: ConversationTurnV2, items: ConversationItemV2[
     timestamp: turn.createdAt,
     ...(toolCalls.length ? { toolCalls } : {}),
     ...(toolResults.length ? { toolResults } : {}),
-    ...((turn.status === 'interrupted' || turn.runId || turn.metadata || thinking) ? { metadata: {
+    ...((turn.status === 'interrupted' || turn.runId || turn.metadata || thinking || attachments.length) ? { metadata: {
       ...structuredClone(turn.metadata),
+      ...(attachments.length ? { attachments } : {}),
       ...(thinking ? { thinking } : {}),
       ...(turn.status === 'interrupted' ? { interrupted: true } : {}),
       ...(turn.runId ? { workRunId: turn.runId } : {}),
@@ -165,6 +179,7 @@ function turnFromProjection(turn: ConversationTurnV2, items: ConversationItemV2[
 }
 
 function restoredRunStatus(status: ConversationV2RunStatus): WorkRunStatus {
+  if (status === 'stopping') return 'running'
   return status === 'interrupted' ? 'partial' : status
 }
 
@@ -283,7 +298,7 @@ function workExecutionFromProjectionV2(projection: ConversationTranscriptProject
       responseMode: run.responseMode,
       executionSegments: run.executionSegments?.map(segment => ({ ...segment })),
       status,
-      phase: status,
+      phase: run.status === 'stopping' ? 'aborting' : status,
       rootStepIds: Object.keys(steps),
       steps,
       activities,
@@ -386,6 +401,7 @@ function canonicalEventsFromProjectionV2(projection: ConversationTranscriptProje
 
   for (const turn of projection.turns) {
     const restoredTurn = structuredClone(turnsById.get(turn.id)!)
+    if (restoredTurn.metadata) delete restoredTurn.metadata.runtimeContext
     add({
       order: timelineOrder('turn.started', { turnId: turn.id }),
       at: turn.createdAt,
@@ -486,6 +502,7 @@ function canonicalEventsFromProjectionV2(projection: ConversationTranscriptProje
 export function persistedConversationFromProjectionV2(
   projection: ConversationTranscriptProjectionV2,
   workspacePath: string,
+  attachmentRoot?: string,
 ): PersistedConversation | null {
   const conversation = projection.conversation
   if (!conversation || conversation.status === 'archived') return null
@@ -496,7 +513,7 @@ export function persistedConversationFromProjectionV2(
     items.push(item)
     itemsByTurn.set(item.turnId, items)
   }
-  const turns = projection.turns.map(turn => turnFromProjection(turn, itemsByTurn.get(turn.id) ?? []))
+  const turns = projection.turns.map(turn => turnFromProjection(turn, itemsByTurn.get(turn.id) ?? [], attachmentRoot))
   return {
     id: conversation.id,
     title: conversation.title,
@@ -509,6 +526,9 @@ export function persistedConversationFromProjectionV2(
     provider: conversation.provider,
     turnCount: turns.length,
     turns,
+    ...restoreContextCheckpoints(turns, projection.items),
+    modelSurfaceSnapshots: projection.modelSurfaceSnapshots,
+    preparedCompactionFilesFor: projection.preparedCompactionFilesFor,
     ...(projection.modelRequests ? { modelRequests: projection.modelRequests.map(record => structuredClone(record.status === 'running' ? { ...record, status: 'interrupted' as const, usageFinal: false } : record)) } : {}),
     canonicalEvents: canonicalEventsFromProjectionV2(projection, new Map(turns.map(turn => [turn.id, turn]))),
     workExecution: workExecutionFromProjectionV2(projection),
@@ -529,6 +549,7 @@ export class ConversationRuntimeRepositoryV2 {
     private readonly workspaceId: string,
     private readonly workspacePath: string,
     private readonly now: () => number = Date.now,
+    private readonly attachmentRoot?: string,
   ) {
     this.repository = new ConversationRepositoryV2(root, now)
   }
@@ -540,6 +561,7 @@ export class ConversationRuntimeRepositoryV2 {
     const existing = previousProjection.conversation
     const plan = planConversationRuntimeEvents(this.profileId, conversation, {
       workspaceId: this.workspaceId,
+      attachmentRoot: this.attachmentRoot,
       source: 'runtime',
       provenance: 'live',
     })
@@ -636,13 +658,111 @@ export class ConversationRuntimeRepositoryV2 {
     this.synchronizeMetadata(conversation)
   }
 
-  appendCanonical(event: AnyConversationEvent, context: CanonicalConversationContext | (() => CanonicalConversationContext)): void {
+  appendCanonical(event: AnyConversationEvent, context: CanonicalConversationContext | (() => CanonicalConversationContext), persistAnswerDeltas = false): void {
+    if (event.type === 'stream.delta') {
+      if (persistAnswerDeltas && event.payload.channel === 'answer' && event.turnId && event.payload.text) {
+        this.appendAnswerDelta(event, event.turnId)
+      }
+      return
+    }
     if (TRANSIENT_CANONICAL_EVENTS.has(event.type)
-      || event.type === 'runtime.event' && ['active:task', 'task:system', 'task:update'].includes(event.payload.kind)) return
+      || event.type === 'context.compaction' && event.payload.state.phase === 'completed'
+      || event.type === 'runtime.event' && ['active:task', 'task:system', 'task:update', 'context:segment_created'].includes(event.payload.kind)) return
     const conversation = typeof context === 'function' ? context() : context
     const inputs = this.repository.selectProjection(conversation.id,
       projection => this.planCanonical(event, conversation, projection))
     if (inputs.length) this.repository.append(inputs)
+  }
+
+  private appendAnswerDelta(event: Extract<AnyConversationEvent, { type: 'stream.delta' }>, sourceTurnId: string): void {
+    const { conversationId, at } = event
+    const ids = conversationV2IdFactory(conversationId)
+    const turnId = ids.normalize('turn', sourceTurnId)
+    const itemId = ids.scoped('message', sourceTurnId)
+    const runId = event.runId ? ids.normalize('run', event.runId) : undefined
+    const common = { conversationId, at, turnId, runId, itemId, profileId: this.profileId, workspaceId: this.workspaceId,
+      source: 'agent' as const, provenance: event.provenance, eventId: canonicalEventId(event) }
+    const inputs = this.repository.selectProjection(conversationId, (projection): AnyAppendConversationEventV2Input[] => {
+      if (projection.conversation?.workspaceId !== this.workspaceId) throw new Error(`No active conversation for streamed answer: ${conversationId}`)
+      const turn = projection.turns.find(candidate => candidate.id === turnId)
+      if (turn && (turn.role !== 'assistant' || turn.status !== 'started')) return []
+      const item = projection.items.find(candidate => candidate.id === itemId)
+      // Use the same event ID on the create and append paths. An ambiguous
+      // retry of the first chunk must not append that chunk a second time.
+      if (item) return [{ ...common, type: 'item.text_appended', payload: { text: event.payload.text } }]
+      const started: AnyAppendConversationEventV2Input[] = turn ? [] : [{
+        ...common, eventId: canonicalEventId(event, 'started'), type: 'turn.started', payload: { turn: {
+          id: turnId, conversationId, runId, role: 'assistant', status: 'started', createdAt: at,
+        } },
+      }]
+      return [...started, { ...common, type: 'item.created', payload: { item: {
+        schemaVersion: 1, id: itemId, conversationId, runId, turnId, kind: 'assistant_message',
+        status: 'running', createdAt: at, updatedAt: at, payload: { text: event.payload.text },
+      } } }]
+    })
+    if (inputs.length) this.repository.append(inputs)
+  }
+
+  recordUserRuntimeContext(conversationId: string, sourceTurnId: string, runtimeContext: string): void {
+    const turnId = conversationV2IdFactory(conversationId).normalize('turn', sourceTurnId)
+    const turn = this.repository.selectProjection(conversationId, projection => {
+      if (projection.conversation?.workspaceId !== this.workspaceId
+        || projection.conversation.profileId !== this.profileId || projection.conversation.status === 'archived') return undefined
+      return projection.turns.find(candidate => candidate.id === turnId)
+    })
+    if (turn?.role !== 'user') throw new Error(`Cannot record runtime context for missing user turn ${turnId}`)
+    if (turn.metadata?.runtimeContext === runtimeContext) return
+    this.repository.append([{
+      profileId: this.profileId, conversationId, workspaceId: this.workspaceId,
+      runId: turn.runId, turnId, source: 'runtime', provenance: 'live',
+      type: 'turn.context_updated', payload: { runtimeContext },
+    }])
+  }
+
+  recordModelSurfaceUpdate(conversationId: string, id: string, update: ModelSurfaceSnapshotUpdate): void {
+    const current = this.repository.selectProjection(conversationId, projection => projection.conversation)
+    if (current?.workspaceId !== this.workspaceId || current.profileId !== this.profileId || current.status === 'archived') {
+      throw new Error(`Cannot record model surface for conversation ${conversationId}`)
+    }
+    this.repository.append([{
+      eventId: id, profileId: this.profileId, conversationId, workspaceId: this.workspaceId, source: 'runtime', provenance: 'live',
+      type: 'model.surface_updated',
+      payload: {
+        ...(update.relocate === undefined ? {} : { relocate: portableSnapshotAnchor(conversationId, update.relocate) }),
+        appended: update.appended.map(placement => ({ ...placement, after: portableSnapshotAnchor(conversationId, placement.after) })),
+        ...(update.preparedCompactionFilesFor ? {
+          preparedCompactionFilesFor: conversationV2IdFactory(conversationId).normalize('compaction', update.preparedCompactionFilesFor),
+        } : {}),
+      },
+    }])
+  }
+
+  recordCompactionCheckpoint(conversationId: string, commit: ContextCompactionCommit): void {
+    const current = this.repository.selectProjection(conversationId, projection => projection.conversation)
+    if (current?.workspaceId !== this.workspaceId || current.profileId !== this.profileId || current.status === 'archived') {
+      throw new Error(`Cannot record compaction for conversation ${conversationId}`)
+    }
+    const { state, segment, snapshotAnchor, runId } = commit
+    const checkpoint = contextCheckpoint(state, [segment])
+    if (!checkpoint) throw new Error('Compaction completion requires a valid context checkpoint')
+    const ids = conversationV2IdFactory(conversationId)
+    let journalCommitted = false
+    try {
+      this.repository.append([{
+        eventId: contextCheckpointEventId(conversationId, state.id),
+        profileId: this.profileId, conversationId, workspaceId: this.workspaceId,
+        runId: runId ? ids.normalize('run', runId) : undefined,
+        source: 'runtime', provenance: 'live', at: state.updatedAt, type: 'context.compaction_committed',
+        payload: {
+          compactionId: checkpoint.state.id, itemId: ids.scoped('compaction', state.id),
+          model: segment.isModelGenerated ? current.model : undefined,
+          checkpoint, snapshotAnchor: portableSnapshotAnchor(conversationId, snapshotAnchor),
+        },
+      }], () => { journalCommitted = true })
+    } catch (error) {
+      // A failure while updating derived metadata cannot undo the synced fact.
+      if (!journalCommitted) throw error
+    }
   }
 
   private planCanonical(event: AnyConversationEvent, conversation: CanonicalConversationContext, projection: ConversationTranscriptProjectionV2): AnyAppendConversationEventV2Input[] {
@@ -730,7 +850,7 @@ export class ConversationRuntimeRepositoryV2 {
         const runId = portableId('run', sourceRunId)
         if (event.type === 'execution.updated' && event.runId && sourceRunId !== event.runId
           && projection.runs.some(run => run.id === runId)) continue
-        const status = terminalRunStatus(workRun.status)
+        const status = workRun.phase === 'aborting' ? 'stopping' : terminalRunStatus(workRun.status)
         const timing = {
           responseMode: workRun.responseMode as WorkRun['responseMode'],
           executionSegments: workRun.executionSegments as WorkRun['executionSegments'],
@@ -844,7 +964,7 @@ export class ConversationRuntimeRepositoryV2 {
         const turnId = portableId('turn', turn.id)
         inputs.push({ ...common, eventId: canonicalEventId(event), turnId, type: 'turn.started', payload: { turn: { id: turnId, conversationId: conversation.id, runId: common.runId, role: turn.role === 'tool_result' ? 'system' : turn.role, status: 'started', createdAt: turn.timestamp } } })
         if (turn.role === 'user') {
-          const item: ConversationItemV2 = { schemaVersion: 1, id: scopedId('message', turn.id), conversationId: conversation.id, runId: common.runId, turnId, kind: 'user_message', status: itemStatus(turn.metadata?.interrupted), createdAt: turn.timestamp, updatedAt: turn.timestamp, payload: { text: turn.content, attachmentIds: turn.metadata?.attachments?.map(attachment => portableId('attachment', attachment.id)) ?? [] } }
+          const item: ConversationItemV2 = { schemaVersion: 1, id: scopedId('message', turn.id), conversationId: conversation.id, runId: common.runId, turnId, kind: 'user_message', status: itemStatus(turn.metadata?.interrupted), createdAt: turn.timestamp, updatedAt: turn.timestamp, payload: conversationUserMessage(turn, this.attachmentRoot) }
           inputs.push({ ...common, eventId: canonicalEventId(event, 'message'), turnId, itemId: item.id, type: 'item.created', payload: { item } })
         }
         break
@@ -862,12 +982,13 @@ export class ConversationRuntimeRepositoryV2 {
         if (!projection.turns.some(candidate => candidate.id === turnId)) {
           inputs.push({ ...common, eventId: canonicalEventId(event, 'started'), turnId, type: 'turn.started', payload: { turn: { id: turnId, conversationId: conversation.id, runId: common.runId, role: turn.role === 'tool_result' ? 'system' : turn.role, status: 'started', createdAt: turn.timestamp } } })
         }
-        if (turn.role === 'assistant' && turn.content) {
+        if (turn.role === 'assistant' && (turn.content || projection.items.some(item => item.turnId === turnId && item.kind === 'assistant_message' && item.status === 'running'))) {
           const item: ConversationItemV2 = { schemaVersion: 1, id: scopedId('message', turn.id), conversationId: conversation.id, runId: common.runId, turnId, kind: 'assistant_message', status: itemStatus(turn.metadata?.interrupted), createdAt: turn.timestamp, updatedAt: turn.timestamp, payload: { text: turn.content } }
           inputs.push({ ...common, eventId: canonicalEventId(event, 'message'), turnId, itemId: item.id, type: 'item.created', payload: { item } })
         }
-        const metadata = turn.metadata ? Object.fromEntries(Object.entries(turn.metadata)
-          .filter(([key]) => ['tokens', 'model', 'duration', 'modelRequestId', 'modelAttemptId', 'internal', 'internalKind', 'rawReasoningPayload', 'reasoningEnabled', 'reasoningEffort'].includes(key))) : undefined
+        const metadata = turn.metadata ? Object.fromEntries(CONVERSATION_TURN_METADATA_FIELDS
+          .filter(key => key !== 'runtimeContext' && turn.metadata?.[key] !== undefined)
+          .map(key => [key, turn.metadata?.[key]])) : undefined
         inputs.push({ ...common, eventId: canonicalEventId(event), turnId, type: 'turn.completed', payload: {
           completedAt: event.at, interrupted: turn.metadata?.interrupted, ...(metadata ? { metadata } : {}),
         } })
@@ -971,13 +1092,6 @@ export class ConversationRuntimeRepositoryV2 {
         const sourceItemIds = [state.startMessageId, state.endMessageId].filter((id): id is string => Boolean(id))
         const compactionId = portableId('compaction', state.id)
         if (state.phase === 'started') inputs.push({ ...common, eventId: canonicalEventId(event), type: 'context.compaction_started', payload: { compactionId, sourceItemIds } })
-        else if (state.phase === 'completed') {
-          const segment = conversation.contextSegments?.find(candidate => (
-            (!state.startMessageId || candidate.startMessageId === state.startMessageId)
-            && (!state.endMessageId || candidate.endMessageId === state.endMessageId)
-          ))
-          inputs.push({ ...common, eventId: canonicalEventId(event), type: 'context.compaction_committed', payload: { compactionId, itemId: scopedId('compaction', state.id), summary: segment?.summary, model: segment?.isModelGenerated ? conversation.model : undefined } })
-        }
         else if (state.phase === 'failed' || state.phase === 'interrupted') inputs.push({ ...common, eventId: canonicalEventId(event), type: 'context.compaction_failed', payload: { compactionId, error: state.error ?? state.detail ?? state.phase } })
         break
       }
@@ -1018,27 +1132,6 @@ export class ConversationRuntimeRepositoryV2 {
             const detail = stringValue(progress.summary) ?? stringValue(progress.text) ?? stringValue(progress.type)
             if (detail) upsertItem({ ...previous, updatedAt: event.at, payload: { ...previous.payload, result: detail } }, 'subagent-progress')
           }
-        } else if (kind === 'context:segment_created' && payload) {
-          const segment = record(payload.segment)
-          if (segment) {
-            const id = scopedId('compaction-segment', `${String(segment.startMessageId)}-${String(segment.endMessageId)}`)
-            const item: ConversationItemV2 = {
-              schemaVersion: 1,
-              id,
-              conversationId: conversation.id,
-              runId: common.runId,
-              kind: 'context_compaction',
-              status: 'completed',
-              createdAt: numberValue(segment.createdAt) ?? event.at,
-              updatedAt: event.at,
-              payload: {
-                sourceItemIds: [stringValue(segment.startMessageId), stringValue(segment.endMessageId)].filter((value): value is string => Boolean(value)),
-                summary: stringValue(segment.summary),
-                model: segment.isModelGenerated === true ? conversation.model : undefined,
-              },
-            }
-            upsertItem(item, 'context-segment')
-          }
         } else if (kind === 'work:execution' && payload) {
           projectExecution(record(payload.snapshot))
         } else if ((kind === 'runtime-task:created' || kind === 'runtime-task:updated' || kind === 'runtime-task:finished') && payload) {
@@ -1064,11 +1157,11 @@ export class ConversationRuntimeRepositoryV2 {
     const projection = this.repository.projection(conversationId)
     const conversation = projection.conversation
     if (!conversation || conversation.status === 'archived' || conversation.workspaceId !== this.workspaceId) return null
-    return persistedConversationFromProjectionV2(projection, this.workspacePath)
+    return persistedConversationFromProjectionV2(projection, this.workspacePath, this.attachmentRoot)
   }
 
-  list(): ConversationMeta[] {
-    return this.repository.list({ workspaceId: this.workspaceId, status: 'idle', limit: 200 }).conversations.map(conversation => ({
+  list(includeActive = false): ConversationMeta[] {
+    return this.repository.list({ workspaceId: this.workspaceId, status: includeActive ? ['idle', 'active'] : 'idle', limit: 200 }).conversations.map(conversation => ({
       id: conversation.id,
       title: conversation.title,
       titleSource: conversation.titleSource,

@@ -285,6 +285,7 @@ export function toResponsesInput(messages: Array<Record<string, unknown>>, custo
             continue
           }
         }
+        customCallIds.delete(callId)
         input.push({
           type: 'function_call',
           call_id: callId,

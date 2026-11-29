@@ -8,6 +8,7 @@ import type { ModelSurfaceState } from '@fluxos/contracts/modelSurfaceTypes'
 export interface PreservedContextFile {
   path: string
   content: string
+  sourceVersion?: string
 }
 
 export type ContextCompactionEventType =
@@ -48,7 +49,7 @@ interface PreparedModelSurface {
 
 export class AgentContextCoordinator {
   readonly manager = new ContextManager()
-  private preservedContextFiles: PreservedContextFile[] = []
+  pendingCompactionFiles?: { compactionId: string; files: PreservedContextFile[] }
   private preparedTurnCount = 0
   private forceCompactionBeforeNextCall = false
   private contextLimitRetry = false
@@ -90,7 +91,7 @@ export class AgentContextCoordinator {
     this.stateProvider.setContextReservoir(entries)
   }
 
-  collectPreservedFiles(turns: AgentTurn[]): PreservedContextFile[] {
+  collectPreservedFiles(turns: readonly AgentTurn[]): PreservedContextFile[] {
     const pathByToolCallId = new Map<string, string>()
     for (const turn of turns) {
       if (turn.role !== 'assistant' || !turn.toolCalls) continue
@@ -106,17 +107,20 @@ export class AgentContextCoordinator {
     const maxChars = 20_000
     for (let index = turns.length - 1; index >= 0 && preserved.length < maxFiles; index -= 1) {
       const turn = turns[index]
-      if (turn.role !== 'tool_result' || !turn.toolResults) continue
-      for (const result of turn.toolResults) {
+      for (const result of turn.toolResults ?? []) {
         if (result.name !== 'read_file') continue
         if (toolResultExecutionStatus(result) !== 'completed') continue
-        const path = pathByToolCallId.get(toolInvocationKey(result.toolCallId, result.operationIdentity))
+        const callPath = pathByToolCallId.get(toolInvocationKey(result.toolCallId, result.operationIdentity))
+        if (!callPath) continue
+        const resource = result.retrieval?.operation === 'read_file' ? result.retrieval.resources[0] : undefined
+        const path = resource?.path ?? callPath
         if (!path || seenPaths.has(path)) continue
         seenPaths.add(path)
         const content = result.output.length > maxChars
           ? `${result.output.slice(0, maxChars)}\n<recent_file_truncated />`
           : result.output
-        preserved.push({ path, content })
+        const sourceVersion = resource?.sourceVersion
+        preserved.push({ path, content, ...(sourceVersion && /^[a-f0-9]{64}$/u.test(sourceVersion) ? { sourceVersion } : {}) })
         if (preserved.length >= maxFiles) break
       }
     }
@@ -217,7 +221,14 @@ export class AgentContextCoordinator {
     const unlinkOperation = linkOperation?.(this.compactionAbortController) ?? (() => undefined)
     this.compactionState = { ...initialState }
     this.stateProvider.setContextCompactionState?.({ ...initialState })
-    this.options.onCompactionEvent?.('context:compaction_started', { ...initialState })
+    try {
+      this.options.onCompactionEvent?.('context:compaction_started', { ...initialState })
+    } catch (error) {
+      unlinkOperation()
+      this.compactionAbortController = null
+      this.setCompactionState({ ...initialState, phase: 'failed', error: error instanceof Error ? error.message : String(error) })
+      throw error
+    }
     this.startHeartbeat()
     return {
       signal: this.compactionAbortController.signal,
@@ -233,6 +244,7 @@ export class AgentContextCoordinator {
     phase: ContextCompactionState['phase'],
     patch: Partial<ContextCompactionState>,
     eventType: ContextCompactionEventType,
+    beforePublish?: (state: ContextCompactionState) => void,
   ): void {
     const current = this.compactionState
     if (!current) return
@@ -244,6 +256,7 @@ export class AgentContextCoordinator {
       updatedAt,
       elapsedMs: Math.max(0, updatedAt - current.startedAt),
     }
+    beforePublish?.(next)
     this.compactionState = next
     this.stateProvider.setContextCompactionState?.({ ...next })
     this.options.onCompactionEvent?.(eventType, { ...next })
@@ -268,7 +281,7 @@ export class AgentContextCoordinator {
     this.forceCompactionBeforeNextCall = false
     this.contextLimitRetry = false
     this.preparedTurnCount = 0
-    this.preservedContextFiles = []
+    this.pendingCompactionFiles = undefined
   }
 
   destroy(): void {
@@ -291,14 +304,6 @@ export class AgentContextCoordinator {
   private stopHeartbeat(): void {
     if (this.compactionHeartbeat) clearInterval(this.compactionHeartbeat)
     this.compactionHeartbeat = null
-  }
-
-  get preservedFiles(): PreservedContextFile[] {
-    return this.preservedContextFiles
-  }
-
-  set preservedFiles(files: PreservedContextFile[]) {
-    this.preservedContextFiles = files
   }
 
   get compressionPreparedTurnCount(): number {

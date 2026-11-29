@@ -35,6 +35,15 @@ describe('command execution, process outcome and task acceptance boundaries', ()
     expect(toolResultExecutionStatus(command({ state: 'exited', exitCode: 1 }))).toBe('failed')
   })
 
+  it('keeps an empty test run separate from a successful process exit', () => {
+    const result = command({ state: 'exited', exitCode: 0 })
+    if (result.data?.kind !== 'command') throw new Error('Expected command data')
+    result.name = 'read_terminal'
+    result.data.verification = { runner: 'node-test', status: 'no_tests' }
+    expect(toolResultExecutionStatus(result)).toBe('failed')
+    expect(result.data.process).toEqual({ state: 'exited', exitCode: 0 })
+  })
+
   it.each([
     [{ success: false, data: { exitCode: null, exitSignal: 'SIGTERM' } }, { state: 'signaled', signal: 'SIGTERM' }],
     [{ success: false, data: { exitCode: null, timedOut: true, exitSignal: 'SIGKILL' } }, { state: 'timed_out', exitCode: null, signal: 'SIGKILL' }],

@@ -7,6 +7,8 @@ import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ConversationEventStoreV2 } from './conversationEventStoreV2'
 import { ConversationRepositoryV2 } from './conversationRepositoryV2'
+import { ConversationRuntimeRepositoryV2 } from './conversationRuntimeRepositoryV2'
+import type { AnyConversationEvent } from '@fluxos/contracts/conversationEvent'
 import type { AnyAppendConversationEventV2Input, ConversationRecordV2 } from './conversationV2Types'
 
 vi.mock('node:fs', async importOriginal => {
@@ -31,8 +33,46 @@ function renamed(id = 'conversation-1', title = 'After crash'): AnyAppendConvers
 }
 
 describe('projection recovery after journal commit', () => {
+  it.each([false, true])('keeps one assistant message after duplicate writes and recovery (finished: %s)', finished => {
+    const directory = root()
+    const workspaceId = 'workspace-1'
+    const runtime = new ConversationRuntimeRepositoryV2(directory, 'profile-1', workspaceId, process.cwd())
+    const context = { id: 'conversation-stream', title: 'Stream', titleSource: 'custom' as const,
+      mode: 'vibe' as const, model: 'fixture', provider: 'custom', createdAt: 1, updatedAt: 1 }
+    const envelope = { schemaVersion: 1 as const, conversationId: context.id, threadId: context.id,
+      runId: 'run-1', source: 'agent' as const, provenance: 'live' as const }
+    runtime.appendCanonical({ ...envelope, seq: 1, at: 1, eventId: 'run-start', type: 'run.started', payload: { objective: 'Show an answer' } }, context, true)
+    const appendText = (seq: number, text: string) => {
+      const delta = { ...envelope, seq, at: seq, eventId: `delta-${seq}`, turnId: 'assistant-1', type: 'stream.delta',
+        payload: { channel: 'answer', text } } satisfies AnyConversationEvent
+      const rebuildContext = () => { throw new Error('Streaming should not rebuild conversation context') }
+      runtime.appendCanonical(delta, rebuildContext, true)
+      runtime.appendCanonical(delta, rebuildContext, true)
+    }
+    appendText(2, 'Shown')
+    appendText(3, ' text')
+    if (finished) {
+      runtime.appendCanonical({ ...envelope, seq: 4, at: 4, eventId: 'turn-end', turnId: 'assistant-1', type: 'turn.completed',
+        payload: { turn: { id: 'assistant-1', role: 'assistant', content: 'Shown text, now complete.', timestamp: 4 } } }, context, true)
+    }
+
+    const restarted = new ConversationRepositoryV2(directory)
+    restarted.recoverInterruptedConversation(context.id)
+    const throughSeq = restarted.projection(context.id).throughSeq
+    restarted.recoverInterruptedConversation(context.id)
+    const projection = restarted.projection(context.id)
+    expect(projection.throughSeq).toBe(throughSeq)
+    expect(projection.turns.map(turn => turn.status)).toEqual([finished ? 'completed' : 'interrupted'])
+    expect(projection.items.filter(item => item.kind === 'assistant_message')).toMatchObject([
+      { status: finished ? 'completed' : 'interrupted', payload: { text: finished ? 'Shown text, now complete.' : 'Shown text' } },
+    ])
+    const restored = runtime.load(context.id)
+    expect(restored?.turns).toHaveLength(1)
+    expect(restored?.turns[0]?.metadata?.interrupted).toBe(finished ? undefined : true)
+  })
+
   for (const recovery of ['retry', 'projection', 'list', 'search'] as const) {
-    it.each(['conversation-1.json', 'catalog.json', 'search-index.json', 'projection-watermarks.json'])(`repairs failure publishing %s through ${recovery}`, async target => {
+    it.each(['catalog.json', 'projection-watermarks.json'])(`repairs failure publishing %s through ${recovery}`, async target => {
       const directory = root()
       const repository = new ConversationRepositoryV2(directory)
       repository.append([created()])
@@ -79,10 +119,27 @@ describe('projection recovery after journal commit', () => {
     const repository = new ConversationRepositoryV2(directory)
     repository.append([created()])
     repository.append([created('conversation-2', 'Unaffected record')])
+    repository.search({ query: 'Unaffected record' })
     writeFileSync(join(directory, 'search-index.json'), '{broken')
     repository.append([renamed()])
     expect(repository.search({ query: 'Unaffected record' })).toHaveLength(1)
     expect(repository.search({ query: 'After crash' })).toHaveLength(1)
+  })
+
+  it('retries a failed search index publication independently of the committed event', async () => {
+    const directory = root()
+    const repository = new ConversationRepositoryV2(directory)
+    repository.append([created()])
+    repository.search({ query: 'Before crash' })
+    const fs = await vi.importActual<typeof import('node:fs')>('node:fs')
+    vi.mocked(renameSync).mockImplementation((source, destination) => {
+      if (basename(String(destination)) === 'search-index.json') throw new Error('Search publication failed')
+      fs.renameSync(source, destination)
+    })
+    expect(repository.append([renamed()]).appended).toBe(1)
+    expect(() => repository.search({ query: 'After crash' })).toThrow('Search publication failed')
+    vi.mocked(renameSync).mockReset()
+    expect(new ConversationRepositoryV2(directory).search({ query: 'After crash' })).toHaveLength(1)
   })
 
   it('rejects a stale but internally valid snapshot even if the checkpoint is current', () => {

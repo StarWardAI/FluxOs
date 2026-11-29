@@ -23,7 +23,7 @@ export async function resolvePatchPathIdentities(paths: string[], signal?: Abort
       const stat = await fs.stat(canonical, { bigint: true })
       if (!stat.isFile()) throw new Error(`Patch path is not a file: ${path}`)
       if (stat.ino === 0n) throw new Error(`Filesystem identity unavailable for patch path: ${path}`)
-      results[index] = { path: canonical, identity: `existing:${stat.dev}:${stat.ino}` }
+      results[index] = { path: canonical, identity: `existing:${stat.dev}:${stat.ino}`, exists: true }
       continue
     }
 
@@ -43,7 +43,7 @@ export async function resolvePatchPathIdentities(paths: string[], signal?: Abort
     const group = missingByAncestor.get(canonicalAncestor) || []
     group.push({ index, suffix })
     missingByAncestor.set(canonicalAncestor, group)
-    results[index] = { path: join(canonicalAncestor, suffix), identity: '' }
+    results[index] = { path: join(canonicalAncestor, suffix), identity: '', exists: false }
   }
 
   const temporary: string[] = []

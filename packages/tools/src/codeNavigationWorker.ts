@@ -17,7 +17,79 @@ const extensions = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs'
 const internalDirectories = new Set(['.git', '.hg', '.svn', '.fluxagent'])
 const require = createRequire(import.meta.url)
 
-interface Source { text: string; version: string; signature: string }
+interface Source { text: string; version: string; signature: string; size: number }
+
+const MAX_CACHED_FILES = 4096
+const MAX_CACHED_SERVICES = 4
+const fileContentCache = new Map<string, Source>()
+const sharedDocumentRegistry = ts.createDocumentRegistry(ts.sys.useCaseSensitiveFileNames)
+
+interface CachedLanguageServiceEntry {
+  key: string
+  service: ts.LanguageService
+  options: ts.CompilerOptions
+  files: string[]
+  sources: ProjectSources
+  currentDir: string
+}
+const serviceCache = new Map<string, CachedLanguageServiceEntry>()
+
+function obtainLanguageService(
+  key: string,
+  options: ts.CompilerOptions,
+  files: string[],
+  sources: ProjectSources,
+  currentDir: string,
+): ts.LanguageService {
+  const existing = serviceCache.get(key)
+  if (existing) {
+    existing.options = options
+    existing.files = files
+    existing.sources = sources
+    existing.currentDir = currentDir
+    serviceCache.delete(key)
+    serviceCache.set(key, existing)
+    return existing.service
+  }
+  if (serviceCache.size >= MAX_CACHED_SERVICES) {
+    const oldestKey = serviceCache.keys().next().value!
+    const oldest = serviceCache.get(oldestKey)
+    serviceCache.delete(oldestKey)
+    oldest?.service.dispose()
+  }
+  const entry: CachedLanguageServiceEntry = {
+    key,
+    options,
+    files,
+    sources,
+    currentDir,
+    service: null as unknown as ts.LanguageService,
+  }
+  const host: ts.LanguageServiceHost = {
+    getCompilationSettings: () => entry.options,
+    getScriptFileNames: () => entry.files,
+    getScriptVersion: file => {
+      const canonical = entry.sources.path(file)
+      return canonical ? entry.sources.sources.get(canonical)?.version ?? '0' : '0'
+    },
+    getScriptSnapshot: file => {
+      const text = entry.sources.readFile(file)
+      return text === undefined ? undefined : ts.ScriptSnapshot.fromString(text)
+    },
+    getCurrentDirectory: () => entry.currentDir,
+    getDefaultLibFileName: settings => ts.getDefaultLibFilePath(settings),
+    fileExists: path => entry.sources.fileExists(path),
+    readFile: path => entry.sources.readFile(path),
+    readDirectory: (path, ext, exc, inc, depth) => entry.sources.readDirectory(path, ext, exc, inc, depth),
+    directoryExists: path => entry.sources.directoryExists(path),
+    getDirectories: path => entry.sources.directories(path),
+    realpath: path => entry.sources.path(path, true) ?? path,
+    useCaseSensitiveFileNames: () => ts.sys.useCaseSensitiveFileNames,
+  }
+  entry.service = ts.createLanguageService(host, sharedDocumentRegistry)
+  serviceCache.set(key, entry)
+  return entry.service
+}
 
 /** All compiler filesystem callbacks pass through this finite, canonical workspace. */
 class ProjectSources {
@@ -57,14 +129,28 @@ class ProjectSources {
       if (before.size > 2 * 1024 * 1024 || this.bytes + before.size > 16 * 1024 * 1024 || this.sources.size >= 2000) {
         throw new NavigationError('Project source budget exceeded (2000 files, 2 MiB/file, 16 MiB total); narrow the project', 'environment')
       }
+      const beforeSig = signature(before)
+      const warm = fileContentCache.get(canonical)
+      if (warm && warm.signature === beforeSig && this.path(path) === canonical && signature(statSync(canonical)) === beforeSig) {
+        fileContentCache.delete(canonical)
+        fileContentCache.set(canonical, warm)
+        this.bytes += warm.size
+        this.sources.set(canonical, warm)
+        return warm.text
+      }
       const bytes = readFileSync(fd)
-      if (bytes.length !== before.size || signature(before) !== signature(fstatSync(fd)) || this.path(path) !== canonical || signature(before) !== signature(statSync(canonical))) {
+      if (bytes.length !== before.size || beforeSig !== signature(fstatSync(fd)) || this.path(path) !== canonical || beforeSig !== signature(statSync(canonical))) {
         throw new NavigationError('Source changed while it was read; retry the query', 'environment')
       }
       // Preserve BOM and reject undecodable data rather than inventing character positions.
       const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)
+      const record: Source = { text, version: hash(bytes), signature: beforeSig, size: bytes.length }
       this.bytes += bytes.length
-      this.sources.set(canonical, { text, version: hash(bytes), signature: signature(before) })
+      this.sources.set(canonical, record)
+      if (fileContentCache.size >= MAX_CACHED_FILES) {
+        fileContentCache.delete(fileContentCache.keys().next().value!)
+      }
+      fileContentCache.set(canonical, record)
       return text
     } finally { if (fd !== undefined) closeSync(fd) }
   }
@@ -185,18 +271,9 @@ function navigation(workspace: string, request: CodeNavigationRequest): CodeNavi
   }).filter((file): file is string => !!file && contained(root, file)))].sort()
   if (!files.includes(target)) throw new NavigationError('Source is not included by this project configuration; choose a project_path that includes it', 'validation')
   for (const file of files) sources.readFile(file)
-  const host: ts.LanguageServiceHost = {
-    getCompilationSettings: () => options, getScriptFileNames: () => files,
-    getScriptVersion: file => { const canonical = sources.path(file); return canonical ? sources.sources.get(canonical)?.version ?? '0' : '0' },
-    getScriptSnapshot: file => { const text = sources.readFile(file); return text === undefined ? undefined : ts.ScriptSnapshot.fromString(text) },
-    getCurrentDirectory: () => projectPath ? dirname(projectPath) : root,
-    getDefaultLibFileName: settings => ts.getDefaultLibFilePath(settings),
-    fileExists: sources.fileExists, readFile: sources.readFile, readDirectory: sources.readDirectory,
-    directoryExists: sources.directoryExists, getDirectories: sources.directories,
-    realpath: path => sources.path(path, true) ?? path,
-    useCaseSensitiveFileNames: () => ts.sys.useCaseSensitiveFileNames,
-  }
-  const service = ts.createLanguageService(host)
+  const currentDir = projectPath ? dirname(projectPath) : root
+  const serviceKey = `${root}::${projectPath ?? '<inferred>'}`
+  const service = obtainLanguageService(serviceKey, options, files, sources, currentDir)
   try {
     const program = service.getProgram()!
     const source = program.getSourceFile(target)
@@ -262,12 +339,34 @@ function navigation(workspace: string, request: CodeNavigationRequest): CodeNavi
       total: ordered.length, totalIsExact: issues.length === 0, truncated: next < ordered.length || issues.length > 0,
       ...(next < ordered.length ? { nextOffset: next } : {}), issues,
       warning: `TypeScript ${ts.version}; ${projectPath ? 'configured project' : 'inferred project (strict TS and checked JS)'}. Captured source positions may change after edits.${issues.length ? ` Scope limitations: ${issues.join('; ')}.` : ''}` }
-  } finally { service.dispose() }
+  } catch (error) {
+    const cached = serviceCache.get(serviceKey)
+    if (cached) {
+      serviceCache.delete(serviceKey)
+      cached.service.dispose()
+    }
+    throw error
+  }
+}
+
+function executeQuery(workspace: string, request: CodeNavigationRequest): Result<CodeNavigationResult> {
+  try {
+    return { success: true, data: navigation(workspace, request) }
+  } catch (error) {
+    return {
+      success: false,
+      errorKind: error instanceof NavigationError ? error.kind : 'environment',
+      error: error instanceof Error ? error.message : String(error),
+    }
+  }
 }
 
 if (parentPort) {
-  let result: Result<CodeNavigationResult>
-  try { result = { success: true, data: navigation(workerData.workspace, workerData.request) } }
-  catch (error) { result = { success: false, errorKind: error instanceof NavigationError ? error.kind : 'environment', error: error instanceof Error ? error.message : String(error) } }
-  parentPort.postMessage(result)
+  if (workerData?.workspace && workerData?.request) {
+    parentPort.postMessage(executeQuery(workerData.workspace, workerData.request))
+  } else {
+    parentPort.on('message', (message: { id: number; workspace: string; request: CodeNavigationRequest }) => {
+      parentPort!.postMessage({ id: message.id, result: executeQuery(message.workspace, message.request) })
+    })
+  }
 }

@@ -290,6 +290,66 @@ describe('subagent orchestration reliability', () => {
     expect(runtime.subAgentTaskManager.getTask(otherRun.task.id)?.runtimeTask.status).toBe('running')
   })
 
+  it('keeps the stopped parent active until its required child and terminal finish cleaning up', async () => {
+    const { runtime, engine, child } = fixture()
+    const childStopping = Promise.withResolvers<void>()
+    const childCleanup = Promise.withResolvers<void>()
+    const terminalCleanup = Promise.withResolvers<void>()
+    const modelStarted = Promise.withResolvers<void>()
+    const required = child('required', async ({ signal }) => {
+      await new Promise<void>(resolve => signal.addEventListener('abort', resolve, { once: true }))
+      childStopping.resolve()
+      await childCleanup.promise
+      throw new Error('Child cancelled after cleanup')
+    }, { drainOnStop: true })
+    const detached = child('detached', ({ signal }) => new Promise((_resolve, reject) => {
+      signal.addEventListener('abort', () => reject(new Error('Detached child stopped')), { once: true })
+    }), { joinPolicy: 'detached' })
+    engine.agentBackgroundSessions.set('owned-terminal', {
+      command: 'Build', startedAt: Date.now(), expectedExitCodes: [0],
+    })
+    const stopTerminal = vi.spyOn(runtime.toolExecutor, 'ptyKill').mockImplementation(async () => {
+      await terminalCleanup.promise
+      return { success: true }
+    })
+    const model = vi.spyOn(engine, 'callModel').mockImplementation(async () => {
+      const signal: AbortSignal = engine.runControl.getRunSignal()
+      modelStarted.resolve()
+      await new Promise<void>(resolve => signal.addEventListener('abort', resolve, { once: true }))
+      throw engine.runControl.createStopInterruption()
+    })
+    const outcome = runtime.engine.run('Stop with a running child', { userTurnId: 'run' })
+      .then(() => null, (error: unknown) => error)
+
+    try {
+      await modelStarted.promise
+      runtime.engine.abort()
+      runtime.engine.abort()
+      await childStopping.promise
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(runtime.engine.getRunState().phase).toBe('aborting')
+      expect(runtime.engine.isRunning()).toBe(true)
+      expect(runtime.subAgentTaskManager.getTask(required.task.id)?.runtimeTask.status).toBe('stopping')
+      await expect(runtime.engine.run('Another run')).rejects.toThrow('previous run is still in flight')
+      expect(model).toHaveBeenCalledOnce()
+      expect(stopTerminal).toHaveBeenCalledExactlyOnceWith('owned-terminal')
+      childCleanup.resolve()
+      await required.promise.catch(() => undefined)
+      expect(runtime.engine.getRunState().phase).toBe('aborting')
+      expect(runtime.engine.getWorkExecutionSnapshot().runs.find(run => run.id === 'run')?.status).toBe('running')
+    } finally {
+      childCleanup.resolve()
+      terminalCleanup.resolve()
+      await outcome
+    }
+
+    expect(await outcome).toMatchObject({ aborted: true })
+    expect(runtime.engine.isRunning()).toBe(false)
+    expect(runtime.engine.getWorkExecutionSnapshot().runs.find(run => run.id === 'run')?.status).toBe('cancelled')
+    expect(runtime.subAgentTaskManager.getTask(required.task.id)?.runtimeTask.status).toBe('stopped')
+    expect(runtime.subAgentTaskManager.getTask(detached.task.id)?.runtimeTask.status).toBe('running')
+  })
+
   it('runs two built-in research agents through spawn, real file tools, wait, delivery and final synthesis', async () => {
     const { runtime, engine, workspace } = fixture()
     writeFileSync(join(workspace, 'alpha.txt'), 'ALPHA_SOURCE')

@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { AgentTurn } from '@fluxos/contracts/agentTypes'
+import type { AgentTurn, ToolResult } from '@fluxos/contracts/agentTypes'
+import { turnToModelMessages } from '@fluxos/models/modelTurnMessages'
 import type { ContextSegment } from '@fluxos/contracts/stateTypes'
+import { buildContextHandoff } from './contextCompaction'
 import { ContextManager } from './contextManager'
 
 function userTurn(id: string, content: string): AgentTurn {
@@ -23,14 +25,55 @@ function segment(params: Partial<ContextSegment> & { summary: string }): Context
   }
 }
 
+function summarizedSegment(summary: string): ContextSegment {
+  const startMessageId = 'u-compacted'
+  const endMessageId = 'a-compacted'
+  const workspace = { workspacePath: '/workspace' }
+  return segment({
+    startMessageId, endMessageId, summary, createdAt: 20,
+    handoff: buildContextHandoff({
+      oldTurns: [userTurn(startMessageId, 'Preserve the original test evidence.')], recentTurns: [], workspace,
+      modelSummary: summary, startMessageId, endMessageId, source: 'manual', summarySource: 'model', createdAt: 20,
+      facts: {
+        userRequirements: [], files: [], decisions: [], errors: [], progress: [], workspace: { path: workspace.workspacePath },
+        commands: [{
+          toolCallId: 'test-1', tool: 'run_command', command: 'node --test', status: 'error',
+          verification: { runner: 'node-test', status: 'failed', counts: { total: 1, passed: 0, failed: 1, notRun: 0 },
+            failures: [], logSource: 'command-log/test-1' },
+        }],
+      },
+    }),
+  })
+}
+
 describe('ContextManager', () => {
-  it('converts image attachments into OpenAI-compatible image_url content blocks', () => {
+  it.each(['openai', 'anthropic'] as const)('keeps quoted tool output and live metadata identical for %s', async provider => {
+    const manager = new ContextManager()
+    const result: ToolResult = {
+      toolCallId: 'read-1', name: 'read_file', isError: false,
+      output: '\\t\t\r\n"中文😀\uD800"'.repeat(140),
+    }
+    const turn: AgentTurn = { id: 'tool-turn', role: 'tool_result', timestamp: 3, content: '', toolResults: [result] }
+    const assistant: AgentTurn = {
+      id: 'assistant', role: 'assistant', timestamp: 2, content: '',
+      toolCalls: [{ id: result.toolCallId, name: result.name, arguments: { path: 'file.txt' } }],
+    }
+    const build = () => manager.buildMessages([userTurn('u', 'Read the file'), assistant, turn], 'system', 1_000_000, provider, 4096)
+    const expectCurrentToolMessage = async () => expect((await build()).slice(-1)).toEqual(turnToModelMessages(turn, provider))
+    await expectCurrentToolMessage()
+    result.isError = true
+    await expectCurrentToolMessage()
+    result.output += '\nnew output'
+    await expectCurrentToolMessage()
+  })
+
+  it('converts image attachments into OpenAI-compatible image_url content blocks', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'fluxagent-image-test-'))
     try {
       const imagePath = join(dir, 'sample.png')
       writeFileSync(imagePath, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=', 'base64'))
       const manager = new ContextManager()
-      const messages = manager.buildMessages([
+      const messages = await manager.buildMessages([
         {
           id: 'u1',
           role: 'user',
@@ -64,13 +107,13 @@ describe('ContextManager', () => {
     }
   })
 
-  it('converts image attachments into Anthropic image content blocks', () => {
+  it('converts image attachments into Anthropic image content blocks', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'fluxagent-image-test-'))
     try {
       const imagePath = join(dir, 'sample.png')
       writeFileSync(imagePath, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=', 'base64'))
       const manager = new ContextManager()
-      const messages = manager.buildMessages([
+      const messages = await manager.buildMessages([
         {
           id: 'u1',
           role: 'user',
@@ -107,13 +150,13 @@ describe('ContextManager', () => {
 
   it.each(['browser__visual_observe', 'computer__observe'])(
     'appends visual evidence after OpenAI %s outputs',
-    toolName => {
+    async toolName => {
     const dir = mkdtempSync(join(tmpdir(), 'fluxagent-tool-image-test-'))
     try {
       const imagePath = join(dir, 'viewport.png')
       writeFileSync(imagePath, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=', 'base64'))
       const manager = new ContextManager()
-      const messages = manager.buildMessages([{
+      const messages = await manager.buildMessages([{
         id: 'tool-result-1',
         role: 'tool_result',
         content: '',
@@ -150,7 +193,7 @@ describe('ContextManager', () => {
     }
   })
 
-  it('keeps only the newest visual evidence within the request image budget', () => {
+  it('keeps only the newest visual evidence within the request image budget', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'fluxagent-tool-image-budget-test-'))
     try {
       const manager = new ContextManager()
@@ -172,7 +215,7 @@ describe('ContextManager', () => {
           }],
         })
       }
-      const messages = manager.buildMessages(turns, 'system prompt', 1_000_000, 'openai', 4096)
+      const messages = await manager.buildMessages(turns, 'system prompt', 1_000_000, 'openai', 4096)
       const imageUrls = messages.flatMap(message => Array.isArray(message.content)
         ? message.content.filter((item: Record<string, unknown>) => item.type === 'image_url')
         : [])
@@ -184,13 +227,13 @@ describe('ContextManager', () => {
     }
   })
 
-  it('keeps screenshots in history without sending image blocks to a text-only model', () => {
+  it('keeps screenshots in history without sending image blocks to a text-only model', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'fluxagent-text-only-image-test-'))
     try {
       const imagePath = join(dir, 'viewport.png')
       writeFileSync(imagePath, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=', 'base64'))
       const manager = new ContextManager()
-      const messages = manager.buildMessages([{
+      const messages = await manager.buildMessages([{
         id: 'tool-result-1',
         role: 'tool_result',
         content: '',
@@ -212,13 +255,13 @@ describe('ContextManager', () => {
     }
   })
 
-  it('embeds browser tool images inside Anthropic tool results', () => {
+  it('embeds browser tool images inside Anthropic tool results', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'fluxagent-tool-image-test-'))
     try {
       const imagePath = join(dir, 'viewport.png')
       writeFileSync(imagePath, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=', 'base64'))
       const manager = new ContextManager()
-      const messages = manager.buildMessages([{
+      const messages = await manager.buildMessages([{
         id: 'tool-result-1',
         role: 'tool_result',
         content: '',
@@ -251,9 +294,9 @@ describe('ContextManager', () => {
     }
   })
 
-  it('injects valid compressed conversation segments as a cache-safe context message', () => {
+  it('injects valid compressed conversation segments as a cache-safe context message', async () => {
     const manager = new ContextManager()
-    const messages = manager.buildMessages(
+    const messages = await manager.buildMessages(
       [userTurn('u1', 'continue please')],
       'system prompt',
       1_000_000,
@@ -279,7 +322,7 @@ describe('ContextManager', () => {
     expect(messages[1]?.content).toContain('Earlier conversation turns were compacted')
   })
 
-  it('injects the latest durable handoff before compressed history on every request', () => {
+  it('injects the latest durable handoff before compressed history on every request', async () => {
     const manager = new ContextManager()
     const handoff = {
       version: 1 as const,
@@ -323,8 +366,8 @@ describe('ContextManager', () => {
       'gpt-5.5',
     )
 
-    const first = build()
-    const second = build()
+    const first = await build()
+    const second = await build()
     for (const messages of [first, second]) {
       expect(messages[1]?.content).toContain('<development_handoff_checkpoint>')
       expect(messages[1]?.content).toContain('compact latest delivery')
@@ -332,9 +375,54 @@ describe('ContextManager', () => {
     }
   })
 
-  it('does not inject invalid or empty context segments', () => {
+  it('sends the full recent summary once and retains earlier segments and the test receipt', async () => {
+    const summary = `SUMMARY_HEAD ${'evidence '.repeat(1_400)} SUMMARY_TAIL`
+    const latest = summarizedSegment(summary)
+    const savedDocument = latest.handoff?.compactDocument
+    const older = segment({ summary: 'Earlier independent decision', createdAt: 10 })
+    const messages = await new ContextManager().buildMessages(
+      [userTurn('resume', 'Continue the repair.')], 'system', 1_000_000, 'openai', 4096, [older, latest],
+    )
+
+    expect(messages[1]?.content).toContain('Last structured check')
+    expect(messages[1]?.content).toContain('command-log/test-1')
+    expect(messages[1]?.content).not.toContain('SUMMARY_HEAD')
+    expect(messages[2]?.content).toContain('Earlier independent decision')
+    expect(messages[2]?.content).toContain(summary)
+    expect(latest.handoff?.compactDocument).toBe(savedDocument)
+  })
+
+  it('deduplicates the pair when the history budget retains the full summary', async () => {
+    const summary = 'A distinct archived summary about retry rates.'
+    const messages = await new ContextManager().buildMessages([
+      userTurn('too-large', 'previous discussion '.repeat(6_000)),
+      userTurn('latest-test', 'The test has now run.'),
+      userTurn('resume', 'Continue the repair.'),
+    ], 'system', 7_000, 'openai', 0, [summarizedSegment(summary)])
+
+    expect(messages.some(message => String(message.content).includes('<windowed_history_summary>'))).toBe(true)
+    expect(messages[1]?.content).toContain('command-log/test-1')
+    expect(messages[1]?.content).not.toContain(summary)
+    expect(messages[2]?.content).toContain(summary)
+  })
+
+  it('keeps the handoff narrative when the budget omits its full history segment', async () => {
+    const summary = `SUMMARY_HEAD ${'evidence '.repeat(4_000)} SUMMARY_TAIL`
+    const messages = await new ContextManager().buildMessages([
+      userTurn('too-large', 'previous discussion '.repeat(6_000)),
+      userTurn('latest-test', 'The test has now run.'),
+      userTurn('resume', 'Continue the repair.'),
+    ], 'system', 5_500, 'openai', 0, [summarizedSegment(summary)])
+
+    expect(messages[1]?.content).toContain('SUMMARY_HEAD')
+    expect(messages[1]?.content).toContain('SUMMARY_TAIL')
+    expect(messages[1]?.content).toContain('command-log/test-1')
+    expect(messages.some(message => String(message.content).includes('<compressed_conversation_history>'))).toBe(false)
+  })
+
+  it('does not inject invalid or empty context segments', async () => {
     const manager = new ContextManager()
-    const messages = manager.buildMessages(
+    const messages = await manager.buildMessages(
       [userTurn('u1', 'continue please')],
       'system prompt',
       1_000_000,
@@ -353,9 +441,9 @@ describe('ContextManager', () => {
     expect(messages[1]?.content).not.toContain('invalid segment')
   })
 
-  it('does not duplicate recap segments while the covered turns are still live', () => {
+  it('does not duplicate recap segments while the covered turns are still live', async () => {
     const manager = new ContextManager()
-    const messages = manager.buildMessages(
+    const messages = await manager.buildMessages(
       [userTurn('u-old', 'original task'), userTurn('a-old', 'assistant note'), userTurn('u1', 'continue please')],
       'system prompt',
       1_000_000,
@@ -392,7 +480,7 @@ describe('ContextManager', () => {
     })
   })
 
-  it('preserves different read ranges from the same path', () => {
+  it('preserves different read ranges from the same path', async () => {
     const manager = new ContextManager()
     const turns: AgentTurn[] = [
       userTurn('u1', 'inspect file'),
@@ -426,7 +514,7 @@ describe('ContextManager', () => {
       },
     ]
 
-    const messages = manager.buildMessages(turns, 'system prompt', 1_000_000, 'openai', 4096, undefined, undefined, 'gpt-5.5')
+    const messages = await manager.buildMessages(turns, 'system prompt', 1_000_000, 'openai', 4096, undefined, undefined, 'gpt-5.5')
     const toolMessages = messages.filter(message => message.role === 'tool')
 
     expect(toolMessages[0]?.content).toContain('oldHint')
@@ -434,7 +522,7 @@ describe('ContextManager', () => {
     expect(toolMessages[1]?.content).toBe(JSON.stringify({ status: 'completed', isError: false, output: 'latest range content' }))
   })
 
-  it('keeps earlier duplicate reads immutable for prefix caching', () => {
+  it('keeps earlier duplicate reads immutable for prefix caching', async () => {
     const manager = new ContextManager()
     const turns: AgentTurn[] = [
       userTurn('u1', 'inspect file'),
@@ -468,14 +556,14 @@ describe('ContextManager', () => {
       },
     ]
 
-    const messages = manager.buildMessages(turns, 'system prompt', 1_000_000, 'openai', 4096, undefined, undefined, 'gpt-5.5')
+    const messages = await manager.buildMessages(turns, 'system prompt', 1_000_000, 'openai', 4096, undefined, undefined, 'gpt-5.5')
     const toolMessages = messages.filter(message => message.role === 'tool')
 
     expect(toolMessages[0]?.content).toBe(JSON.stringify({ status: 'completed', isError: false, output: 'old range content' }))
     expect(toolMessages[1]?.content).toBe(JSON.stringify({ status: 'completed', isError: false, output: 'new range content' }))
   })
 
-  it('keeps the rendered message prefix stable as tool results are appended', () => {
+  it('keeps the rendered message prefix stable as tool results are appended', async () => {
     const manager = new ContextManager()
     const turns: AgentTurn[] = [userTurn('u1', 'inspect the repository')]
 
@@ -501,7 +589,7 @@ describe('ContextManager', () => {
       })
     }
 
-    const first = manager.buildMessages(turns, 'system prompt', 1_000_000, 'openai', 4096)
+    const first = await manager.buildMessages(turns, 'system prompt', 1_000_000, 'openai', 4096)
     turns.push({
       id: 'a10',
       role: 'assistant',
@@ -515,15 +603,15 @@ describe('ContextManager', () => {
       timestamp: 23,
       toolResults: [{ toolCallId: 'tc10', name: 'read_file', output: 'new tail result', isError: false }],
     })
-    const second = manager.buildMessages(turns, 'system prompt', 1_000_000, 'openai', 4096)
+    const second = await manager.buildMessages(turns, 'system prompt', 1_000_000, 'openai', 4096)
 
     expect(second.slice(0, first.length)).toEqual(first)
   })
 
-  it('renders persisted runtime context with normal user turns', () => {
+  it('renders persisted runtime context with normal user turns', async () => {
     const manager = new ContextManager()
     const runtimeContext = '<runtime_context>\nstable workspace state\n</runtime_context>'
-    const messages = manager.buildMessages([{
+    const messages = await manager.buildMessages([{
       id: 'u1',
       role: 'user',
       content: 'continue',
@@ -534,7 +622,7 @@ describe('ContextManager', () => {
     expect(messages[1]?.content).toBe(`continue\n\n${runtimeContext}`)
   })
 
-  it('budgets messages for smaller model windows by summarizing older live turns', () => {
+  it('budgets messages for smaller model windows by summarizing older live turns', async () => {
     const manager = new ContextManager()
     const turns: AgentTurn[] = [
       userTurn('u1', `original goal ${'old '.repeat(5000)}`),
@@ -553,7 +641,7 @@ describe('ContextManager', () => {
       },
     ]
 
-    const messages = manager.buildMessages(turns, 'system prompt', 12_000, 'openai', 1_000, undefined, undefined, 'gpt-5.5')
+    const messages = await manager.buildMessages(turns, 'system prompt', 12_000, 'openai', 1_000, undefined, undefined, 'gpt-5.5')
 
     expect(messages[0]).toMatchObject({ role: 'system' })
     expect(messages.some(message => String(message.content).includes('<windowed_history_summary>'))).toBe(true)
@@ -561,7 +649,7 @@ describe('ContextManager', () => {
     expect(messages.some(message => String(message.content).includes('details '.repeat(100)))).toBe(false)
   })
 
-  it('uses rough estimates to budget models without a local tokenizer', () => {
+  it('uses rough estimates to budget models without a local tokenizer', async () => {
     const manager = new ContextManager()
     const turns: AgentTurn[] = [
       userTurn('u1', `original goal ${'old '.repeat(5000)}`),
@@ -581,7 +669,7 @@ describe('ContextManager', () => {
       userTurn('u3', 'final follow up'),
     ]
 
-    const messages = manager.buildMessages(turns, 'system prompt', 6_000, 'openai', 1_000, undefined, undefined, 'deepseek-v4-pro')
+    const messages = await manager.buildMessages(turns, 'system prompt', 6_000, 'openai', 1_000, undefined, undefined, 'deepseek-v4-pro')
 
     expect(messages.some(message => String(message.content).includes('<windowed_history_summary>'))).toBe(true)
     expect(messages.some(message => String(message.content).includes('recent user request'))).toBe(true)

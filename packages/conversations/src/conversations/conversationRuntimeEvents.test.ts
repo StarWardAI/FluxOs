@@ -4,9 +4,10 @@ import { planConversationRuntimeEvents } from './conversationRuntimeEvents'
 import { projectConversationEvents } from './conversationProjections'
 import { conversationV2IdFactory } from './conversationV2Ids'
 import { ConversationEventStoreV2 } from './conversationEventStoreV2'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { persistedConversationFromProjectionV2 } from './conversationRuntimeRepositoryV2'
 
 function legacy(): PersistedConversation {
   return {
@@ -32,6 +33,44 @@ function legacy(): PersistedConversation {
 }
 
 describe('planConversationRuntimeEvents', () => {
+  it('restores attachments from the configured store and excludes missing, changed and escaping files', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'fluxagent-attachment-restore-'))
+    try {
+      const store = join(directory, 'attachments')
+      const path = join(store, 'nested', 'image.png')
+      const outside = join(directory, 'outside.png')
+      mkdirSync(join(store, 'nested'), { recursive: true })
+      writeFileSync(path, 'abc')
+      writeFileSync(outside, 'xyz')
+      const value = legacy()
+      value.turns[0]!.metadata = { attachments: [
+        { id: 'user-image', type: 'image', path, mime: 'image/png', filename: 'image.png', size: 3 },
+        { id: 'outside-file', type: 'image', path: outside, mime: 'image/png', filename: 'outside.png', size: 3 },
+      ] }
+      const journal = new ConversationEventStoreV2(join(directory, 'events'))
+      const events = planConversationRuntimeEvents('profile-1', value, { attachmentRoot: store }).events
+      journal.append(events)
+      const projection = projectConversationEvents(journal.readAll(value.id))
+      const message = projection.items.find(item => item.kind === 'user_message')
+      expect(message?.payload).toEqual({ text: 'Edit it', attachments: [
+        { id: 'user-image', type: 'image', relativePath: 'nested/image.png', mime: 'image/png', filename: 'image.png', size: 3 },
+      ] })
+      const restored = (root?: string) => persistedConversationFromProjectionV2(projection, value.workspacePath, root)!.turns[0]!
+      expect(restored(store).metadata?.attachments).toEqual([{ ...value.turns[0]!.metadata.attachments![0], path: realpathSync.native(path) }])
+      expect(restored().metadata?.attachments).toBeUndefined()
+      writeFileSync(path, 'different size')
+      expect(restored(store).metadata?.attachments).toBeUndefined()
+      writeFileSync(path, 'abc')
+      const moved = join(directory, 'moved')
+      renameSync(join(store, 'nested'), moved)
+      expect(restored(store).metadata?.attachments).toBeUndefined()
+      symlinkSync(moved, join(store, 'nested'), 'junction')
+      expect(restored(store).metadata?.attachments).toBeUndefined()
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
   it('is deterministic and virtualizes known tool paths', () => {
     const first = planConversationRuntimeEvents('profile-1', legacy())
     const second = planConversationRuntimeEvents('profile-1', legacy())

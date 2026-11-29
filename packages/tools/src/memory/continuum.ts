@@ -617,13 +617,17 @@ export class ContinuumMaintenance {
     const policy = this.policy()
     if (!policy.continuumEnabled || !policy.referenceHistory || signal.aborted) return outcome
     const suppressed = this.suppressedKeys()
-    const live = (hit: MemoryHistoryHit) => !suppressed.includes(`${hit.conversationId}:${hit.messageId}`)
-    const batch = this.history.pending(this.store.checkpoints(), policy.maxInputCharacters, suppressed)
-      .filter(live).map(hit => structuredClone(hit))
+    const daily = await this.history.pending(this.store.checkpoints(), policy.maxInputCharacters, suppressed, signal)
+    if (signal.aborted) return outcome
     // The extraction cursor lags the daily cursor: a failed extraction pass
     // retries the same messages instead of silently losing them.
-    const extractionBatch = this.history.pending(this.store.extractionCheckpoints(), policy.maxInputCharacters, suppressed)
-      .filter(live).map(hit => structuredClone(hit))
+    const extraction = await this.history.pending(this.store.extractionCheckpoints(), policy.maxInputCharacters, suppressed, signal)
+    if (signal.aborted || JSON.stringify(this.policy()) !== JSON.stringify(policy)) return outcome
+    const excluded = new Set(this.suppressedKeys())
+    const currentDaily = this.history.validate?.(daily.map(hit => ({ kind: 'conversation', ...hitReference(hit) })))
+    const live = (hit: MemoryHistoryHit) => !excluded.has(`${hit.conversationId}:${hit.messageId}`)
+    const batch = daily.filter((hit, index) => live(hit) && (currentDaily?.[index] ?? true))
+    const extractionBatch = extraction.filter(live).map(hit => structuredClone(hit))
     if (!batch.length && !extractionBatch.length) { this.store.reportMaintenance(); return outcome }
 
     // 1) Mechanical daily rollups, grouped by UTC day and conversation.

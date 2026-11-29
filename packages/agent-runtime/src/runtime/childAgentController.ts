@@ -9,7 +9,7 @@ import { AGENT_COLORS, normalizeChildName, type ChildAgentSnapshot, type ChildAg
 import type { AgentTurn, AgentConfig, CapabilityProfile, NativeReasoningConfig } from '@fluxos/contracts/agentTypes'
 import type { APIConfig, ContextSegment, ContextReservoirEntry } from '@fluxos/contracts/stateTypes'
 import type { AgentEventType, AgentEngine } from '../agentEngine'
-import type { SubAgentResult } from '@fluxos/contracts/subAgentTypes'
+import type { SubAgentEvidence, SubAgentResult } from '@fluxos/contracts/subAgentTypes'
 import { childMessageBatch, enqueueChildMessage, messageReceipt, reconcileChildMessages, type ChildMessageOptions, type StoredChildMessage } from './childAgentMailbox'
 import type { ChildAgentMessageReceipt } from '@fluxos/contracts/childAgentTypes'
 
@@ -218,6 +218,7 @@ export class ChildAgentController {
         throw error
       }
       const turns = await run
+      const evidence = collectChildRunEvidence(turns)
       const text = [...turns].reverse().find(turn => turn.role === 'assistant' && !turn.metadata?.internal)?.content || ''
       const outcome = child.getWorkExecutionSnapshot().runs.find(run => run.id === launch.executionId)?.status
       const missing = Object.entries(launch.requiredToolCalls || {}).filter(([name, count]) => (successfulCalls.get(name)?.size || 0) < count)
@@ -226,7 +227,7 @@ export class ChildAgentController {
       record.snapshot.lastOutcome = requestDeadlineError ? 'failed' : ok ? 'completed' : signal.aborted ? 'interrupted' : 'partial'
       record.snapshot.finalText = text
       record.snapshot.error = ok ? undefined : requestDeadlineError?.message || acceptanceError || 'Child work did not complete fully'
-      return { ok, finalText: text, turns: modelTurns, elapsedMs: Date.now() - startedAt, truncated: !ok, error: record.snapshot.error, evidence: [] }
+      return { ok, finalText: text, turns: modelTurns, elapsedMs: Date.now() - startedAt, truncated: !ok, error: record.snapshot.error, evidence }
     } catch (error) {
       record.snapshot.lastOutcome = requestDeadlineError ? 'failed' : signal.aborted || (error as { aborted?: boolean })?.aborted === true ? 'interrupted' : 'failed'
       record.snapshot.error = requestDeadlineError?.message || (error instanceof Error ? error.message : String(error))
@@ -356,4 +357,57 @@ export class ChildAgentController {
       this.records.set(record.snapshot.agentId, record)
     }
   }
+}
+
+function collectChildRunEvidence(turns: readonly AgentTurn[]): SubAgentEvidence[] {
+  const resultsById = new Map<string, NonNullable<AgentTurn['toolResults']>[number]>()
+  for (const turn of turns) {
+    if (turn.role !== 'tool_result' || !turn.toolResults) continue
+    for (const result of turn.toolResults) {
+      resultsById.set(toolInvocationKey(result.toolCallId, result.operationIdentity), result)
+    }
+  }
+
+  const seen = new Set<string>()
+  const collected: SubAgentEvidence[] = []
+  for (const turn of turns) {
+    if (turn.role !== 'assistant' || !turn.toolCalls?.length) continue
+    for (const call of turn.toolCalls) {
+      const result = resultsById.get(toolInvocationKey(call.id, call.operationIdentity))
+      if (!result || result.isError || toolResultExecutionStatus(result) === 'failed') continue
+      const rawPath = typeof call.arguments.path === 'string' ? call.arguments.path.trim() : ''
+      if (!rawPath) continue
+      if (!['read_file', 'code_navigation', 'edit_file', 'multi_edit', 'write_file', 'replace_file'].includes(call.name)) {
+        continue
+      }
+      const startLine = typeof call.arguments.offset === 'number' && call.arguments.offset >= 1
+        ? Math.floor(call.arguments.offset)
+        : typeof call.arguments.line === 'number' && call.arguments.line >= 1
+          ? Math.floor(call.arguments.line)
+          : 1
+      const limit = typeof call.arguments.limit === 'number' && call.arguments.limit >= 1
+        ? Math.floor(call.arguments.limit)
+        : 1
+      const endLine = call.name === 'read_file' ? startLine + limit - 1 : startLine
+      const dedupeKey = `${rawPath}:${startLine}:${call.name}`
+      if (seen.has(dedupeKey)) continue
+      seen.add(dedupeKey)
+      const preview = (result.output || '')
+        .split('\n')
+        .map(line => line.trim())
+        .filter(Boolean)
+        .slice(0, 3)
+        .join(' ')
+        .slice(0, 320)
+      collected.push({
+        path: rawPath,
+        startLine,
+        endLine,
+        preview,
+        reason: `${call.name} inspected during child execution`,
+      })
+      if (collected.length >= 8) return collected
+    }
+  }
+  return collected
 }

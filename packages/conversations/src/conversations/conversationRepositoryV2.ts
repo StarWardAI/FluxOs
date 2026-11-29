@@ -3,10 +3,10 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { withFileLockSync } from '@fluxos/platform/fileIO'
-import { ConversationEventStoreV2, parseConversationEventV2, type ConversationEventAppendReceiptV2 } from './conversationEventStoreV2'
+import { ConversationEventStoreV2, isModelSurfaceSnapshotPlacement, type ConversationEventAppendReceiptV2 } from './conversationEventStoreV2'
 import { createConversationProjector, projectConversationEvents, type ConversationProjectionReducerState } from './conversationProjections'
 import { conversationJournalVersion } from './conversationJournalIndex'
-import { stableConversationV2Id } from './conversationV2Ids'
+import { isConversationV2Id, stableConversationV2Id } from './conversationV2Ids'
 import type {
   AnyAppendConversationEventV2Input,
   AnyConversationEventV2,
@@ -16,12 +16,11 @@ import type {
 
 const CATALOG_SCHEMA_VERSION = 1 as const
 const SNAPSHOT_SCHEMA_VERSION = 2 as const
-const SEARCH_INDEX_SCHEMA_VERSION = 2 as const
+const SEARCH_INDEX_SCHEMA_VERSION = 3 as const
 const DEFAULT_LIMIT = 50
 const MAX_LIMIT = 200
-const MIN_INCREMENTAL_EVENTS = 128
-const MAX_DELTA_EVENTS = 64
-const MAX_DELTA_BYTES = 256 * 1024
+const MAX_PROJECTION_TAIL_EVENTS = 512
+const MAX_PROJECTION_TAIL_BYTES = 32 * 1024 * 1024
 
 interface ConversationCatalogV2File {
   schemaVersion: typeof CATALOG_SCHEMA_VERSION
@@ -45,27 +44,15 @@ interface ProjectionWatermark {
   journalVersion: string
   baseSeq?: number
   snapshotChecksum?: string
-  deltaChecksum?: string
-}
-
-interface ProjectionDelta {
-  schemaVersion: 1
-  conversationId: string
-  baseSeq: number
-  throughSeq: number
-  journalVersion: string
-  events: AnyConversationEventV2[]
 }
 
 interface CachedProjection {
   conversationId: string
   journalVersion: string
   snapshotVersion: string
-  deltaVersion: string
   baseSeq: number
+  baseJournalBytes: number
   snapshotChecksum: string
-  deltaChecksum?: string
-  events: AnyConversationEventV2[]
   projector: ReturnType<typeof createConversationProjector>
 }
 
@@ -74,6 +61,7 @@ interface ProjectionWatermarks {
   catalogChecksum: string
   searchIndexChecksum: string
   conversations: Record<string, ProjectionWatermark>
+  recovery?: { versions: Record<string, string>; checksum: string }
 }
 
 interface ConversationSearchIndexEntryV2 extends ConversationSearchResultV2 {
@@ -82,6 +70,7 @@ interface ConversationSearchIndexEntryV2 extends ConversationSearchResultV2 {
 
 interface ConversationSearchIndexV2File {
   schemaVersion: typeof SEARCH_INDEX_SCHEMA_VERSION
+  journalVersions: Record<string, string>
   entries: ConversationSearchIndexEntryV2[]
   updatedAt: number
 }
@@ -106,7 +95,7 @@ export interface ConversationListQueryV2 {
   limit?: number
   query?: string
   workspaceId?: string
-  status?: ConversationRecordV2['status']
+  status?: ConversationRecordV2['status'] | readonly ConversationRecordV2['status'][]
   sort?: 'updated_desc' | 'updated_asc' | 'created_desc' | 'created_asc'
 }
 
@@ -155,6 +144,10 @@ function digest(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex')
 }
 
+function journalVersionBytes(version: string): number {
+  return version === 'missing' ? 0 : Number(version.split(':')[2])
+}
+
 function recoveryEventId(kind: string, ...parts: Array<string | number>): string {
   return stableConversationV2Id(`recovery-${kind}`, ...parts)
 }
@@ -187,6 +180,8 @@ function validSearchIndex(value: unknown): value is ConversationSearchIndexV2Fil
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const index = value as Partial<ConversationSearchIndexV2File>
   return index.schemaVersion === SEARCH_INDEX_SCHEMA_VERSION
+    && Boolean(index.journalVersions && typeof index.journalVersions === 'object' && !Array.isArray(index.journalVersions)
+      && Object.values(index.journalVersions).every(version => typeof version === 'string'))
     && Array.isArray(index.entries)
     && index.entries.every(entry => typeof entry?.conversationId === 'string'
       && ['title', 'message', 'tool', 'artifact', 'command'].includes(String(entry.kind))
@@ -208,6 +203,10 @@ function validProjection(value: unknown): value is ConversationTranscriptProject
     && (projection.workspace === null || typeof projection.workspace === 'object')
     && Array.isArray(projection.queuedInputIds)
     && (projection.modelRequests === undefined || (Array.isArray(projection.modelRequests) && projection.modelRequests.every(isModelRequestRecord)))
+    && (projection.modelSurfaceSnapshots === undefined
+      || (Array.isArray(projection.modelSurfaceSnapshots) && projection.modelSurfaceSnapshots.every(isModelSurfaceSnapshotPlacement)))
+    && (projection.preparedCompactionFilesFor === undefined
+      || typeof projection.preparedCompactionFilesFor === 'string' && isConversationV2Id(projection.preparedCompactionFilesFor))
     && Number.isSafeInteger(projection.throughSeq)
 }
 
@@ -278,17 +277,24 @@ export class ConversationRepositoryV2 implements ConversationSearchRepositoryV2 
     this.eventStore = new ConversationEventStoreV2(this.eventsRoot, now, undefined, { onPageRead: options.onEventPageRead, onIndexRead: options.onEventIndexRead })
   }
 
-  append(events: readonly AnyAppendConversationEventV2Input[]): ConversationEventAppendReceiptV2 {
+  append(events: readonly AnyAppendConversationEventV2Input[], onJournalCommit?: () => void): ConversationEventAppendReceiptV2 {
     return withFileLockSync(this.projectionLockPath, () => {
       const conversationId = events[0]?.conversationId
       if (!conversationId) return this.eventStore.append(events)
       this.snapshotPath(conversationId)
       return withFileLockSync(join(this.eventsRoot, `.${conversationId}.lock`), () => {
-        const watermark = this.loadWatermarks().conversations[conversationId]
+        const watermarks = this.loadWatermarks()
+        const watermark = watermarks.conversations[conversationId]
         const previous = watermark?.journalVersion === this.journalVersion(conversationId)
           ? this.loadProjection(conversationId, watermark) : undefined
         try {
-          const receipt = this.eventStore.append(events)
+          let committed: AnyConversationEventV2[] = []
+          const receipt = this.eventStore.append(events, previous ? appended => { committed = appended } : undefined, onJournalCommit)
+          const removedContent = events.some(event => ['item.redacted', 'conversation.rewritten', 'conversation.archived'].includes(event.type))
+          if (removedContent) {
+            rmSync(this.searchIndexPath, { force: true })
+            watermarks.searchIndexChecksum = ''
+          }
           if (receipt.appended === 0) {
             this.ensureProjectionsCurrent(conversationId)
             return receipt
@@ -297,23 +303,13 @@ export class ConversationRepositoryV2 implements ConversationSearchRepositoryV2 
             this.rebuildLocked(conversationId)
             return receipt
           }
-          const appended: AnyConversationEventV2[] = []
-          for (let cursor = receipt.firstSeq - 1; cursor < receipt.lastSeq;) {
-            const page = this.eventStore.read(conversationId, cursor, Math.min(2000, receipt.lastSeq - cursor))
-            if (!page.events.length) throw new Error('Committed conversation events are missing')
-            appended.push(...page.events)
-            cursor = page.events.at(-1)!.seq
-          }
-          previous.projector.apply(appended)
-          this.options.onProjectionReplay?.(appended.length, 'delta')
-          const pending = [...previous.events, ...appended]
-          if (previous.baseSeq >= MIN_INCREMENTAL_EVENTS && pending.length <= MAX_DELTA_EVENTS
-            && Buffer.byteLength(JSON.stringify(pending)) <= MAX_DELTA_BYTES
-            && !appended.some(event => ['item.redacted', 'conversation.rewritten', 'conversation.archived'].includes(event.type))) {
-            this.commitDelta(previous, pending)
-          } else {
-            this.commitProjection(conversationId, previous.projector)
-          }
+          previous.projector.apply(committed)
+          this.options.onProjectionReplay?.(committed.length, 'delta')
+          const journalVersion = this.journalVersion(conversationId)
+          if (removedContent || receipt.lastSeq - previous.baseSeq >= MAX_PROJECTION_TAIL_EVENTS
+            || journalVersionBytes(journalVersion) - previous.baseJournalBytes >= MAX_PROJECTION_TAIL_BYTES) {
+            this.commitProjection(conversationId, previous.projector, watermarks, journalVersion)
+          } else this.advanceProjection(previous, watermarks, journalVersion)
           return receipt
         } catch (error) {
           this.cachedProjection = undefined
@@ -327,13 +323,25 @@ export class ConversationRepositoryV2 implements ConversationSearchRepositoryV2 
     return this.eventStore.read(conversationId, afterSeq, limit)
   }
 
+  private readJournalRange(conversationId: string, afterSeq: number, throughSeq: number): AnyConversationEventV2[] {
+    const events: AnyConversationEventV2[] = []
+    for (let cursor = afterSeq; cursor < throughSeq;) {
+      const page = this.eventStore.read(conversationId, cursor, Math.min(2000, throughSeq - cursor))
+      if (!page.events.length || page.events[0]?.seq !== cursor + 1) throw new Error('Committed conversation events are missing')
+      for (const event of page.events) events.push(event)
+      cursor = page.events.at(-1)!.seq
+    }
+    return events
+  }
+
   list(query: ConversationListQueryV2 = {}): ConversationPageV2 {
     this.ensureProjectionsCurrent()
     const catalog = this.loadCatalog()
     const needle = query.query?.trim().toLocaleLowerCase() ?? ''
+    const statuses = typeof query.status === 'string' ? [query.status] : query.status
     let records = catalog.records.filter(record => (
       (!query.workspaceId || record.workspaceId === query.workspaceId)
-      && (!query.status || record.status === query.status)
+      && (!statuses || statuses.includes(record.status))
       && (!needle || record.title.toLocaleLowerCase().includes(needle) || record.tags.some(tag => tag.toLocaleLowerCase().includes(needle)))
     ))
     const sort = query.sort ?? 'updated_desc'
@@ -388,10 +396,10 @@ export class ConversationRepositoryV2 implements ConversationSearchRepositoryV2 
     return clone(projection)
   }
 
-  private commitProjection(conversationId: string, projector: ReturnType<typeof createConversationProjector>): void {
+  private commitProjection(conversationId: string, projector: ReturnType<typeof createConversationProjector>,
+    watermarks = this.loadWatermarks(), journalVersion = this.journalVersion(conversationId)): void {
     this.cachedProjection = undefined
     const { projection, reducer } = projector.snapshot()
-    const journalVersion = this.journalVersion(conversationId)
     const snapshot: ConversationProjectionSnapshotV2 = {
       schemaVersion: SNAPSHOT_SCHEMA_VERSION,
       conversationId,
@@ -403,57 +411,48 @@ export class ConversationRepositoryV2 implements ConversationSearchRepositoryV2 
       reducer,
     }
     atomicJson(this.snapshotPath(conversationId), snapshot)
-    if (projection.conversation) this.updateCatalog(projection.conversation)
-    this.updateSearchIndex(conversationId, projection)
-    const watermarks = this.loadWatermarks()
+    if (projection.conversation) this.updateCatalog(projection.conversation, watermarks)
     watermarks.conversations[conversationId] = { throughSeq: projection.throughSeq, journalVersion, baseSeq: projection.throughSeq, snapshotChecksum: snapshot.checksum }
-    // Publish the checkpoint only after every derived view has been committed.
+    // Publish the checkpoint only after the snapshot and catalog have been committed.
     atomicJson(this.watermarksPath, watermarks)
-    this.cacheProjection(conversationId, projector, watermarks.conversations[conversationId]!, [])
+    this.cacheProjection(conversationId, projector, watermarks.conversations[conversationId]!, journalVersionBytes(journalVersion))
   }
 
-  private commitDelta(previous: CachedProjection, events: AnyConversationEventV2[]): void {
+  private advanceProjection(previous: CachedProjection, watermarks: ProjectionWatermarks, journalVersion: string): void {
     this.cachedProjection = undefined
     const conversationId = previous.conversationId
     const projection = previous.projector.projection
-    const journalVersion = this.journalVersion(conversationId)
-    const delta: ProjectionDelta = { schemaVersion: 1, conversationId, baseSeq: previous.baseSeq, throughSeq: projection.throughSeq, journalVersion, events }
-    const deltaChecksum = digest(delta)
-    atomicJson(this.deltaPath(conversationId), { ...delta, checksum: deltaChecksum })
-    if (projection.conversation) this.updateCatalog(projection.conversation)
-    const watermarks = this.loadWatermarks()
+    if (projection.conversation) this.updateCatalog(projection.conversation, watermarks)
     watermarks.conversations[conversationId] = {
       throughSeq: projection.throughSeq, journalVersion, baseSeq: previous.baseSeq,
-      snapshotChecksum: previous.snapshotChecksum, deltaChecksum,
+      snapshotChecksum: previous.snapshotChecksum,
     }
-    // Search overlays this committed delta on its base index until the next full checkpoint.
+    // The durable journal already contains the tail; the watermark only records its extent.
     atomicJson(this.watermarksPath, watermarks)
-    this.cacheProjection(conversationId, previous.projector, watermarks.conversations[conversationId]!, events)
+    this.cacheProjection(conversationId, previous.projector, watermarks.conversations[conversationId]!, previous.baseJournalBytes)
   }
 
-  private cacheProjection(conversationId: string, projector: ReturnType<typeof createConversationProjector>, watermark: ProjectionWatermark, events: AnyConversationEventV2[]): CachedProjection {
+  private cacheProjection(conversationId: string, projector: ReturnType<typeof createConversationProjector>,
+    watermark: ProjectionWatermark, baseJournalBytes: number): CachedProjection {
     this.cachedProjection = {
-      conversationId, projector, events, journalVersion: watermark.journalVersion,
-      baseSeq: watermark.baseSeq!, snapshotChecksum: watermark.snapshotChecksum!, deltaChecksum: watermark.deltaChecksum,
+      conversationId, projector, journalVersion: watermark.journalVersion,
+      baseSeq: watermark.baseSeq!, baseJournalBytes, snapshotChecksum: watermark.snapshotChecksum!,
       snapshotVersion: conversationJournalVersion(this.snapshotPath(conversationId)),
-      deltaVersion: watermark.deltaChecksum ? conversationJournalVersion(this.deltaPath(conversationId)) : 'unused',
     }
     return this.cachedProjection
   }
 
   private loadProjection(conversationId: string, watermark: ProjectionWatermark): CachedProjection | undefined {
     if (!Number.isSafeInteger(watermark.baseSeq) || watermark.baseSeq! < 0 || watermark.baseSeq! > watermark.throughSeq
+      || watermark.throughSeq - watermark.baseSeq! >= MAX_PROJECTION_TAIL_EVENTS
       || typeof watermark.snapshotChecksum !== 'string') return undefined
     const cached = this.cachedProjection
     const path = this.snapshotPath(conversationId)
-    const deltaPath = this.deltaPath(conversationId)
     try {
       if (cached?.conversationId === conversationId && cached.journalVersion === watermark.journalVersion
         && cached.baseSeq === watermark.baseSeq && cached.snapshotChecksum === watermark.snapshotChecksum
-        && cached.deltaChecksum === watermark.deltaChecksum
         && cached.projector.projection.throughSeq === watermark.throughSeq
-        && cached.snapshotVersion === conversationJournalVersion(path)
-        && cached.deltaVersion === (watermark.deltaChecksum ? conversationJournalVersion(deltaPath) : 'unused')) return cached
+        && cached.snapshotVersion === conversationJournalVersion(path)) return cached
       this.cachedProjection = undefined
       this.options.onRead?.('snapshot', path)
       const snapshot = JSON.parse(readFileSync(path, 'utf8')) as ConversationProjectionSnapshotV2
@@ -462,29 +461,20 @@ export class ConversationRepositoryV2 implements ConversationSearchRepositoryV2 
         || snapshot.throughSeq !== watermark.baseSeq || snapshot.throughSeq !== snapshot.projection.throughSeq
         || snapshot.checksum !== watermark.snapshotChecksum || snapshot.checksum !== digest({ projection: snapshot.projection, reducer: snapshot.reducer })) return undefined
       const projector = createConversationProjector({ projection: snapshot.projection, reducer: snapshot.reducer })
-      let events: AnyConversationEventV2[] = []
+      const baseJournalBytes = journalVersionBytes(snapshot.journalVersion)
+      const tailBytes = journalVersionBytes(watermark.journalVersion) - baseJournalBytes
+      if (!Number.isSafeInteger(tailBytes) || tailBytes < 0 || tailBytes >= MAX_PROJECTION_TAIL_BYTES) return undefined
       if (watermark.baseSeq !== watermark.throughSeq) {
-        if (statSync(deltaPath).size > MAX_DELTA_BYTES + 4096) return undefined
-        const { checksum, ...delta } = JSON.parse(readFileSync(deltaPath, 'utf8')) as ProjectionDelta & { checksum: string }
-        if (delta.schemaVersion !== 1 || delta.conversationId !== conversationId || delta.baseSeq !== watermark.baseSeq
-          || delta.throughSeq !== watermark.throughSeq || delta.journalVersion !== watermark.journalVersion
-          || checksum !== watermark.deltaChecksum || checksum !== digest(delta) || !Array.isArray(delta.events)
-          || delta.events.length !== watermark.throughSeq - watermark.baseSeq! || delta.events.length > MAX_DELTA_EVENTS) return undefined
-        events = delta.events.map(parseConversationEventV2)
-        if (events.some((event, index) => event.conversationId !== conversationId || event.seq !== watermark.baseSeq! + index + 1
-          || (snapshot.projection.conversation && event.profileId !== snapshot.projection.conversation.profileId))) return undefined
+        const events = this.readJournalRange(conversationId, watermark.baseSeq!, watermark.throughSeq)
+        if (snapshot.projection.conversation && events.some(event => event.profileId !== snapshot.projection.conversation!.profileId)) return undefined
         projector.apply(events)
         this.options.onProjectionReplay?.(events.length, 'delta')
-      } else if (snapshot.journalVersion !== watermark.journalVersion || watermark.deltaChecksum !== undefined) return undefined
-      return this.cacheProjection(conversationId, projector, watermark, events)
+      } else if (snapshot.journalVersion !== watermark.journalVersion) return undefined
+      return this.cacheProjection(conversationId, projector, watermark, baseJournalBytes)
     } catch {
       this.cachedProjection = undefined
       return undefined
     }
-  }
-
-  private deltaPath(conversationId: string): string {
-    return join(this.snapshotsRoot, `${conversationId}.delta.json`)
   }
 
   rebuildCatalog(): ConversationCatalogV2File {
@@ -500,9 +490,16 @@ export class ConversationRepositoryV2 implements ConversationSearchRepositoryV2 
         projectConversationEvents(this.eventStore.readAll(conversationId)))
       if (projection.conversation) records.push(projection.conversation)
     }
+    return this.writeCatalog(records)
+  }
+
+  private writeCatalog(records: ConversationRecordV2[], recoveryVersions?: Record<string, string>): ConversationCatalogV2File {
     const catalog = { schemaVersion: CATALOG_SCHEMA_VERSION, records, updatedAt: this.now() } satisfies ConversationCatalogV2File
     atomicJson(this.catalogPath, catalog)
-    this.publishCacheChecksum('catalogChecksum', catalog.records)
+    const watermarks = this.loadWatermarks()
+    watermarks.catalogChecksum = digest(catalog.records)
+    if (recoveryVersions) watermarks.recovery = { versions: recoveryVersions, checksum: digest(recoveryVersions) }
+    atomicJson(this.watermarksPath, watermarks)
     return clone(catalog)
   }
 
@@ -541,9 +538,9 @@ export class ConversationRepositoryV2 implements ConversationSearchRepositoryV2 
       searchEntries.push(...this.searchEntries(projection))
     }
     atomicJson(this.catalogPath, { schemaVersion: CATALOG_SCHEMA_VERSION, records, updatedAt: this.now() } satisfies ConversationCatalogV2File)
-    atomicJson(this.searchIndexPath, { schemaVersion: SEARCH_INDEX_SCHEMA_VERSION, entries: searchEntries, updatedAt: this.now() } satisfies ConversationSearchIndexV2File)
     watermarks.catalogChecksum = digest(records)
-    watermarks.searchIndexChecksum = digest(searchEntries)
+    const journalVersions = Object.fromEntries(Object.entries(watermarks.conversations).map(([id, value]) => [id, value.journalVersion]))
+    this.writeSearchIndex(journalVersions, searchEntries, watermarks)
     atomicJson(this.watermarksPath, watermarks)
     return { conversations: records.length, events: eventCount, searchEntries: searchEntries.length }
   }
@@ -559,15 +556,7 @@ export class ConversationRepositoryV2 implements ConversationSearchRepositoryV2 
     const allowedKinds = request.kinds?.length ? new Set(request.kinds) : undefined
     const limit = Math.min(Math.max(1, request.limit ?? 50), 200)
     return withFileLockSync(this.projectionLockPath, () => {
-      const watermarks = this.ensureProjectionsCurrent()
-      let entries = this.loadSearchIndex().entries
-      const pending = Object.entries(watermarks.conversations).filter(([, mark]) => mark.baseSeq !== undefined && mark.baseSeq < mark.throughSeq)
-      const ids = new Set(pending.map(([id]) => id))
-      if (ids.size) {
-        entries = entries.filter(entry => !ids.has(entry.conversationId))
-        for (const id of ids) entries.push(...this.searchEntries(this.projection(id)))
-      }
-      return entries
+      return this.loadCurrentSearchEntries()
         .filter(entry => entry.text.includes(needle)
           && (!request.workspaceId || entry.workspaceId === request.workspaceId)
           && (request.from === undefined || entry.occurredAt >= request.from)
@@ -580,71 +569,100 @@ export class ConversationRepositoryV2 implements ConversationSearchRepositoryV2 
   }
 
   recoverInterruptedConversations(): ConversationRepositoryRecoveryReceiptV2 {
-    const repairedJournals: string[] = []
-    const recoveredConversations: string[] = []
-    let interruptedRuns = 0
-    let interruptedItems = 0
-    for (const entry of readdirSync(this.eventsRoot, { withFileTypes: true })) {
-      if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue
-      const conversationId = entry.name.slice(0, -'.jsonl'.length)
-      const recovery = this.eventStore.recover(conversationId)
-      if (recovery.repaired) repairedJournals.push(conversationId)
-      const projection = projectConversationEvents(this.eventStore.readAll(conversationId))
-      if (!projection.conversation) continue
-      const activeRuns = projection.runs.filter(run => ['pending', 'running', 'waiting'].includes(run.status))
-      const activeItems = projection.items.filter(item => ['pending', 'running'].includes(item.status))
-      if (!recovery.repaired && activeRuns.length === 0 && activeItems.length === 0) continue
-      const at = this.now()
-      const reason = recovery.repaired ? 'Conversation journal tail was repaired after an interrupted write.' : 'Conversation runtime stopped before active work completed.'
-      const inputs: AnyAppendConversationEventV2Input[] = [{
-        eventId: recoveryEventId('recovery-detected', conversationId, projection.throughSeq),
+    return withFileLockSync(this.projectionLockPath, () => this.recoverInterruptedConversationsLocked())
+  }
+
+  /** Called only by a process that owns this conversation's runtime lease. */
+  recoverInterruptedConversation(conversationId: string): void {
+    this.snapshotPath(conversationId)
+    withFileLockSync(this.projectionLockPath, () =>
+      withFileLockSync(join(this.eventsRoot, `.${conversationId}.lock`), () => {
+        const receipt: ConversationRepositoryRecoveryReceiptV2 = {
+          repairedJournals: [], interruptedRuns: 0, interruptedItems: 0, recoveredConversations: [],
+        }
+        this.recoverConversation(conversationId, receipt)
+      }))
+  }
+
+  private recoverInterruptedConversationsLocked(): ConversationRepositoryRecoveryReceiptV2 {
+    const receipt: ConversationRepositoryRecoveryReceiptV2 = {
+      repairedJournals: [], interruptedRuns: 0, interruptedItems: 0, recoveredConversations: [],
+    }
+    const watermarks = this.loadWatermarks()
+    const previous = watermarks.recovery
+    const verified = previous?.versions && typeof previous.versions === 'object' && !Array.isArray(previous.versions)
+      && previous.checksum === digest(previous.versions) ? previous.versions : undefined
+    const catalog = verified ? this.readCatalog(watermarks.catalogChecksum) : undefined
+    const knownRecords = new Map(catalog?.records.map(record => [record.id, record]))
+    const records: ConversationRecordV2[] = []
+    const versions: Record<string, string> = Object.create(null)
+    for (const conversationId of this.journalIds()) {
+      this.snapshotPath(conversationId)
+      withFileLockSync(join(this.eventsRoot, `.${conversationId}.lock`), () => {
+        const known = knownRecords.get(conversationId)
+        const checkedVersion = known && verified && Object.hasOwn(verified, conversationId)
+          ? verified[conversationId] : undefined
+        const journalVersion = this.journalVersion(conversationId)
+        const reusable = known && checkedVersion === journalVersion
+        // A checkpoint can skip replay only while the verified journal is unchanged.
+        // The journal lock also covers the full recovery and the version published for it.
+        const record = reusable ? known : this.recoverConversation(conversationId, receipt)
+        if (!record) return
+        records.push(record)
+        versions[conversationId] = reusable ? journalVersion : this.journalVersion(conversationId)
+      })
+    }
+    this.writeCatalog(records, versions)
+    return receipt
+  }
+
+  private recoverConversation(conversationId: string, receipt: ConversationRepositoryRecoveryReceiptV2): ConversationRecordV2 | undefined {
+    const { recovery, events } = this.eventStore.recoverAndRead(conversationId)
+    if (recovery.repaired) receipt.repairedJournals.push(conversationId)
+    const projection = projectConversationEvents(events)
+    if (!projection.conversation) return undefined
+    const activeRuns = projection.runs.filter(run => ['pending', 'running', 'waiting', 'stopping'].includes(run.status))
+    const activeItems = projection.items.filter(item => ['pending', 'running'].includes(item.status))
+    const answerTurnIds = new Set(projection.items.filter(item => item.kind === 'assistant_message' && item.status !== 'redacted').map(item => item.turnId))
+    const activeAnswers = projection.turns.filter(turn => turn.role === 'assistant' && turn.status === 'started' && answerTurnIds.has(turn.id))
+    if (!recovery.repaired && activeRuns.length === 0 && activeItems.length === 0 && activeAnswers.length === 0) {
+      return projection.conversation
+    }
+    const at = this.now()
+    const reason = recovery.repaired ? 'Conversation journal tail was repaired after an interrupted write.' : 'Conversation runtime stopped before active work completed.'
+    const inputs: AnyAppendConversationEventV2Input[] = [{
+      eventId: recoveryEventId('recovery-detected', conversationId, projection.throughSeq),
+      profileId: projection.conversation.profileId,
+      conversationId,
+      workspaceId: projection.conversation.workspaceId ?? undefined,
+      source: 'recovery',
+      provenance: 'restored',
+      type: 'recovery.detected',
+      at,
+      payload: {
+        reason,
+        throughSeq: recovery.throughSeq,
+        preservedCorruptCopy: recovery.corruptCopyPath ? recovery.corruptCopyPath.split(/[\\/]/u).at(-1) : undefined,
+      },
+    }]
+    for (const run of activeRuns) {
+      inputs.push({
+        eventId: recoveryEventId('run-recovered', conversationId, run.id, projection.throughSeq),
         profileId: projection.conversation.profileId,
         conversationId,
         workspaceId: projection.conversation.workspaceId ?? undefined,
+        runId: run.id,
         source: 'recovery',
         provenance: 'restored',
-        type: 'recovery.detected',
+        type: 'run.recovered',
         at,
-        payload: {
-          reason,
-          throughSeq: recovery.throughSeq,
-          preservedCorruptCopy: recovery.corruptCopyPath ? recovery.corruptCopyPath.split(/[\\/]/u).at(-1) : undefined,
-        },
-      }]
-      for (const run of activeRuns) {
+        payload: { reason, recoveredAt: at },
+      })
+    }
+    for (const item of activeItems) {
+      if (item.kind === 'approval') {
         inputs.push({
-          eventId: recoveryEventId('run-recovered', conversationId, run.id, projection.throughSeq),
-          profileId: projection.conversation.profileId,
-          conversationId,
-          workspaceId: projection.conversation.workspaceId ?? undefined,
-          runId: run.id,
-          source: 'recovery',
-          provenance: 'restored',
-          type: 'run.recovered',
-          at,
-          payload: { reason, recoveredAt: at },
-        })
-      }
-      for (const item of activeItems) {
-        if (item.kind === 'approval') {
-          inputs.push({
-            eventId: recoveryEventId('approval-cancelled', conversationId, item.payload.requestId, projection.throughSeq),
-            profileId: projection.conversation.profileId,
-            conversationId,
-            workspaceId: projection.conversation.workspaceId ?? undefined,
-            runId: item.runId,
-            turnId: item.turnId,
-            itemId: item.id,
-            source: 'recovery',
-            provenance: 'restored',
-            type: 'approval.cancelled',
-            at,
-            payload: { requestId: item.payload.requestId, reason: 'Pending approval was cancelled because the previous runtime stopped.' },
-          })
-          continue
-        }
-        inputs.push({
-          eventId: recoveryEventId('item-recovered', conversationId, item.id, projection.throughSeq),
+          eventId: recoveryEventId('approval-cancelled', conversationId, item.payload.requestId, projection.throughSeq),
           profileId: projection.conversation.profileId,
           conversationId,
           workspaceId: projection.conversation.workspaceId ?? undefined,
@@ -653,45 +671,72 @@ export class ConversationRepositoryV2 implements ConversationSearchRepositoryV2 
           itemId: item.id,
           source: 'recovery',
           provenance: 'restored',
-          type: 'item.completed',
+          type: 'approval.cancelled',
           at,
-          payload: { status: 'interrupted', completedAt: at },
+          payload: { requestId: item.payload.requestId, reason: 'Pending approval was cancelled because the previous runtime stopped.' },
         })
+        continue
       }
       inputs.push({
-        eventId: recoveryEventId('recovery-applied', conversationId, projection.throughSeq),
+        eventId: recoveryEventId('item-recovered', conversationId, item.id, projection.throughSeq),
         profileId: projection.conversation.profileId,
         conversationId,
         workspaceId: projection.conversation.workspaceId ?? undefined,
+        runId: item.runId,
+        turnId: item.turnId,
+        itemId: item.id,
         source: 'recovery',
         provenance: 'restored',
-        type: 'recovery.applied',
+        type: 'item.completed',
         at,
-        payload: { reason, throughSeq: recovery.throughSeq },
+        payload: { status: 'interrupted', completedAt: at },
       })
-      this.append(inputs)
-      interruptedRuns += activeRuns.length
-      interruptedItems += activeItems.length
-      recoveredConversations.push(conversationId)
     }
-    this.rebuildCatalog()
-    return { repairedJournals, interruptedRuns, interruptedItems, recoveredConversations }
+    for (const turn of activeAnswers) {
+      inputs.push({
+        eventId: recoveryEventId('turn-recovered', conversationId, turn.id, projection.throughSeq),
+        profileId: projection.conversation.profileId,
+        conversationId,
+        workspaceId: projection.conversation.workspaceId ?? undefined,
+        runId: turn.runId,
+        turnId: turn.id,
+        source: 'recovery',
+        provenance: 'restored',
+        type: 'turn.completed',
+        at,
+        payload: { interrupted: true, completedAt: at },
+      })
+    }
+    inputs.push({
+      eventId: recoveryEventId('recovery-applied', conversationId, projection.throughSeq),
+      profileId: projection.conversation.profileId,
+      conversationId,
+      workspaceId: projection.conversation.workspaceId ?? undefined,
+      source: 'recovery',
+      provenance: 'restored',
+      type: 'recovery.applied',
+      at,
+      payload: { reason, throughSeq: recovery.throughSeq },
+    })
+    this.append(inputs)
+    const recovered = this.selectProjection(conversationId, value => value.conversation!)
+    receipt.interruptedRuns += activeRuns.length
+    receipt.interruptedItems += activeItems.length
+    receipt.recoveredConversations.push(conversationId)
+    return recovered
   }
 
-  private publishCacheChecksum(field: 'catalogChecksum' | 'searchIndexChecksum', values: unknown): void {
-    const watermarks = this.loadWatermarks()
-    watermarks[field] = digest(values)
-    atomicJson(this.watermarksPath, watermarks)
-  }
-
-  private loadCatalog(): ConversationCatalogV2File {
-    if (!existsSync(this.catalogPath)) return this.rebuildCatalog()
+  private readCatalog(catalogChecksum: string): ConversationCatalogV2File | undefined {
+    if (!existsSync(this.catalogPath)) return undefined
     try {
       this.options.onRead?.('catalog', this.catalogPath)
       const value: unknown = JSON.parse(readFileSync(this.catalogPath, 'utf8'))
-      if (validCatalog(value) && digest(value.records) === this.loadWatermarks().catalogChecksum) return value
+      if (validCatalog(value) && digest(value.records) === catalogChecksum) return value
     } catch {}
-    return this.rebuildCatalog()
+  }
+
+  private loadCatalog(catalogChecksum = this.loadWatermarks().catalogChecksum): ConversationCatalogV2File {
+    return this.readCatalog(catalogChecksum) ?? this.rebuildCatalog()
   }
 
   private journalVersion(conversationId: string): string {
@@ -721,11 +766,7 @@ export class ConversationRepositoryV2 implements ConversationSearchRepositoryV2 
   private ensureProjectionsCurrent(conversationId?: string): ProjectionWatermarks {
     return withFileLockSync(this.projectionLockPath, () => {
       let watermarks = this.loadWatermarks()
-      const ids = conversationId === undefined
-        ? readdirSync(this.eventsRoot, { withFileTypes: true })
-          .filter(entry => entry.isFile() && entry.name.endsWith('.jsonl'))
-          .map(entry => entry.name.slice(0, -'.jsonl'.length))
-        : [conversationId]
+      const ids = conversationId === undefined ? this.journalIds() : [conversationId]
       for (const id of ids) {
         this.snapshotPath(id)
         if (watermarks.conversations[id]?.journalVersion === this.journalVersion(id)) continue
@@ -736,51 +777,55 @@ export class ConversationRepositoryV2 implements ConversationSearchRepositoryV2 
     })
   }
 
-  private updateCatalog(record: ConversationRecordV2): void {
-    const catalog = this.loadCatalog()
+  private journalIds(): string[] {
+    return readdirSync(this.eventsRoot, { withFileTypes: true })
+      .filter(entry => entry.isFile() && entry.name.endsWith('.jsonl'))
+      .map(entry => entry.name.slice(0, -'.jsonl'.length))
+  }
+
+  private updateCatalog(record: ConversationRecordV2, watermarks: ProjectionWatermarks): void {
+    const catalog = this.loadCatalog(watermarks.catalogChecksum)
     const index = catalog.records.findIndex(candidate => candidate.id === record.id)
     if (index >= 0) catalog.records[index] = clone(record)
     else catalog.records.push(clone(record))
     catalog.updatedAt = this.now()
     atomicJson(this.catalogPath, catalog)
-    this.publishCacheChecksum('catalogChecksum', catalog.records)
+    watermarks.catalogChecksum = digest(catalog.records)
   }
 
-  private loadSearchIndex(): ConversationSearchIndexV2File {
-    if (!existsSync(this.searchIndexPath)) {
-      this.rebuildSearchIndex()
-    }
+  private loadSearchIndex(checksum: string): ConversationSearchIndexV2File | undefined {
+    if (!checksum) return undefined
     try {
       this.options.onRead?.('search-index', this.searchIndexPath)
       const value: unknown = JSON.parse(readFileSync(this.searchIndexPath, 'utf8'))
-      if (validSearchIndex(value) && digest(value.entries) === this.loadWatermarks().searchIndexChecksum) return value
+      if (validSearchIndex(value) && digest({ journalVersions: value.journalVersions, entries: value.entries }) === checksum) return value
     } catch {}
-    return this.rebuildSearchIndex()
   }
 
-  private rebuildSearchIndex(): ConversationSearchIndexV2File {
-    return withFileLockSync(this.projectionLockPath, () => this.rebuildSearchIndexLocked())
-  }
+  private loadCurrentSearchEntries(): ConversationSearchIndexEntryV2[] {
+    const watermarks = this.ensureProjectionsCurrent()
+    const ids = this.journalIds().filter(id => Object.hasOwn(watermarks.conversations, id))
+    const journalVersions = Object.fromEntries(ids.map(id => [id, watermarks.conversations[id]!.journalVersion]))
+    const cached = this.loadSearchIndex(watermarks.searchIndexChecksum)
+    const changed = ids.filter(id => cached?.journalVersions[id] !== journalVersions[id])
+    if (cached && changed.length === 0 && Object.keys(cached.journalVersions).length === ids.length) return cached.entries
 
-  private rebuildSearchIndexLocked(): ConversationSearchIndexV2File {
-    const entries: ConversationSearchIndexEntryV2[] = []
-    for (const entry of readdirSync(this.eventsRoot, { withFileTypes: true })) {
-      if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue
-      const conversationId = entry.name.slice(0, -'.jsonl'.length)
-      entries.push(...withFileLockSync(join(this.eventsRoot, `.${conversationId}.lock`), () =>
-        this.searchEntries(projectConversationEvents(this.eventStore.readAll(conversationId)))))
+    const stableIds = new Set(ids)
+    const changedIds = new Set(changed)
+    const entries = cached?.entries.filter(entry => stableIds.has(entry.conversationId) && !changedIds.has(entry.conversationId)) ?? []
+    for (const id of changed) {
+      const searched = this.selectProjection(id, projection => this.searchEntries(projection))
+      for (const entry of searched) entries.push(entry)
     }
-    const index = { schemaVersion: SEARCH_INDEX_SCHEMA_VERSION, entries, updatedAt: this.now() } satisfies ConversationSearchIndexV2File
-    atomicJson(this.searchIndexPath, index)
-    this.publishCacheChecksum('searchIndexChecksum', index.entries)
-    return index
+    const current = this.loadWatermarks()
+    this.writeSearchIndex(journalVersions, entries, current)
+    atomicJson(this.watermarksPath, current)
+    return entries
   }
 
-  private updateSearchIndex(conversationId: string, projection: ConversationTranscriptProjectionV2): void {
-    const entries = this.loadSearchIndex().entries.filter(entry => entry.conversationId !== conversationId)
-    entries.push(...this.searchEntries(projection))
-    atomicJson(this.searchIndexPath, { schemaVersion: SEARCH_INDEX_SCHEMA_VERSION, entries, updatedAt: this.now() } satisfies ConversationSearchIndexV2File)
-    this.publishCacheChecksum('searchIndexChecksum', entries)
+  private writeSearchIndex(journalVersions: Record<string, string>, entries: ConversationSearchIndexEntryV2[], watermarks: ProjectionWatermarks): void {
+    atomicJson(this.searchIndexPath, { schemaVersion: SEARCH_INDEX_SCHEMA_VERSION, journalVersions, entries, updatedAt: this.now() } satisfies ConversationSearchIndexV2File)
+    watermarks.searchIndexChecksum = digest({ journalVersions, entries })
   }
 
   private searchEntries(projection: ConversationTranscriptProjectionV2): ConversationSearchIndexEntryV2[] {

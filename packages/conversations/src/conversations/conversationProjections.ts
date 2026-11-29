@@ -80,6 +80,8 @@ export function createConversationProjector(checkpoint?: ConversationProjectionC
             .filter(turn => retainedTurnIds.has(turn.id) && turn.runId)
             .map(turn => turn.runId!))
           projection.turns = projection.turns.filter(turn => retainedTurnIds.has(turn.id))
+          delete projection.modelSurfaceSnapshots
+          delete projection.preparedCompactionFilesFor
           projection.runs = projection.runs.filter(run => retainedRunIds.has(run.id))
           projection.items = projection.items.filter(item => (
             item.turnId ? retainedTurnIds.has(item.turnId) : !item.runId || retainedRunIds.has(item.runId)
@@ -135,7 +137,7 @@ export function createConversationProjector(checkpoint?: ConversationProjectionC
         case 'run.completed': {
           const run = event.runId ? runById.get(event.runId) : undefined
           if (run) Object.assign(run, clone(event.payload), { updatedAt: event.payload.completedAt })
-          if (projection.conversation && !projection.runs.some(candidate => candidate.status === 'running' || candidate.status === 'waiting')) {
+          if (projection.conversation && !projection.runs.some(candidate => candidate.status === 'running' || candidate.status === 'waiting' || candidate.status === 'stopping')) {
             projection.conversation.status = workspaceRequired || !projection.conversation.workspaceId ? 'needs_workspace' : 'idle'
           }
           break
@@ -148,7 +150,7 @@ export function createConversationProjector(checkpoint?: ConversationProjectionC
             segment.outcome = 'interrupted'
           }
           if (run) Object.assign(run, { status: 'interrupted' as const, updatedAt: event.payload.recoveredAt, completedAt: event.payload.recoveredAt, recoveredFromPersistence: true })
-          if (projection.conversation && !projection.runs.some(candidate => candidate.status === 'running' || candidate.status === 'waiting')) {
+          if (projection.conversation && !projection.runs.some(candidate => candidate.status === 'running' || candidate.status === 'waiting' || candidate.status === 'stopping')) {
             projection.conversation.status = workspaceRequired || !projection.conversation.workspaceId ? 'needs_workspace' : 'idle'
           }
           break
@@ -174,10 +176,25 @@ export function createConversationProjector(checkpoint?: ConversationProjectionC
           }
           break
         }
+        case 'turn.context_updated': {
+          const turn = event.turnId ? turnById.get(event.turnId) : undefined
+          if (turn?.role === 'user') turn.metadata = { ...turn.metadata, runtimeContext: event.payload.runtimeContext }
+          break
+        }
+        case 'model.surface_updated': {
+          const snapshots = projection.modelSurfaceSnapshots ??= []
+          const { relocate, appended, preparedCompactionFilesFor } = event.payload
+          if (preparedCompactionFilesFor !== undefined) projection.preparedCompactionFilesFor = preparedCompactionFilesFor
+          if (relocate !== undefined) {
+            for (const placement of snapshots) placement.after = clone(relocate)
+          }
+          for (const placement of appended) snapshots.push(clone(placement))
+          break
+        }
         case 'turn.completed': {
           const turn = event.turnId ? turnById.get(event.turnId) : undefined
           if (turn) Object.assign(turn, { status: event.payload.interrupted ? 'interrupted' as const : 'completed' as const, completedAt: event.payload.completedAt })
-          if (turn && event.payload.metadata) turn.metadata = clone(event.payload.metadata)
+          if (turn && event.payload.metadata) turn.metadata = { ...turn.metadata, ...clone(event.payload.metadata) }
           break
         }
         case 'item.created': {
@@ -218,6 +235,14 @@ export function createConversationProjector(checkpoint?: ConversationProjectionC
             item.status = event.payload.status ?? item.status
             item.updatedAt = event.payload.updatedAt
             if (event.payload.payload) item.payload = clone(event.payload.payload) as never
+          }
+          break
+        }
+        case 'item.text_appended': {
+          const item = event.itemId ? itemById.get(event.itemId) : undefined
+          if (item?.kind === 'assistant_message' && item.status === 'running' && item.turnId === event.turnId) {
+            item.payload.text += event.payload.text
+            item.updatedAt = event.at
           }
           break
         }
@@ -301,8 +326,13 @@ export function createConversationProjector(checkpoint?: ConversationProjectionC
           if (item?.kind === 'context_compaction') {
             item.status = 'completed'
             item.updatedAt = event.at
-            if (event.payload.summary !== undefined) item.payload.summary = event.payload.summary
+            const summary = event.payload.checkpoint?.segment.summary ?? event.payload.summary
+            if (summary !== undefined) item.payload.summary = summary
             if (event.payload.model !== undefined) item.payload.model = event.payload.model
+            if (event.payload.checkpoint !== undefined) item.payload.checkpoint = clone(event.payload.checkpoint)
+            if (event.payload.snapshotAnchor !== undefined) {
+              for (const placement of projection.modelSurfaceSnapshots ?? []) placement.after = clone(event.payload.snapshotAnchor)
+            }
           }
           break
         }

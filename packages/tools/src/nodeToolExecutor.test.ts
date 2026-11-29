@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { CommandOutput, Result } from '@fluxos/contracts/toolExecutor'
 import { commandProcessOutcome } from '@fluxos/contracts/toolResultData'
 import { NodeToolExecutor } from './nodeToolExecutor'
+import { listOwnedBackgroundCommands } from './backgroundCommandOwnership'
 import { RuntimeTaskManager } from './runtimeTaskManager'
 import { WebResearchService } from './webResearchService'
 import { hashText } from '@fluxos/platform/fileIO'
@@ -119,6 +120,28 @@ describe('NodeToolExecutor file and process lifecycle', () => {
     expect(read).toEqual({ success: false, error: 'Path is not a file' })
   }))
 
+  it('scrubs host provider and cloud API secrets from child shell environments unless explicitly overridden', async () => withWorkspace(async ({ workspace }) => {
+    const previousOpenAI = process.env.OPENAI_API_KEY
+    const previousCloud = process.env.FLUXAGENT_CLOUD_SECRET
+    process.env.OPENAI_API_KEY = 'sk-host-secret-leak'
+    process.env.FLUXAGENT_CLOUD_SECRET = 'cloud-secret-leak'
+    try {
+      const executor = new NodeToolExecutor(workspace, { capabilityProfile: 'danger-full-access' })
+      const leaked = await executor.executeCommand('node -e "process.stdout.write(String(process.env.OPENAI_API_KEY || \'\') + \'|\' + String(process.env.FLUXAGENT_CLOUD_SECRET || \'\'))"', workspace, undefined, shellTimeout)
+      expect(leaked.success).toBe(true)
+      expect(leaked.data?.stdout).toBe('|')
+
+      const explicit = await executor.executeCommand('node -e "process.stdout.write(String(process.env.OPENAI_API_KEY || \'\'))"', workspace, { OPENAI_API_KEY: 'explicit-test-key' }, shellTimeout)
+      expect(explicit.success).toBe(true)
+      expect(explicit.data?.stdout).toBe('explicit-test-key')
+    } finally {
+      if (previousOpenAI === undefined) delete process.env.OPENAI_API_KEY
+      else process.env.OPENAI_API_KEY = previousOpenAI
+      if (previousCloud === undefined) delete process.env.FLUXAGENT_CLOUD_SECRET
+      else process.env.FLUXAGENT_CLOUD_SECRET = previousCloud
+    }
+  }), shellTestTimeout)
+
   it('uses optimistic version checks and preserves concurrent edits', async () => withWorkspace(async ({ workspace }) => {
     const filePath = join(workspace, 'inside.txt')
     writeFileSync(filePath, 'first', 'utf-8')
@@ -133,6 +156,12 @@ describe('NodeToolExecutor file and process lifecycle', () => {
     expect(conflict.error).toContain('changed since it was read')
     expect(createConflict.success).toBe(false)
     expect(readFileSync(filePath, 'utf-8')).toBe('editor change')
+
+    const invalidUtf8 = Buffer.from([0xff])
+    writeFileSync(filePath, invalidUtf8)
+    const encodingConflict = await executor.writeFile(filePath, 'agent change', { expectedHash: hashText('\uFFFD') })
+    expect(encodingConflict).toMatchObject({ success: false, mutation: 'not_committed' })
+    expect(readFileSync(filePath)).toEqual(invalidUtf8)
   }))
 
   it('moves files with source and destination version checks', async () => withWorkspace(async ({ workspace }) => {
@@ -332,7 +361,7 @@ describe('NodeToolExecutor file and process lifecycle', () => {
   }), shellTestTimeout)
 
   it('tracks successful foreground processes through completion', async () => withWorkspace(async ({ workspace }) => {
-    const executor = new NodeToolExecutor(workspace)
+    const executor = new NodeToolExecutor(workspace, { ownerSessionId: 'same-conversation' })
 
     const result = await executor.runProcess(process.execPath, ['-e', 'process.stdout.write("done"); process.stderr.write("warn")'], workspace)
     const runtimeTask = executor.getRuntimeTaskManager().listTasks({ kind: 'shell' })[0]
@@ -352,6 +381,12 @@ describe('NodeToolExecutor file and process lifecycle', () => {
       expect.objectContaining({ channel: 'stdout', data: 'done' }),
       expect.objectContaining({ channel: 'stderr', data: 'warn' }),
     ]))
+    const authorize = vi.fn()
+    expect(executor.readCommandLog(runtimeTask.id, 'other-conversation', 0, 4096, authorize)).toMatchObject({ success: false })
+    expect(authorize).not.toHaveBeenCalled()
+    expect(executor.readCommandLog(runtimeTask.id, 'same-conversation', 0, 4096, authorize))
+      .toMatchObject({ success: true, data: { content: expect.stringContaining('done'), eof: true } })
+    expect(authorize).toHaveBeenCalledWith(runtimeTask.command, workspace)
   }))
 
   it('does not create empty runtime log files for silent commands', async () => withWorkspace(async ({ workspace }) => {
@@ -896,6 +931,7 @@ it('runs one background command per session with exact exit state and incrementa
 
   expect(created.success).toBe(true)
   const sessionId = created.data!.sessionId
+  expect([...listOwnedBackgroundCommands()].some(command => command.sessionId === sessionId)).toBe(true)
   let first = await executor.ptyGetBuffer(sessionId)
   for (let attempt = 0; attempt < 40 && !String(first.data || '').includes('first'); attempt += 1) {
     await new Promise(resolve => setTimeout(resolve, 25))
@@ -917,6 +953,8 @@ it('runs one background command per session with exact exit state and incrementa
   const task = executor.getRuntimeTaskManager().listTasks({ kind: 'terminal' })[0]
   expect(task).toMatchObject({ status: 'failed', exitCode: 7, command })
   expect(readFileSync(task.logPath!, 'utf8')).toContain('second')
+  expect([...listOwnedBackgroundCommands()].some(command => command.sessionId === sessionId)).toBe(false)
+  expect(await executor.ptyKill(sessionId)).toMatchObject({ success: true })
 }), 15_000)
 
 it('reports evicted output and keeps explicit stops out of the error state', async () => withWorkspace(async ({ workspace }) => {

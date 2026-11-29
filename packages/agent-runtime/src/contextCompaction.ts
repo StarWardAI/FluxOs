@@ -86,7 +86,7 @@ function limitText(value: string, maxChars: number): string {
   return `${text.slice(0, head)}${marker}${text.slice(-tail)}`
 }
 
-function escapeXml(value: string): string {
+export function escapeXml(value: string): string {
   return value
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
@@ -197,7 +197,8 @@ export function collectContinuationHandoffFacts(
       const operation = operationFromTool(call)
       if (path && operation) recordFile(path, operation, call.name, resultStatus(result))
 
-      const command = commandFromToolCall(call)
+      const commandData = result?.data?.kind === 'command' ? result.data : undefined
+      const command = (commandData?.verification && commandData.command) || commandFromToolCall(call)
       if (command) {
         commands.push({
           toolCallId: call.id,
@@ -205,6 +206,7 @@ export function collectContinuationHandoffFacts(
           command: limitText(command, 2_000),
           status: resultStatus(result),
           result: result?.output ? limitText(result.output, 1_600) : undefined,
+          ...(commandData?.verification ? { verification: commandData.verification } : {}),
         })
       }
 
@@ -239,6 +241,13 @@ export function collectContinuationHandoffFacts(
   }
 
   const priorWorkspace = previous?.workspace || {}
+  const priorCommands = previous?.commands || []
+  const recentCommands = mergeRecent(priorCommands, commands, value => value.toolCallId, MAX_HANDOFF_COMMANDS)
+  const lastVerification = commands.filter(command => command.verification).at(-1)
+    ?? priorCommands.filter(command => command.verification).at(-1)
+  if (lastVerification && !recentCommands.includes(lastVerification)) {
+    recentCommands.splice(0, 1, lastVerification)
+  }
   return {
     originalGoal,
     userRequirements: mergeRecent(
@@ -248,12 +257,7 @@ export function collectContinuationHandoffFacts(
       MAX_HANDOFF_REQUIREMENTS,
     ),
     files: [...fileMap.values()].slice(-MAX_HANDOFF_FILES),
-    commands: mergeRecent(
-      previous?.commands || [],
-      commands,
-      value => value.toolCallId,
-      MAX_HANDOFF_COMMANDS,
-    ),
+    commands: recentCommands,
     decisions: mergeRecent(
       previous?.decisions || [],
       decisions,
@@ -307,6 +311,9 @@ function renderTurn(turn: AgentTurn, index: number, compressLargeResults = true)
         : output
       parts.push(`<tool_result call_id="${result.toolCallId}" name="${result.name}" error="${result.isError ? 'true' : 'false'}" execution="${toolResultExecutionStatus(result)}">\n${compressed}\n</tool_result>`)
       if (result.changeSummary) parts.push(`<change_summary>${safeJson(result.changeSummary, 4_000)}</change_summary>`)
+      if (result.data?.kind === 'command' && result.data.verification) {
+        parts.push(`<test_verification>${escapeXml(safeJson(result.data.verification, 4_000))}</test_verification>`)
+      }
     }
     parts.push('</tool_results>')
   }
@@ -462,6 +469,17 @@ export function continuationSummaryTokenBudget(
   return Math.max(512, Math.min(modeLimit, available, scaled))
 }
 
+const HANDOFF_SUMMARY_HEADING = '## Development Delivery Summary'
+const COMPACT_HANDOFF_SUMMARY_CHARS = 7_000
+
+export function handoffDocumentWithoutSummary(handoff: ContextHandoff): string | undefined {
+  const summary = limitText(handoff.modelSummary, COMPACT_HANDOFF_SUMMARY_CHARS)
+  const section = `\n${HANDOFF_SUMMARY_HEADING}\n${summary}\n`
+  // Keep the persisted document's exact framing and redaction outside this section.
+  if (summary && handoff.compactDocument.includes(section)) return handoff.compactDocument.replace(section, '\n')
+  return undefined
+}
+
 function handoffDocument(
   handoff: Omit<ContextHandoff, 'document' | 'compactDocument'>,
   compact: boolean,
@@ -470,6 +488,7 @@ function handoffDocument(
   const requirements = facts.userRequirements.slice(compact ? -6 : -16)
   const files = facts.files.slice(compact ? -24 : -60)
   const commands = facts.commands.slice(compact ? -6 : -24)
+  const verification = facts.commands.filter(command => command.verification).at(-1)?.verification
   const decisions = facts.decisions.slice(compact ? -6 : -16)
   const errors = facts.errors.slice(compact ? -6 : -20)
   const progress = facts.progress.slice(compact ? -5 : -12)
@@ -492,9 +511,9 @@ function handoffDocument(
     '',
     limitText(resumePoint, compact ? 1_600 : 3_200),
     '',
-    '## Development Delivery Summary',
+    HANDOFF_SUMMARY_HEADING,
     '',
-    limitText(handoff.modelSummary, compact ? 7_000 : 24_000),
+    limitText(handoff.modelSummary, compact ? COMPACT_HANDOFF_SUMMARY_CHARS : 24_000),
     '',
     '## Original Goal',
     '',
@@ -515,6 +534,8 @@ function handoffDocument(
     '',
     '## Commands And Verification',
     '',
+    ...(verification ? [`Last structured check: ${limitText(JSON.stringify(verification), compact ? 1_800 : 4_000)}`] : []),
+    ...(verification?.logSource ? [`Retained test log: read_tool_result with source_id ${verification.logSource}.`] : []),
     ...commands.flatMap(command => [
       `- [${command.status}] ${command.tool}: ${limitText(command.command, compact ? 700 : 1_600)}`,
       ...(command.result ? [`  Result: ${limitText(command.result, compact ? 400 : 1_200)}`] : []),
