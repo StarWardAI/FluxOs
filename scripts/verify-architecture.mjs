@@ -13,6 +13,7 @@ export const packageDependencies = {
   extensions: ['contracts', 'platform'],
   presentation: ['contracts'],
   'agent-runtime': ['contracts', 'platform', 'models', 'tools', 'extensions', 'presentation'],
+  geek: ['contracts', 'platform', 'extensions', 'agent-runtime'],
   conversations: ['contracts', 'platform', 'models', 'agent-runtime', 'presentation'],
   profiles: ['platform', 'conversations'],
 
