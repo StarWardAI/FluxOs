@@ -5,22 +5,32 @@ import {
   type ApprovalPolicy,
   type CapabilityProfile,
 } from '@fluxos/contracts/agentTypes'
+import { normalizeSandboxConfig, type SandboxConfig } from '@fluxos/contracts/sandboxTypes'
 import { createHash } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import type { MemoryHistorySource } from '@fluxos/contracts/memoryTypes'
 import { AgentEngine } from '../agentEngine'
 import { McpClient } from '@fluxos/extensions/mcp/client'
-import { loadMcpSettings } from '@fluxos/extensions/mcp/settings'
+import { createDefaultProfileMcpOAuthTokenStore } from '@fluxos/extensions/mcp/oauth'
+import { isProjectExecutionTrusted, loadMcpSettings, sanitizeMcpOAuthConfig } from '@fluxos/extensions/mcp/settings'
+import { HookEngine } from '@fluxos/extensions/hooks/hookEngine'
 import { SkillRuntime } from '@fluxos/extensions/skills/runtime'
 import { syncAgentSkills } from '../subAgentRegistry'
 import { NodeToolExecutor } from '@fluxos/tools/nodeToolExecutor'
+import { defaultUserExecPolicyPath, defaultWorkspaceExecPolicyPath } from '@fluxos/tools/permissions'
 import { RuntimeTaskManager } from '@fluxos/tools/runtimeTaskManager'
 import { ToolOperationStore } from '@fluxos/tools/toolOperationStore'
+import { cleanupOrPreserveWorktree } from '@fluxos/platform'
 import { SubAgentTaskManager } from './subAgentTaskManager'
 import { ChildAgentController, type ChildLaunch } from './childAgentController'
+import { SwarmTaskBoard } from './swarmTaskBoard'
+import { WorkspaceCasStore } from './workspaceCasStore'
 import { AGENT_CONTROL_TOOLS } from '../agentOrchestrator'
 import type { SubAgentBudgetConfig } from '../subAgentBudget'
 import { DefaultAgentStateProvider, type AgentRuntimeConfig } from './stateProvider'
+import { readCachedModelDiscovery } from '@fluxos/models/modelDiscovery'
+import type { FluxAgentConfig } from '@fluxos/models/config'
 import { buildProfileSystemPromptSection, loadProfile, type FluxAgentProfile } from '@fluxos/models/profile'
 import { createSessionId, SessionRegistry } from './sessionRegistry'
 
@@ -40,6 +50,7 @@ export interface CreateAgentRuntimeOptions {
   mode?: AgentMode
   approvalPolicy?: ApprovalPolicy
   capabilityProfile?: CapabilityProfile
+  sandbox?: SandboxConfig
   shell?: string
   connectMcp?: boolean
   mcpServers?: string[]
@@ -57,6 +68,7 @@ export interface CreateAgentRuntimeOptions {
 
 export interface AgentRuntime {
   engine: AgentEngine
+  hookEngine: HookEngine
   stateProvider: DefaultAgentStateProvider
   toolExecutor: NodeToolExecutor
   runtimeTaskManager: RuntimeTaskManager
@@ -64,10 +76,12 @@ export interface AgentRuntime {
   skillRuntime: SkillRuntime
   mcpClient: McpClient
   sessionRegistry: SessionRegistry
+  refreshProjectExecutionTrust: (trustedProjectDigest: string | null) => void
   applyConfiguration: (config: AgentRuntimeConfig, options?: {
     profile?: FluxAgentProfile
     approvalPolicy?: ApprovalPolicy
     capabilityProfile?: CapabilityProfile
+    sandbox?: SandboxConfig
   }) => void
   disconnect: () => Promise<void>
   destroy: () => Promise<void>
@@ -75,6 +89,15 @@ export interface AgentRuntime {
 
 function getDefaultShell(): string {
   return process.platform === 'win32' ? 'powershell' : 'bash'
+}
+
+function existsSyncSafe(targetPath?: string): boolean {
+  if (!targetPath) return false
+  try {
+    return existsSync(targetPath)
+  } catch {
+    return false
+  }
 }
 
 export function composeRuntimeProfileSystemPrompt(
@@ -96,6 +119,7 @@ function toEngineConfig(options: CreateAgentRuntimeOptions, conversationId: stri
     mode: options.mode || 'vibe',
     approvalPolicy,
     capabilityProfile: options.childCapabilityProfile || capabilityProfile,
+    sandbox: normalizeSandboxConfig(options.sandbox ?? options.config.sandbox),
     gitEnabled: options.config.gitEnabled !== false,
     temperature: 0.7,
     workspacePath: options.workspacePath,
@@ -115,12 +139,14 @@ function toEngineConfig(options: CreateAgentRuntimeOptions, conversationId: stri
 function conversationRuntimeStorage(rootPath: string, conversationId: string): {
   journalPath: string
   subAgentStorageDir: string
+  casDir: string
 } {
   const sessionKey = createHash('sha256').update(conversationId).digest('hex').slice(0, 32)
   const sessionRoot = join(rootPath, 'sessions', sessionKey)
   return {
     journalPath: join(sessionRoot, 'runtime', 'journal.jsonl'),
     subAgentStorageDir: join(sessionRoot, 'runtime-agents'),
+    casDir: join(sessionRoot, 'cas'),
   }
 }
 
@@ -169,6 +195,7 @@ export function createAgentRuntime(options: CreateAgentRuntimeOptions): AgentRun
     runtimeTaskManager,
     ownerSessionId: conversationId,
     capabilityProfile: engineConfig.capabilityProfile,
+    sandbox: engineConfig.sandbox,
     memoryRoot: options.memoryRoot,
     memoryHistory: options.memoryHistory,
     memoryWorkspaceId: options.memoryWorkspaceId,
@@ -185,9 +212,74 @@ export function createAgentRuntime(options: CreateAgentRuntimeOptions): AgentRun
     toolExecutor,
     stateProvider,
     subAgentTaskManager,
-    { store: new ToolOperationStore(join(runtimeStorageRoot, 'tool-operations')), memoryRoot: options.memoryRoot, globalMemoryRoot: options.globalMemoryRoot },
+    {
+      store: new ToolOperationStore(join(runtimeStorageRoot, 'tool-operations')),
+      memoryRoot: options.memoryRoot,
+      globalMemoryRoot: options.globalMemoryRoot,
+      casStore: existsSyncSafe(options.workspacePath)
+        ? new WorkspaceCasStore(initialStorage.casDir, { workspaceRoot: options.workspacePath })
+        : undefined,
+    },
   )
   if (options.subAgentBudget) engine.setSubAgentBudget(options.subAgentBudget)
+  const syncDiscoveredPresetsFromCache = (cfg: AgentRuntimeConfig): void => {
+    if (!cfg.baseUrl) {
+      engine.setAvailableModelPresets(undefined)
+      return
+    }
+    const cached = readCachedModelDiscovery(cfg as FluxAgentConfig, false)
+    const apiModels = cached?.models.filter(item => item.availability === 'api')
+    engine.setAvailableModelPresets(apiModels?.length ? apiModels : undefined)
+  }
+  syncDiscoveredPresetsFromCache(options.config)
+  const swarmBoardsBySession = new Map<string, SwarmTaskBoard>()
+  const getOrCreateSwarmBoard = (sessionId: string, storageDir: string): SwarmTaskBoard => {
+    const existing = swarmBoardsBySession.get(sessionId)
+    if (existing) return existing
+    const created = new SwarmTaskBoard({
+      storagePath: join(storageDir, 'swarm-board.json'),
+    })
+    swarmBoardsBySession.set(sessionId, created)
+    return created
+  }
+  let activeSessionId = conversationId
+  let currentSwarmBoard = getOrCreateSwarmBoard(activeSessionId, initialStorage.subAgentStorageDir)
+  engine.setSwarmTaskBoard(currentSwarmBoard)
+  let currentTrustedDigest: string | null = options.trustedProjectMcpDigest ?? null
+  const workspaceTrusted = isProjectExecutionTrusted(options.workspacePath, currentTrustedDigest)
+  const syncRuntimeExecPolicy = (trusted: boolean): void => {
+    const permissions = engine.getPermissions()
+    permissions.setWorkspaceTrusted(trusted)
+    const userPolicyPath = defaultUserExecPolicyPath()
+    permissions.setUserExecPolicyPath(userPolicyPath)
+    const policyEngine = permissions.getExecPolicyEngine()
+    policyEngine.loadFromFile(userPolicyPath, { scope: 'user', workspaceTrusted: true })
+    if (options.workspacePath) {
+      policyEngine.loadFromFile(defaultWorkspaceExecPolicyPath(options.workspacePath), {
+        scope: 'workspace',
+        workspaceTrusted: trusted,
+      })
+    }
+  }
+  syncRuntimeExecPolicy(workspaceTrusted)
+  const hookEngine = new HookEngine({
+    workspacePath: options.workspacePath,
+    workspaceTrusted,
+    capabilityProfile: engineConfig.capabilityProfile,
+    sandboxConfig: engineConfig.sandbox,
+  })
+  engine.setHookEngine(hookEngine)
+  subAgentTaskManager.setHookEngine(hookEngine)
+  const refreshProjectExecutionTrust = (trustedProjectDigest: string | null): void => {
+    currentTrustedDigest = trustedProjectDigest
+    const trusted = isProjectExecutionTrusted(options.workspacePath, trustedProjectDigest)
+    if (hookEngine.isWorkspaceTrusted() !== trusted) {
+      hookEngine.setWorkspaceTrusted(trusted)
+    } else {
+      hookEngine.reload()
+    }
+    syncRuntimeExecPolicy(trusted)
+  }
   const unsubscribeRuntimeTasks = runtimeTaskManager.subscribe(event => {
     engine.publishRuntimeTaskEvent(event)
   })
@@ -199,8 +291,14 @@ export function createAgentRuntime(options: CreateAgentRuntimeOptions): AgentRun
     }
   })
   const unsubscribeSessionIdentity = sessionRegistry.subscribe(({ currentId }) => {
+    activeSessionId = currentId
     const storage = conversationRuntimeStorage(runtimeStorageRoot, currentId)
     engine.setConversationId(currentId)
+    if (existsSyncSafe(options.workspacePath)) {
+      engine.setWorkspaceCasStore(new WorkspaceCasStore(storage.casDir, { workspaceRoot: options.workspacePath }))
+    }
+    currentSwarmBoard = getOrCreateSwarmBoard(currentId, storage.subAgentStorageDir)
+    engine.setSwarmTaskBoard(currentSwarmBoard)
     stateProvider.setConversationId(currentId)
     runtimeTaskManager.switchSession(currentId, storage.journalPath)
     subAgentTaskManager.switchSession(currentId, storage.subAgentStorageDir)
@@ -226,16 +324,35 @@ export function createAgentRuntime(options: CreateAgentRuntimeOptions): AgentRun
   const childController = options.delegationEnabled === false ? null : new ChildAgentController(
     join(runtimeStorageRoot, 'child-sessions'),
     launch => {
+      let currentWorktree = launch.worktree
+      const childWorkspacePath = currentWorktree?.worktreePath ?? options.workspacePath
+      // Keep surfaceSystemPrompt byte-identical to parent (`SPEC-02` §2.2);
+      // ChildAgentController injects `<subagent_directive>` into the child's initial user prompt.
       const child = createAgentRuntime({
-        ...options, config: childRuntimeConfig(launch, currentRuntimeConfig),
+        ...options,
+        workspacePath: childWorkspacePath,
+        trustedProjectMcpDigest: currentTrustedDigest,
+        config: childRuntimeConfig(launch, currentRuntimeConfig),
         conversationId: launch.agentId, runtimeStoragePath: join(runtimeStorageRoot, 'children', launch.agentId),
         childCapabilityProfile: launch.capabilityProfile, delegationEnabled: false,
         approvalPolicy: launch.parentConfig.approvalPolicy, connectMcp: false,
-        surfaceSystemPrompt: [options.surfaceSystemPrompt, 'You are the named child agent ' + launch.name + '.', launch.instructions].filter(Boolean).join('\n\n'),
+        surfaceSystemPrompt: options.surfaceSystemPrompt,
       })
       child.mcpClient.borrowConnectedServers(mcpClient, options.registerChildSystemPlugins ? ['browser', 'computer'] : [])
       const disposeSystems = options.registerChildSystemPlugins?.(child.mcpClient, { conversationId: launch.agentId, ownerConversationId: launch.ownerSessionId })
       const configure = (next: ChildLaunch) => {
+        if (next.worktree) currentWorktree = next.worktree
+        const effectiveOwnerId = next.ownerSessionId || activeSessionId
+        const ownerStorage = conversationRuntimeStorage(runtimeStorageRoot, effectiveOwnerId)
+        child.engine.setSwarmTaskBoard(
+          getOrCreateSwarmBoard(effectiveOwnerId, ownerStorage.subAgentStorageDir),
+        )
+        if (next.preserveToolSchemaPrefix && child.engine.getContextSegments().length === 0) {
+          const parentSegments = engine.getContextSegments()
+          if (parentSegments.length > 0) {
+            child.engine.setContextSegments(structuredClone(parentSegments))
+          }
+        }
         child.engine.setModelRequestGuard(next.beforeModelRequest)
         child.applyConfiguration(childRuntimeConfig(next, currentRuntimeConfig), {
           approvalPolicy: next.parentConfig.approvalPolicy, capabilityProfile: next.capabilityProfile,
@@ -246,24 +363,73 @@ export function createAgentRuntime(options: CreateAgentRuntimeOptions): AgentRun
         })
         child.engine.setEnabledSkills(next.parentConfig.enabledSkills)
         child.engine.setAllowedTools(next.parentConfig.allowedTools)
-        // Nested spawning remains a separately budgeted control capability.
-        child.engine.setDisabledTools([...AGENT_CONTROL_TOOLS, ...(next.parentConfig.disabledTools || [])])
+        // Nested spawning and interactive blocking prompts are disabled at execution on child workers.
+        child.engine.setDisabledTools([
+          ...AGENT_CONTROL_TOOLS,
+          'swarm_plan',
+          'ask_user',
+          'present_workflow',
+          ...(next.parentConfig.disabledTools || []),
+        ])
+        child.engine.setWireToolPrefixPolicy({
+          preserve: next.preserveToolSchemaPrefix === true,
+          wireDisabledTools: next.parentWireDisabledTools,
+          promotedTools: next.parentPromotedTools,
+        })
       }
       configure(launch)
-      return { engine: child.engine, configure, destroy: async () => { try { await child.destroy() } finally { disposeSystems?.() } } }
+      return {
+        engine: child.engine,
+        workspacePath: childWorkspacePath,
+        configure,
+        destroy: async (destroyOpts?: { evictOnly?: boolean }) => {
+          try {
+            await child.destroy()
+          } finally {
+            disposeSystems?.()
+            if (!destroyOpts?.evictOnly && currentWorktree) {
+              await cleanupOrPreserveWorktree({
+                worktreePath: currentWorktree.worktreePath,
+                baseSha: currentWorktree.baseSha,
+                repoRoot: currentWorktree.repoRoot,
+                sharedSymlinks: currentWorktree.sharedSymlinks,
+              }).catch(() => {})
+            }
+          }
+        },
+      }
 
-    }, agent => engine.publishChildAgentSnapshot(agent),
+    }, agent => engine.publishChildAgentSnapshot(agent), { hookEngine },
   )
   if (childController) engine.setChildAgentController(childController)
 
   if (options.connectMcp === true) {
     const mcpSettings = loadMcpSettings(options.workspacePath, options.trustedProjectMcpDigest ?? null)
+    const oauthTokenStore = createDefaultProfileMcpOAuthTokenStore()
     const selected = new Set(options.mcpServers || ['all'])
     const servers = Object.entries(mcpSettings.mcpServers).filter(([name, config]) =>
       config.enabled && (selected.has('all') || selected.has(name))
     )
     for (const [name, config] of servers) {
-      mcpClient.connect(name, config).catch(() => {})
+      const persistedOAuth = sanitizeMcpOAuthConfig(config.oauth)
+      const runtimeConfig = persistedOAuth
+        ? {
+            ...config,
+            oauth: {
+              redirectUrl: `http://127.0.0.1:${persistedOAuth.callbackPort ?? 33418}/oauth/callback`,
+              clientMetadata: {
+                redirect_uris: [`http://127.0.0.1:${persistedOAuth.callbackPort ?? 33418}/oauth/callback`],
+                client_name: 'FluxAgent',
+                grant_types: ['authorization_code', 'refresh_token'],
+                response_types: ['code'],
+                token_endpoint_auth_method: 'none',
+                ...(persistedOAuth.scopes?.length ? { scope: persistedOAuth.scopes.join(' ') } : {}),
+              },
+              tokenStore: oauthTokenStore,
+            },
+          }
+        : config
+      mcpClient.connect(name, runtimeConfig).catch(() => {})
     }
   }
 
@@ -284,11 +450,17 @@ export function createAgentRuntime(options: CreateAgentRuntimeOptions): AgentRun
       : requestedCapability
     if (childAuthorityCeiling) childAuthorityCeiling = capabilityProfile
     currentRuntimeConfig = config
-    stateProvider.updateConfig({ ...config, approvalPolicy, capabilityProfile })
+    const sandbox = normalizeSandboxConfig(updateOptions.sandbox ?? config.sandbox)
+    stateProvider.updateConfig({ ...config, approvalPolicy, capabilityProfile, sandbox })
+    syncDiscoveredPresetsFromCache(config)
     toolExecutor.setCapabilityProfile(capabilityProfile)
+    toolExecutor.setSandboxConfig(sandbox)
+    hookEngine.setCapabilityProfile(capabilityProfile)
+    hookEngine.setSandboxConfig(sandbox)
     engine.updateRuntimeConfiguration({
       approvalPolicy,
       capabilityProfile,
+      sandbox,
       gitEnabled: config.gitEnabled !== false,
       contextWindow: config.contextWindow,
       maxTokens: config.maxTokens,
@@ -301,6 +473,7 @@ export function createAgentRuntime(options: CreateAgentRuntimeOptions): AgentRun
 
   return {
     engine,
+    hookEngine,
     stateProvider,
     toolExecutor,
     runtimeTaskManager,
@@ -308,14 +481,29 @@ export function createAgentRuntime(options: CreateAgentRuntimeOptions): AgentRun
     skillRuntime,
     mcpClient,
     sessionRegistry,
+    refreshProjectExecutionTrust,
     applyConfiguration,
     disconnect,
     destroy: () => {
       if (destroyPromise) return destroyPromise
+      const sessionEndHook = (
+        hookEngine.listConfiguredHooks().some(h => h.event === 'SessionEnd')
+        || hookEngine.getRules().some(r => r.event === 'SessionEnd')
+      )
+        ? hookEngine.evaluate({
+            event: 'SessionEnd',
+            timestamp: Date.now(),
+            sessionId: engine.getSession().id,
+            conversationId: activeSessionId,
+            workspacePath: options.workspacePath,
+            mode: engine.getMode(),
+          }).then(() => undefined, () => undefined)
+        : Promise.resolve()
       const engineShutdown = engine.shutdown()
       destroyPromise = Promise.resolve().then(async () => {
         // Independent resources must all be released, even if one cleanup fails.
         const results = await Promise.allSettled([
+          sessionEndHook,
           engineShutdown,
           Promise.resolve().then(() => childController?.destroy()),
           Promise.resolve().then(disconnect),
@@ -329,6 +517,7 @@ export function createAgentRuntime(options: CreateAgentRuntimeOptions): AgentRun
             const result = await toolExecutor.ptyKillAll()
             if (!result.success) throw new Error(result.error || 'Terminal shutdown failed')
           }),
+          Promise.resolve().then(() => toolExecutor.getCodeNavigationService().shutdown()),
         ])
         unsubscribeSessionIdentity()
         removeSessionGuard()

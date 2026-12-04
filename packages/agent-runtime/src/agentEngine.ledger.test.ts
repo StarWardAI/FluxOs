@@ -58,3 +58,100 @@ it('returns current file and search facts after compaction removes the original 
     rmSync(workspace, { recursive: true, force: true })
   }
 })
+
+it('completes honest unverified edits in one turn without <fact_ledger_gate>, while intercepting false pass claims once', async () => {
+  const workspace = mkdtempSync(join(tmpdir(), 'fluxagent-ledger-gate-'))
+  const state = new DefaultAgentStateProvider(
+    { provider: 'custom', apiKey: 'k', baseUrl: 'http://example.test', model: 'm', contextWindow: 100_000, maxTokens: 4096 },
+    workspace,
+  )
+  const executor = new NodeToolExecutor(workspace)
+  writeFileSync(join(workspace, 'config.json'), '{"timeout": 1000}\n')
+
+  const engineHonest = new AgentEngine({ mode: 'vibe', approvalPolicy: 'full', workspacePath: workspace, gitEnabled: false }, executor, state)
+  try {
+    let honestCalls = 0
+    vi.spyOn(engineHonest as any, 'prepareContextWindow').mockResolvedValue(undefined)
+    vi.spyOn(engineHonest as any, 'callModel').mockImplementation(async () => {
+      honestCalls += 1
+      if (honestCalls === 1) {
+        return {
+          id: 'a-read',
+          role: 'assistant',
+          content: '',
+          timestamp: 10,
+          toolCalls: [{ id: 'tc-read', name: 'read_file', arguments: { path: 'config.json' } }],
+        } as AgentTurn
+      }
+      if (honestCalls === 2) {
+        return {
+          id: 'a-edit',
+          role: 'assistant',
+          content: '',
+          timestamp: 11,
+          toolCalls: [{ id: 'tc-edit', name: 'edit_file', arguments: { path: 'config.json', old_content: '1000', new_content: '5000' } }],
+        } as AgentTurn
+      }
+      return {
+        id: 'a-final',
+        role: 'assistant',
+        content: 'Updated `config.json` timeout from 1000 to 5000.',
+        timestamp: 12,
+      } as AgentTurn
+    })
+    const honestTurns = await engineHonest.run('Raise timeout in config.json to 5000')
+    expect(honestCalls).toBe(3)
+    expect(honestTurns.some(t => t.metadata?.internalKind === 'fact_ledger_gate')).toBe(false)
+  } finally {
+    engineHonest.destroy()
+    vi.restoreAllMocks()
+  }
+
+  const engineFalseClaim = new AgentEngine({ mode: 'vibe', approvalPolicy: 'full', workspacePath: workspace, gitEnabled: false }, executor, state)
+  try {
+    let claimCalls = 0
+    vi.spyOn(engineFalseClaim as any, 'prepareContextWindow').mockResolvedValue(undefined)
+    vi.spyOn(engineFalseClaim as any, 'callModel').mockImplementation(async () => {
+      claimCalls += 1
+      if (claimCalls === 1) {
+        return {
+          id: 'b-read',
+          role: 'assistant',
+          content: '',
+          timestamp: 20,
+          toolCalls: [{ id: 'tc-read-2', name: 'read_file', arguments: { path: 'config.json' } }],
+        } as AgentTurn
+      }
+      if (claimCalls === 2) {
+        return {
+          id: 'b-edit',
+          role: 'assistant',
+          content: '',
+          timestamp: 21,
+          toolCalls: [{ id: 'tc-edit-2', name: 'edit_file', arguments: { path: 'config.json', old_content: '5000', new_content: '8000' } }],
+        } as AgentTurn
+      }
+      if (claimCalls === 3) {
+        return {
+          id: 'b-false-claim',
+          role: 'assistant',
+          content: 'Updated `config.json` and all tests passed!',
+          timestamp: 22,
+        } as AgentTurn
+      }
+      return {
+        id: 'b-honest-followup',
+        role: 'assistant',
+        content: 'Updated `config.json` to 8000 (no test suite was run for this configuration change).',
+        timestamp: 23,
+      } as AgentTurn
+    })
+    const claimTurns = await engineFalseClaim.run('Raise timeout in config.json to 8000')
+    expect(claimCalls).toBe(4)
+    expect(claimTurns.some(t => t.metadata?.internalKind === 'fact_ledger_gate')).toBe(true)
+  } finally {
+    engineFalseClaim.destroy()
+    vi.restoreAllMocks()
+    rmSync(workspace, { recursive: true, force: true })
+  }
+})

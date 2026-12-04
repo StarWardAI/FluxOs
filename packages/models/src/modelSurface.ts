@@ -19,6 +19,17 @@ const DEFAULT_MAX_DIRECT_IMAGE_BYTES = 2 * 1024 * 1024
 const DEFAULT_MAX_REQUEST_IMAGE_BYTES = 3 * 1024 * 1024
 const DEFAULT_MAX_REQUEST_IMAGES = 3
 
+export interface PruneStaleToolResultsOptions {
+  activeWorkRunId?: string
+  keepRecentToolTurns?: number
+  minCharsToPrune?: number
+  deduplicateReads?: boolean
+}
+
+export interface ProjectTurnsOptions {
+  deduplicateHistoricalSnapshots?: boolean
+}
+
 function clone<T>(value: T): T {
   return structuredClone(value)
 }
@@ -37,6 +48,14 @@ export function modelSurfaceFingerprint(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(normalize(value))).digest('hex')
 }
 
+function surfaceMetadataForFingerprint(metadata: AgentTurn['metadata']): AgentTurn['metadata'] {
+  if (!metadata || !Object.prototype.hasOwnProperty.call(metadata, 'workspaceCheckpointTree')) {
+    return metadata
+  }
+  const { workspaceCheckpointTree: _ignored, ...rest } = metadata
+  return Object.keys(rest).length > 0 ? (rest as AgentTurn['metadata']) : undefined
+}
+
 function turnFingerprint(turn: AgentTurn): string {
   return modelSurfaceFingerprint({
     id: turn.id,
@@ -44,12 +63,29 @@ function turnFingerprint(turn: AgentTurn): string {
     content: turn.content,
     toolCalls: turn.toolCalls,
     toolResults: turn.toolResults,
-    metadata: turn.metadata,
+    metadata: surfaceMetadataForFingerprint(turn.metadata),
   })
 }
 
 function projectedFingerprint(turns: readonly AgentTurn[]): string {
   return modelSurfaceFingerprint(turns.map(turnFingerprint))
+}
+
+type TurnMetadataWithSynthetic = NonNullable<AgentTurn['metadata']> & {
+  isSyntheticContext?: boolean
+  isCompactedStub?: boolean
+}
+
+type ToolResultWithCompactedStub = ToolResult & {
+  isCompactedStub?: boolean
+}
+
+function withSyntheticContextMetadata(metadata?: AgentTurn['metadata']): AgentTurn['metadata'] {
+  return { ...(metadata ?? {}), isSyntheticContext: true } as AgentTurn['metadata']
+}
+
+function hasSyntheticContextMetadata(turn: AgentTurn): boolean {
+  return (turn.metadata as TurnMetadataWithSynthetic | undefined)?.isSyntheticContext === true
 }
 
 function snapshotTurn(event: ModelSurfaceSnapshotEvent): AgentTurn {
@@ -65,6 +101,7 @@ function snapshotTurn(event: ModelSurfaceSnapshotEvent): AgentTurn {
           '</model_context>',
         ].join('\n'),
     timestamp: event.createdAt,
+    metadata: withSyntheticContextMetadata(),
   }
 }
 
@@ -72,11 +109,90 @@ function isSnapshotTurn(turn: AgentTurn): boolean {
   return turn.id.startsWith(MODEL_SNAPSHOT_TURN_PREFIX)
 }
 
+function extractSnapshotTurnSource(turn: AgentTurn): string | null {
+  if (!turn.id.startsWith(MODEL_SNAPSHOT_TURN_PREFIX)) return null
+  const rest = turn.id.slice(MODEL_SNAPSHOT_TURN_PREFIX.length)
+  const match = rest.match(/^(.*):\d+:\d+$/)
+  return match?.[1] ?? null
+}
+
+function isClearedSnapshotTurn(turn: AgentTurn): boolean {
+  return turn.content.trimEnd().endsWith('state="cleared" />')
+}
+
+function deduplicateProjectedSnapshots(
+  turns: AgentTurn[],
+  options?: ProjectTurnsOptions,
+): AgentTurn[] {
+  if (!options?.deduplicateHistoricalSnapshots) {
+    let needsSyntheticStamp = false
+    for (let index = 0; index < turns.length; index += 1) {
+      const turn = turns[index]!
+      if (isSnapshotTurn(turn) && !hasSyntheticContextMetadata(turn)) {
+        needsSyntheticStamp = true
+        break
+      }
+    }
+    if (!needsSyntheticStamp) return turns
+    return turns.map(turn =>
+      isSnapshotTurn(turn) && !hasSyntheticContextMetadata(turn)
+        ? { ...turn, metadata: withSyntheticContextMetadata(turn.metadata) }
+        : turn,
+    )
+  }
+
+  const latestCurrentBySource = new Map<string, number>()
+  const latestClearedBySource = new Map<string, number>()
+  let sawSnapshot = false
+  for (let index = 0; index < turns.length; index += 1) {
+    const turn = turns[index]!
+    const source = extractSnapshotTurnSource(turn)
+    if (source === null) continue
+    sawSnapshot = true
+    if (isClearedSnapshotTurn(turn)) {
+      latestClearedBySource.set(source, index)
+      latestCurrentBySource.delete(source)
+    } else {
+      latestCurrentBySource.set(source, index)
+      latestClearedBySource.delete(source)
+    }
+  }
+  if (!sawSnapshot) return turns
+  const deduplicated: AgentTurn[] = []
+  for (let index = 0; index < turns.length; index += 1) {
+    const turn = turns[index]!
+    const source = extractSnapshotTurnSource(turn)
+    if (source === null) {
+      deduplicated.push(turn)
+      continue
+    }
+    if (
+      latestCurrentBySource.get(source) !== index
+      && latestClearedBySource.get(source) !== index
+    ) {
+      continue
+    }
+    deduplicated.push(
+      hasSyntheticContextMetadata(turn)
+        ? turn
+        : { ...turn, metadata: withSyntheticContextMetadata(turn.metadata) },
+    )
+  }
+  return deduplicated
+}
+
 function turnAnchor(turn: AgentTurn, assistantId: string | undefined): ModelSurfaceSnapshotAnchor | null {
   // A restored tool result gets a new turn ID. Its assistant turn remains stable.
   if (turn.role === 'tool_result') return assistantId ? { turnId: assistantId, afterToolResults: true } : null
-  // Child completion messages are replayed by the separate delivery inbox.
-  if (turn.role === 'system' || turn.metadata?.internalKind === 'subagent_completion') return null
+  // Child completion messages are replayed by the separate delivery inbox;
+  // world_state_delta turns co-locate immediately after their preceding user turn.
+  if (
+    turn.role === 'system'
+    || turn.metadata?.internalKind === 'subagent_completion'
+    || turn.metadata?.internalKind === 'world_state_delta'
+  ) {
+    return null
+  }
   return { turnId: turn.id }
 }
 
@@ -99,17 +215,172 @@ function appendOmission(content: string, line: string): string {
   return content ? `${content}\n\n${line}` : line
 }
 
-function omittedToolResult(result: ToolResult): ToolResult {
-  if (result.output.startsWith('[older ') && result.output.includes('result omitted from model context;')) {
+function isCompactedToolOutputStub(output: string): boolean {
+  if (output.startsWith('[older ') && output.includes('result omitted from model context')) return true
+  if (output.startsWith('[superseded by newer read_file of ')) return true
+  return false
+}
+
+function isCompactedToolResult(result: ToolResult): boolean {
+  if ((result as ToolResultWithCompactedStub).isCompactedStub === true) return true
+  return isCompactedToolOutputStub(result.output)
+}
+
+function omittedToolResult(result: ToolResult, minChars = STALE_TOOL_RESULT_PREVIEW_CHARS): ToolResult {
+  if (isCompactedToolResult(result)) {
     return result
   }
+  const hasAttachments = Boolean(result.attachments && result.attachments.length > 0)
+  if (result.output.length <= minChars && !hasAttachments) {
+    return result
+  }
+  const details: string[] = []
+  const fileResource = result.retrieval?.operation === 'read_file' ? result.retrieval.resources?.[0] : undefined
+  if (fileResource?.path) {
+    details.push(`path=${fileResource.path}${fileResource.sourceVersion ? ` version=${fileResource.sourceVersion.slice(0, 12)}` : ''}`)
+  } else if (result.changeSummary?.path) {
+    details.push(`path=${result.changeSummary.path}${result.changeSummary.afterVersion ? ` afterVersion=${result.changeSummary.afterVersion.slice(0, 12)}` : ''}`)
+  }
+  if (result.retrieval?.snapshot) {
+    details.push(`snapshot=${result.retrieval.snapshot}${typeof result.retrieval.total === 'number' ? ` total=${result.retrieval.total}` : ''}`)
+  }
+  if (result.outputSource?.id) {
+    details.push(`outputSource=${result.outputSource.id}`)
+  }
+  if (result.data?.kind === 'command' && result.data.process && 'exitCode' in result.data.process && typeof result.data.process.exitCode === 'number') {
+    details.push(`exitCode=${result.data.process.exitCode}`)
+  }
+  const detailSuffix = details.length > 0 ? ` (${details.join(', ')})` : ''
   return {
     ...result,
-    output: result.output.length > STALE_TOOL_RESULT_PREVIEW_CHARS
-      ? `[older ${result.name} result omitted from model context; ${result.output.length} chars remain available in conversation history]`
+    output: result.output.length > minChars
+      ? `[older ${result.name} result omitted from model context${detailSuffix}; ${result.output.length} chars remain available in conversation history]`
       : result.output,
     attachments: undefined,
+    isCompactedStub: true,
+  } as ToolResult
+}
+
+function extractReadFileCallMetadata(
+  call: { name: string; arguments: Record<string, unknown> } | undefined,
+  result: ToolResult,
+): {
+  rawPath: string
+  normalizedPath: string
+  isSliced: boolean
+  sliceKey: string
+  sourceVersion?: string
+} | null {
+  let args: Record<string, unknown> = call?.arguments ?? {}
+  if (call?.name === 'call_tool' && typeof args.name === 'string' && args.name === 'read_file' && typeof args.arguments_json === 'string') {
+    try {
+      const parsed: unknown = JSON.parse(args.arguments_json)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        args = parsed as Record<string, unknown>
+      }
+    } catch { /* ignore malformed gateway args */ }
   }
+  const argPath = typeof args.path === 'string' && args.path.trim() ? args.path.trim() : undefined
+  const retrievalPath = result.retrieval?.operation === 'read_file' && typeof result.retrieval.resources?.[0]?.path === 'string' && result.retrieval.resources[0].path.trim()
+    ? result.retrieval.resources[0].path.trim()
+    : undefined
+  const rawPath = argPath ?? retrievalPath
+  if (!rawPath) return null
+
+  const normalizedPath = rawPath.replace(/\\/g, '/').replace(/^\.\//, '')
+  const offset = typeof args.offset === 'number' ? args.offset : undefined
+  const limit = typeof args.limit === 'number' ? args.limit : undefined
+  const byteOffset = typeof args.byte_offset === 'number' ? args.byte_offset : undefined
+  const byteLimit = typeof args.byte_limit === 'number' ? args.byte_limit : undefined
+  const isSliced = (offset !== undefined && offset > 1)
+    || limit !== undefined
+    || byteOffset !== undefined
+    || byteLimit !== undefined
+    || Boolean(result.retrieval?.byteRange)
+  const sliceKey = `${normalizedPath}|o=${offset ?? 1}|l=${limit ?? ''}|bo=${byteOffset ?? ''}|bl=${byteLimit ?? ''}`
+  const sourceVersion = result.retrieval?.operation === 'read_file'
+    ? result.retrieval.resources?.[0]?.sourceVersion
+    : undefined
+  return { rawPath, normalizedPath, isSliced, sliceKey, sourceVersion }
+}
+
+function applySupersededFileReadDeduplication(turns: AgentTurn[]): boolean {
+  const toolCallById = new Map<string, { name: string; arguments: Record<string, unknown> }>()
+  for (const turn of turns) {
+    if (turn.role !== 'assistant' || !turn.toolCalls) continue
+    for (const tc of turn.toolCalls) {
+      toolCallById.set(tc.id, tc)
+      if (tc.operationIdentity?.callId) {
+        toolCallById.set(tc.operationIdentity.callId, tc)
+      }
+    }
+  }
+
+  const seenFullReads = new Map<string, { sourceVersion?: string }>()
+  const seenSlicedReads = new Map<string, { output: string; sourceVersion?: string }>()
+  let changed = false
+
+  for (let turnIndex = turns.length - 1; turnIndex >= 0; turnIndex -= 1) {
+    const turn = turns[turnIndex]!
+    if (turn.role !== 'tool_result' || !turn.toolResults?.length) continue
+
+    let nextResults: ToolResult[] | undefined
+    for (let resultIndex = turn.toolResults.length - 1; resultIndex >= 0; resultIndex -= 1) {
+      const result = turn.toolResults[resultIndex]!
+      if (result.name !== 'read_file' || result.isError) continue
+      if (isCompactedToolResult(result) || result.output.length === 0) continue
+
+      const matchedCall = toolCallById.get(result.toolCallId)
+        ?? (result.operationIdentity?.callId ? toolCallById.get(result.operationIdentity.callId) : undefined)
+      const meta = extractReadFileCallMetadata(matchedCall, result)
+      if (!meta) continue
+
+      if (!meta.isSliced) {
+        if (seenFullReads.has(meta.normalizedPath)) {
+          nextResults ??= [...turn.toolResults]
+          nextResults[resultIndex] = {
+            ...result,
+            output: `[superseded by newer read_file of ${meta.rawPath}]`,
+            attachments: undefined,
+            isCompactedStub: true,
+          } as ToolResult
+          changed = true
+        } else {
+          seenFullReads.set(meta.normalizedPath, { sourceVersion: meta.sourceVersion })
+        }
+      } else {
+        const newerFull = seenFullReads.get(meta.normalizedPath)
+        const newerSlice = seenSlicedReads.get(meta.sliceKey)
+        const supersededBySameVersionFull = Boolean(
+          newerFull?.sourceVersion && meta.sourceVersion && newerFull.sourceVersion === meta.sourceVersion,
+        )
+        const supersededByIdenticalSlice = Boolean(
+          newerSlice && (
+            newerSlice.output === result.output
+            || (newerSlice.sourceVersion && meta.sourceVersion && newerSlice.sourceVersion === meta.sourceVersion)
+          ),
+        )
+        if (supersededBySameVersionFull || supersededByIdenticalSlice) {
+          nextResults ??= [...turn.toolResults]
+          nextResults[resultIndex] = {
+            ...result,
+            output: `[superseded by newer read_file of ${meta.rawPath}]`,
+            attachments: undefined,
+            isCompactedStub: true,
+          } as ToolResult
+          changed = true
+        } else if (!newerSlice) {
+          seenSlicedReads.set(meta.sliceKey, { output: result.output, sourceVersion: meta.sourceVersion })
+        }
+      }
+    }
+
+    if (nextResults) {
+      turns[turnIndex] = { ...turn, toolResults: nextResults }
+    }
+  }
+
+  return changed
 }
 
 function attachmentCandidates(turns: readonly AgentTurn[]): Array<{ attachment: AgentAttachment; turnIndex: number; resultIndex?: number }> {
@@ -205,9 +476,14 @@ export class ModelSurface {
     replay(null)
     for (let index = 0; index < turns.length; index++) {
       const turn = turns[index]!
-      this.appendSourceTurn(turn)
       const previous = turns[index - 1]
-      replay(turnAnchor(turn, previous?.role === 'assistant' ? previous.id : undefined))
+      const anchor = turnAnchor(turn, previous?.role === 'assistant' ? previous.id : undefined)
+      this.appendSourceTurn(turn)
+      while (turns[index + 1]?.metadata?.internalKind === 'world_state_delta') {
+        index += 1
+        this.appendSourceTurn(turns[index]!)
+      }
+      replay(anchor)
     }
     this.snapshotAnchor = modelSurfaceSnapshotAnchor(turns)
   }
@@ -220,12 +496,12 @@ export class ModelSurface {
     return Object.keys(this.state.snapshotHeads) as ModelSurfaceSnapshotSource[]
   }
 
-  projectTurns(): AgentTurn[] {
-    return clone(this.readProjectedTurns())
+  projectTurns(options?: ProjectTurnsOptions): AgentTurn[] {
+    return clone(this.readProjectedTurns(options))
   }
 
   /** Internal read view. Replacements copy changed turns; callers never mutate stored turns. */
-  private readProjectedTurns(): AgentTurn[] {
+  private readProjectedTurns(options?: ProjectTurnsOptions): AgentTurn[] {
     let projected: AgentTurn[] = []
     for (const event of this.state.events) {
       if (event.kind === 'replacement') {
@@ -236,7 +512,7 @@ export class ModelSurface {
         projected.push(snapshotTurn(event))
       }
     }
-    return projected
+    return deduplicateProjectedSnapshots(projected, options)
   }
 
   projectConversationTurns(): AgentTurn[] {
@@ -306,7 +582,7 @@ export class ModelSurface {
     this.snapshotAnchor = modelSurfaceSnapshotAnchor(turns)
     this.state.sourceTurnIds = turns.map(turn => turn.id)
     this.state.sourceTurnFingerprints = turns.map(turnFingerprint)
-    const snapshots = this.projectTurns().filter(isSnapshotTurn)
+    const snapshots = clone(this.readProjectedTurns().filter(isSnapshotTurn))
     // V2 applies compaction relocation with the durable compacted-window event.
     if (this.snapshotRecorder && snapshots.length && reason !== 'context_compaction') {
       this.snapshotUpdate.relocate = this.snapshotAnchor
@@ -343,41 +619,106 @@ export class ModelSurface {
     }
   }
 
-  pruneStaleToolResults(activeWorkRunId?: string): boolean {
-    const turns = this.readProjectedTurns()
+  deduplicateSupersededFileReads(): boolean {
+    const turns = [...this.readProjectedTurns()]
+    if (turns.length < 2) return false
+    const changed = applySupersededFileReadDeduplication(turns)
+    if (changed) this.replaceProjectedTurns(turns, 'tool_result_pruning')
+    return changed
+  }
+
+  pruneStaleToolResults(optionsOrWorkRunId?: string | PruneStaleToolResultsOptions): boolean {
+    const beforeHistoricalDedup = this.readProjectedTurns()
+    const turns = [...this.readProjectedTurns({ deduplicateHistoricalSnapshots: true })]
+    const usingOptionsObject = typeof optionsOrWorkRunId === 'object' && optionsOrWorkRunId !== null
+    const activeWorkRunId = usingOptionsObject ? optionsOrWorkRunId.activeWorkRunId : optionsOrWorkRunId
+    const keepRecentToolTurns = usingOptionsObject ? Math.max(0, optionsOrWorkRunId.keepRecentToolTurns ?? 0) : 0
+    const minCharsToPrune = usingOptionsObject
+      ? Math.max(0, optionsOrWorkRunId.minCharsToPrune ?? STALE_TOOL_RESULT_PREVIEW_CHARS)
+      : STALE_TOOL_RESULT_PREVIEW_CHARS
+    const deduplicateReads = usingOptionsObject ? optionsOrWorkRunId.deduplicateReads !== false : true
+
+    let changed = turns.length !== beforeHistoricalDedup.length
+    if (deduplicateReads && turns.length >= 2 && applySupersededFileReadDeduplication(turns)) {
+      changed = true
+    }
+
     let latestUserIndex = -1
     for (let index = turns.length - 1; index >= 0; index -= 1) {
-      if (turns[index]?.role === 'user' && !isSnapshotTurn(turns[index]!)) {
+      const candidate = turns[index]
+      if (
+        candidate?.role === 'user'
+        && !isSnapshotTurn(candidate)
+        && !hasSyntheticContextMetadata(candidate)
+        && !candidate.metadata?.internal
+      ) {
         latestUserIndex = index
         break
       }
     }
-    if (turns.length < 4 || latestUserIndex < 0) return false
 
-    let changed = false
-    for (let index = turns.length - 3; index >= 0; index -= 1) {
-      const turn = turns[index]!
-      if (turn.role !== 'tool_result' || !turn.toolResults || index > latestUserIndex) continue
-      if (activeWorkRunId && turn.metadata?.workRunId === activeWorkRunId) continue
+    if (keepRecentToolTurns > 0) {
+      const toolTurnIndices: number[] = []
+      for (let index = 0; index < turns.length; index += 1) {
+        if (turns[index]?.role === 'tool_result' && turns[index]?.toolResults?.length) {
+          toolTurnIndices.push(index)
+        }
+      }
+      const protectedIndices = new Set(toolTurnIndices.slice(-keepRecentToolTurns))
+      if (turns.at(-1)?.role === 'tool_result') protectedIndices.add(turns.length - 1)
+      const firstProtectedTurnIndex = toolTurnIndices.length >= keepRecentToolTurns
+        ? (toolTurnIndices[toolTurnIndices.length - keepRecentToolTurns] ?? turns.length)
+        : 0
 
-      const hasActiveReference = turns.slice(index + 1).some(laterTurn => {
-        if (laterTurn.role !== 'assistant') return false
-        const content = laterTurn.content.toLowerCase()
-        return turn.toolResults!.some(result => {
-          if (content.includes(result.toolCallId.toLowerCase())) return true
-          if (result.output.length > 40 && content.includes(result.output.slice(0, 40).toLowerCase())) return true
-          const path = result.changeSummary?.path
-          return Boolean(path && content.includes(path.toLowerCase()))
+      for (const index of toolTurnIndices) {
+        if (protectedIndices.has(index)) continue
+        const turn = turns[index]!
+        if (!turn.toolResults) continue
+        if (activeWorkRunId && turn.metadata?.workRunId === activeWorkRunId) continue
+
+        const hasActiveReference = turns.slice(Math.max(index + 1, firstProtectedTurnIndex)).some(laterTurn => {
+          if (laterTurn.role !== 'assistant') return false
+          const content = laterTurn.content.toLowerCase()
+          return turn.toolResults!.some(result => {
+            if (content.includes(result.toolCallId.toLowerCase())) return true
+            if (result.output.length > 40 && content.includes(result.output.slice(0, 40).toLowerCase())) return true
+            return false
+          })
         })
-      })
-      if (hasActiveReference) continue
+        if (hasActiveReference) continue
 
-      const nextResults = turn.toolResults.map(omittedToolResult)
-      if (nextResults.some((result, resultIndex) => result !== turn.toolResults![resultIndex])) {
-        turns[index] = { ...turn, toolResults: nextResults }
-        changed = true
+        const nextResults = turn.toolResults.map(result => omittedToolResult(result, minCharsToPrune))
+        if (nextResults.some((result, resultIndex) => result !== turn.toolResults![resultIndex])) {
+          turns[index] = { ...turn, toolResults: nextResults }
+          changed = true
+        }
+      }
+    } else if (turns.length >= 4 && latestUserIndex >= 0) {
+      for (let index = turns.length - 3; index >= 0; index -= 1) {
+        const turn = turns[index]!
+        if (turn.role !== 'tool_result' || !turn.toolResults || index > latestUserIndex) continue
+        if (activeWorkRunId && turn.metadata?.workRunId === activeWorkRunId) continue
+
+        const hasActiveReference = turns.slice(index + 1).some(laterTurn => {
+          if (laterTurn.role !== 'assistant') return false
+          const content = laterTurn.content.toLowerCase()
+          return turn.toolResults!.some(result => {
+            if (content.includes(result.toolCallId.toLowerCase())) return true
+            if (result.output.length > 40 && content.includes(result.output.slice(0, 40).toLowerCase())) return true
+            const path = result.changeSummary?.path
+            return Boolean(path && content.includes(path.toLowerCase()))
+          })
+        })
+        if (hasActiveReference) continue
+
+        const nextResults = turn.toolResults.map(result => omittedToolResult(result, minCharsToPrune))
+        if (nextResults.some((result, resultIndex) => result !== turn.toolResults![resultIndex])) {
+          turns[index] = { ...turn, toolResults: nextResults }
+          changed = true
+        }
       }
     }
+
     if (changed) this.replaceProjectedTurns(turns, 'tool_result_pruning')
     return changed
   }
@@ -407,7 +748,7 @@ export class ModelSurface {
         turns[turnIndex] = {
           ...turn,
           content: lines.reduce(appendOmission, turn.content),
-          metadata: { ...turn.metadata, attachments: kept.length > 0 ? kept : undefined },
+          metadata: { ...turn.metadata, attachments: kept.length > 0 ? kept : undefined, isCompactedStub: true } as AgentTurn['metadata'],
         }
         changed = true
       }
@@ -426,7 +767,8 @@ export class ModelSurface {
             result.output,
           ),
           attachments: kept.length > 0 ? kept : undefined,
-        }
+          isCompactedStub: true,
+        } as ToolResult
       })
       if (nextResults.some((result, resultIndex) => result !== current.toolResults![resultIndex])) {
         turns[turnIndex] = { ...current, toolResults: nextResults }

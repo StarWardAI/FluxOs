@@ -42,6 +42,8 @@ export interface PatchReceipt {
   pending: PatchFileEffect[]
   /** Attempted effects without an authoritative acknowledgement. Inspect before retry. */
   unknown: PatchFileEffect[]
+  /** Bounded pre-mutation UTF-8 contents keyed by displayPath for host diffing/rewind; never injected into model text. */
+  beforeSnapshots?: Record<string, string>
   failure?: {
     stage: 'parse' | 'paths' | 'preflight' | 'snapshot' | 'write' | 'delete' | 'move_target' | 'move_cleanup' | 'cancelled'
     operationIndex?: number

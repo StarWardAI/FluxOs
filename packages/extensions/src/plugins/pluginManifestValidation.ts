@@ -196,6 +196,18 @@ export function validatePluginManifest(value: unknown): PluginManifest {
   for (const unsupported of ['views', 'viewsContainers', 'themes'] as const) {
     if (optionalArray(contributes[unsupported], `Plugin ${unsupported}`, 128).length > 0) throw new Error('Renderer views and themes are not supported by the sandboxed plugin platform')
   }
+
+  for (const rawHooksCandidate of [contributes.hooks, (manifest as unknown as Record<string, unknown>).hooks]) {
+    if (rawHooksCandidate === undefined) continue
+    if (typeof rawHooksCandidate === 'string') {
+      safeRelativePath(requireNonEmptyText(rawHooksCandidate, 'Plugin hooks file', 500), 'Plugin hooks file')
+      continue
+    }
+    if (!Array.isArray(rawHooksCandidate) && (typeof rawHooksCandidate !== 'object' || rawHooksCandidate === null)) {
+      throw new Error('Plugin hooks must be a relative file path, array, or event map object')
+    }
+  }
+
   const engine = manifest.engines?.fluxagent
   if (engine && !['*', '>=1.0.0', '^1.0.0', '1.x'].includes(engine)) throw new Error(`Unsupported FluxOs engine range: ${engine}`)
   return JSON.parse(JSON.stringify(manifest)) as PluginManifest

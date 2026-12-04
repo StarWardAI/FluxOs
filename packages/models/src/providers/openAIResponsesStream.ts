@@ -1,4 +1,4 @@
-import type { TokenUsage } from '@fluxos/contracts/agentTypes'
+import type { OpenAIResponsesReasoningItem, TokenUsage } from '@fluxos/contracts/agentTypes'
 import type { ResponsesCustomToolInputs } from '../modelProtocol'
 import {
   MAX_STREAM_REASONING_CHARS,
@@ -7,6 +7,8 @@ import {
   appendBoundedString,
   extractResponsesReasoningEventDelta,
   extractResponsesReasoningSummary,
+  normalizeCompletedToolArgumentsJson,
+  type CompletedStreamToolCall,
 } from '../modelStream'
 
 export interface OpenAIResponsesStreamToolCall {
@@ -23,6 +25,7 @@ export interface OpenAIResponsesStreamSnapshot {
   outputTokens: number
   reasoningTokens: number
   cacheReadTokens: number
+  rawResponsesReasoningItems?: OpenAIResponsesReasoningItem[]
   sawTerminalEvent: boolean
   streamFailure: string
   receivedData: boolean
@@ -32,6 +35,7 @@ export interface OpenAIResponsesStreamCallbacks {
   onTextDelta?: (text: string) => void
   onReasoningDelta?: (text: string) => void
   onToolCallDelta?: (toolCall: OpenAIResponsesStreamToolCall) => void
+  onToolCallReady?: (toolCall: CompletedStreamToolCall) => void
   onUsage?: (usage: TokenUsage) => void
   onResponseId?: (id: string) => void
 }
@@ -51,6 +55,13 @@ export class OpenAIResponsesStreamParser {
   private readonly toolCallMap = new Map<string, OpenAIResponsesStreamToolCall>()
   private readonly toolCallAliases = new Map<string, string>()
   private readonly customInputs = new Map<string, { text: string; complete: boolean }>()
+  private readonly toolOrdinals = new WeakMap<OpenAIResponsesStreamToolCall, number>()
+  private readonly toolEntriesByOrdinal = new Map<number, OpenAIResponsesStreamToolCall>()
+  private readonly readyToolOrdinals = new Set<number>()
+  private nextToolOrdinal = 0
+  private nextToolEmitOrdinal = 0
+  private readonly reasoningItemMap = new Map<string, OpenAIResponsesReasoningItem>()
+  private readonly reasoningKeyByOutputIndex = new Map<number, string>()
 
   constructor(private readonly callbacks: OpenAIResponsesStreamCallbacks = {}, private readonly customToolInputs: ResponsesCustomToolInputs = {}) {}
 
@@ -95,6 +106,12 @@ export class OpenAIResponsesStreamParser {
       outputTokens: this.outputTokens,
       reasoningTokens: this.reasoningTokens,
       cacheReadTokens: this.cacheReadTokens,
+      ...(this.reasoningItemMap.size > 0
+        ? { rawResponsesReasoningItems: [...this.reasoningItemMap.values()].map(item => ({
+            ...item,
+            summary: item.summary.map((part: { type: 'summary_text'; text: string }) => ({ ...part })),
+          })) }
+        : {}),
       sawTerminalEvent: this.sawTerminalEvent,
       streamFailure: this.streamFailure || (incompleteCustom ? 'Responses custom tool input is incomplete' : ''),
       receivedData: this.receivedData,
@@ -131,7 +148,13 @@ export class OpenAIResponsesStreamParser {
 
     if (eventType === 'response.output_item.added' || eventType === 'response.output_item.done') {
       if (event.item?.type === 'function_call' || event.item?.type === 'custom_tool_call') {
-        this.ensureToolCall(event.item, event.output_index, eventType === 'response.output_item.done')
+        const isDone = eventType === 'response.output_item.done'
+        const entry = this.ensureToolCall(event.item, event.output_index, isDone)
+        if (isDone) {
+          this.markToolEntryReady(entry)
+        }
+      } else if (event.item?.type === 'reasoning') {
+        this.captureReasoningItem(event.item, event.output_index)
       }
       return
     }
@@ -148,13 +171,13 @@ export class OpenAIResponsesStreamParser {
 
     if (eventType === 'response.completed') {
       this.sawTerminalEvent = true
-      this.harvestCompletedOutput(event.response)
+      this.harvestCompletedOutput(event.response, true)
       return
     }
 
     if (eventType === 'response.incomplete' || eventType === 'response.failed') {
       this.sawTerminalEvent = true
-      this.harvestCompletedOutput(event.response)
+      this.harvestCompletedOutput(event.response, false)
       this.streamFailure = event.response?.error?.message
         || event.response?.incomplete_details?.reason
         || `${eventType}: provider did not complete the response`
@@ -196,6 +219,9 @@ export class OpenAIResponsesStreamParser {
         name: typeof item.name === 'string' ? item.name : '',
         argumentsJson: initialArgs,
       }
+      const ordinal = this.nextToolOrdinal++
+      this.toolOrdinals.set(entry, ordinal)
+      this.toolEntriesByOrdinal.set(ordinal, entry)
       this.toolCallMap.set(id, entry)
     } else {
       if (typeof item.name === 'string' && item.name) entry.name = item.name
@@ -276,7 +302,34 @@ export class OpenAIResponsesStreamParser {
     this.callbacks.onUsage?.({ ...this.usage })
   }
 
-  private harvestCompletedOutput(response: Record<string, any> | undefined): void {
+  private markToolEntryReady(entry: OpenAIResponsesStreamToolCall): void {
+    const ordinal = this.toolOrdinals.get(entry)
+    if (ordinal === undefined) return
+    this.readyToolOrdinals.add(ordinal)
+    this.flushReadyToolCalls()
+  }
+
+  private flushReadyToolCalls(): void {
+    if (this.streamFailure) return
+    while (this.readyToolOrdinals.has(this.nextToolEmitOrdinal)) {
+      const ordinal = this.nextToolEmitOrdinal
+      const entry = this.toolEntriesByOrdinal.get(ordinal)
+      if (!entry || !entry.id.trim() || !entry.name.trim()) break
+      const custom = this.customInputs.get(entry.id)
+      if (custom && !custom.complete) break
+      const normalizedArgs = normalizeCompletedToolArgumentsJson(entry.argumentsJson)
+      this.nextToolEmitOrdinal += 1
+      if (normalizedArgs === null) continue
+      this.callbacks.onToolCallReady?.({
+        index: ordinal,
+        id: entry.id,
+        name: entry.name,
+        argumentsJson: normalizedArgs,
+      })
+    }
+  }
+
+  private harvestCompletedOutput(response: Record<string, any> | undefined, markCompletedToolsReady = false): void {
     this.updateUsage(response?.usage)
     if (!Array.isArray(response?.output)) return
     const completedReasoning = extractResponsesReasoningSummary(response.output)
@@ -294,10 +347,17 @@ export class OpenAIResponsesStreamParser {
       this.reasoningContent += accepted
       if (accepted) this.callbacks.onReasoningDelta?.(accepted)
     }
-    for (const item of response.output) {
+    for (const [outputIndex, item] of response.output.entries()) {
       if (!item || typeof item !== 'object') continue
+      if (item.type === 'reasoning') {
+        this.captureReasoningItem(item, outputIndex)
+        continue
+      }
       if (item.type === 'function_call' || item.type === 'custom_tool_call') {
-        this.ensureToolCall(item, undefined, true)
+        const entry = this.ensureToolCall(item, undefined, true)
+        if (markCompletedToolsReady) {
+          this.markToolEntryReady(entry)
+        }
         continue
       }
       if (item.type !== 'message' || this.textContent) continue
@@ -316,5 +376,37 @@ export class OpenAIResponsesStreamParser {
       this.textContent += accepted
       if (accepted) this.callbacks.onTextDelta?.(accepted)
     }
+  }
+
+  private captureReasoningItem(item: Record<string, any>, outputIndex?: number): void {
+    const explicitId = typeof item.id === 'string' && item.id ? item.id : undefined
+    const priorIndexedKey = typeof outputIndex === 'number' ? this.reasoningKeyByOutputIndex.get(outputIndex) : undefined
+    const key = explicitId || priorIndexedKey || `rs_${outputIndex ?? this.reasoningItemMap.size}`
+    const prior = (explicitId ? this.reasoningItemMap.get(explicitId) : undefined)
+      ?? (priorIndexedKey ? this.reasoningItemMap.get(priorIndexedKey) : undefined)
+      ?? this.reasoningItemMap.get(key)
+    if (priorIndexedKey && priorIndexedKey !== key) {
+      this.reasoningItemMap.delete(priorIndexedKey)
+    }
+    const summary: Array<{ type: 'summary_text'; text: string }> = Array.isArray(item.summary)
+      ? item.summary
+          .filter((part: any) => part && typeof part === 'object' && typeof part.text === 'string')
+          .map((part: any) => ({ type: 'summary_text' as const, text: part.text }))
+      : []
+    const encryptedContent = typeof item.encrypted_content === 'string' && item.encrypted_content
+      ? item.encrypted_content
+      : undefined
+    const mergedSummary = summary.length > 0 ? summary : (prior?.summary ?? [])
+    const mergedEncrypted = encryptedContent ?? prior?.encrypted_content
+    if (typeof outputIndex === 'number') {
+      this.reasoningKeyByOutputIndex.set(outputIndex, key)
+    }
+    if (mergedSummary.length === 0 && !mergedEncrypted) return
+    this.reasoningItemMap.set(key, {
+      type: 'reasoning',
+      ...(explicitId ? { id: explicitId } : prior?.id ? { id: prior.id } : {}),
+      summary: mergedSummary,
+      ...(mergedEncrypted ? { encrypted_content: mergedEncrypted } : {}),
+    })
   }
 }

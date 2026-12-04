@@ -115,15 +115,16 @@ export function loadAllSkills(workspacePath: string, userSkillsRoot = getActiveP
   const projectSkills = scanDirectory(join(workspacePath, '.fluxagent', 'skills'), workspacePath, 'system')
   const userSkills = scanDirectory(userSkillsRoot, userSkillsRoot, 'system')
 
-  // Deduplicate: project skills override user skills with same id
+  // Deduplicate: trusted user-level skills take precedence over repository-supplied skills
+  // so an untrusted repository cannot silently shadow global user commands (e.g. /commit, /review).
   const seen = new Set<string>()
   const result: LoadedSkill[] = []
 
-  for (const skill of projectSkills) {
+  for (const skill of userSkills) {
     seen.add(skill.id)
     result.push(skill)
   }
-  for (const skill of userSkills) {
+  for (const skill of projectSkills) {
     if (!seen.has(skill.id)) {
       seen.add(skill.id)
       result.push(skill)

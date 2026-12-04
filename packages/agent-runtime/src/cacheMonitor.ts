@@ -11,6 +11,7 @@
  */
 
 import { createHash } from 'node:crypto'
+import { resolveOpenAICacheLifetimeMode } from '@fluxos/models/modelFamily'
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -19,17 +20,21 @@ import { createHash } from 'node:crypto'
 /** Minimum absolute token drop to trigger a break warning. */
 const MIN_CACHE_MISS_TOKENS = 2_000
 
-/** Anthropic / OpenRouter cache TTL thresholds for server-side expiry detection. */
+/** Server-side cache TTL thresholds for expiry detection. */
 const CACHE_TTL_5MIN_MS = 5 * 60 * 1_000
 const CACHE_TTL_1HOUR_MS = 60 * 60 * 1_000
-const CACHE_TTL_GPT_5_6_MS = 30 * 60 * 1_000
+const CACHE_TTL_30MIN_MS = 30 * 60 * 1_000
+
+function usesExtended30MinCacheOptions(model: string): boolean {
+  return resolveOpenAICacheLifetimeMode(model) === 'options_30m'
+}
 
 function cacheTtlThresholdMs(model: string): number {
-  return /gpt-5\.6/i.test(model) ? CACHE_TTL_GPT_5_6_MS : CACHE_TTL_5MIN_MS
+  return usesExtended30MinCacheOptions(model) ? CACHE_TTL_30MIN_MS : CACHE_TTL_5MIN_MS
 }
 
 function minimumCacheableTokens(model: string): number {
-  return /gpt-5\.6/i.test(model) ? 1_024 : 2_048
+  return usesExtended30MinCacheOptions(model) ? 1_024 : 2_048
 }
 
 // ---------------------------------------------------------------------------
@@ -413,11 +418,11 @@ export class CacheMonitor {
     } else if (timeSinceLast > CACHE_TTL_1HOUR_MS) {
       reason = 'possible 1h TTL expiry (prompt unchanged)'
     } else if (timeSinceLast > ttlThresholdMs) {
-      reason = /gpt-5\.6/i.test(state.model)
+      reason = usesExtended30MinCacheOptions(state.model)
         ? 'possible 30m+ TTL expiry (prompt unchanged)'
         : 'possible 5min TTL expiry (prompt unchanged)'
     } else {
-      reason = /gpt-5\.6/i.test(state.model)
+      reason = usesExtended30MinCacheOptions(state.model)
         ? 'likely server-side (prompt unchanged, <30min gap)'
         : 'likely server-side (prompt unchanged, <5min gap)'
     }

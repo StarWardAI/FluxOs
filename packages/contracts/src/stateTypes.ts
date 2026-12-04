@@ -13,6 +13,7 @@ export interface APIConfig {
   maxOutputTokens?: number
   modelCapabilities?: ModelCapabilities
   reasoning?: NativeReasoningConfig
+  subAgentModels?: Record<string, string>
   temperature?: number
   customHeaders?: Record<string, string>
 }

@@ -28,9 +28,9 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/MengShengbo/FluxOs.git"
+    "url": "https://github.com/StarWardAI/FluxOs.git"
   },
-  "author": "孟圣博",
+  "author": "StarWardAI",
   "allowScripts": {
     "esbuild@0.28.2": true
   }

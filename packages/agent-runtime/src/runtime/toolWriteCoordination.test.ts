@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import type { AgentTool, ToolCall, ToolResult } from '@fluxos/contracts/agentTypes'
 import { AgentRunControl } from './runControl'
 import { ToolCallLifecycle } from './toolCallLifecycle'
-import { acquireToolWrite } from './toolWriteCoordinator'
+import { acquireToolWrite, acquireToolWriteAsync, needsWriteCoordination } from './toolWriteCoordinator'
 import { createAgentRunInterruption } from './runControl'
 import { getToolByName } from '@fluxos/tools/toolRegistry'
 import { ToolOperationStore } from '@fluxos/tools/toolOperationStore'
@@ -165,26 +165,115 @@ describe('cross-lifecycle write ownership', () => {
     try { expect(acquireToolWrite({ ...call('two'), arguments: { path: 'new.txt' } }, writeTool, { workspacePath: root })).toBeUndefined() }
     finally { release() }
   })
-  it('rejects a competing writer before dispatch and releases ownership after settlement', async () => {
-    let started!: () => void
-    let release!: () => void
-    const ready = new Promise<void>(resolve => { started = resolve })
-    const held = new Promise<void>(resolve => { release = resolve })
-    const first = lifecycle(async tc => { started(); await held; return result(tc) })
-    const execute = vi.fn(async (tc: ToolCall) => result(tc))
-    const second = lifecycle(execute)
-    const pending = first.execute(call('first'))
-    await ready
-    try {
-      expect(await second.execute(call('competing'))).toMatchObject({
-        isError: true, recovery: { effects: 'none' },
+  it('queues competing foreground writers in fair FIFO order and supports timeout/abort while queued', async () => {
+    const root = workspace()
+    const order: string[] = []
+    let startedFirst!: () => void
+    let releaseFirst!: () => void
+    const firstReady = new Promise<void>(resolve => { startedFirst = resolve })
+    const firstHeld = new Promise<void>(resolve => { releaseFirst = resolve })
+    const makeLifecycle = (fn: (tc: ToolCall) => Promise<ToolResult>, writeLockTimeoutMs?: number) => {
+      const runControl = new AgentRunControl()
+      runControl.start()
+      return new ToolCallLifecycle({
+        runControl,
+        resolveTool: () => writeTool,
+        validate: () => undefined,
+        authorize: async () => null,
+        execute: fn,
+        writeScope: () => ({ workspacePath: root }),
+        writeLockTimeoutMs,
       })
-      expect(execute).not.toHaveBeenCalled()
-    } finally {
-      release()
-      await pending
     }
-    expect(await second.execute(call('after'))).toMatchObject({ isError: false })
-    expect(execute).toHaveBeenCalledOnce()
+
+    const first = makeLifecycle(async tc => {
+      order.push(`start:${tc.id}`)
+      startedFirst()
+      await firstHeld
+      order.push(`end:${tc.id}`)
+      return result(tc)
+    })
+    const second = makeLifecycle(async tc => {
+      order.push(`start:${tc.id}`)
+      order.push(`end:${tc.id}`)
+      return result(tc)
+    })
+    const third = makeLifecycle(async tc => {
+      order.push(`start:${tc.id}`)
+      order.push(`end:${tc.id}`)
+      return result(tc)
+    })
+    const timedOutExec = vi.fn(async (tc: ToolCall) => result(tc))
+    const timedOut = makeLifecycle(timedOutExec, 15)
+
+    const p1 = first.execute(call('first'))
+    await firstReady
+    const p2 = second.execute(call('second'))
+    const p3 = third.execute(call('third'))
+    const pTimeout = timedOut.execute(call('timed-out'))
+
+    expect(await pTimeout).toMatchObject({
+      isError: true,
+      errorKind: 'timeout',
+      recovery: { effects: 'none' },
+    })
+    expect(timedOutExec).not.toHaveBeenCalled()
+    expect(order).toEqual(['start:first'])
+
+    releaseFirst()
+    const [r1, r2, r3] = await Promise.all([p1, p2, p3])
+    expect(r1).toMatchObject({ isError: false })
+    expect(r2).toMatchObject({ isError: false })
+    expect(r3).toMatchObject({ isError: false })
+    expect(order).toEqual([
+      'start:first',
+      'end:first',
+      'start:second',
+      'end:second',
+      'start:third',
+      'end:third',
+    ])
+  })
+
+  it('scopes run_command locks to workspace-shell and skips exclusive locks for pure read-only commands', async () => {
+    const wsA = workspace()
+    const wsB = workspace()
+    const runCommandTool = getToolByName('run_command')!
+
+    const mutatingA1: ToolCall = { id: 'cmd-a1', name: 'run_command', arguments: { command: 'npm run build' } }
+    const mutatingA2: ToolCall = { id: 'cmd-a2', name: 'run_command', arguments: { command: 'npm run lint --fix' } }
+    const mutatingB: ToolCall = { id: 'cmd-b', name: 'run_command', arguments: { command: 'npm run build' } }
+    const readOnlyA: ToolCall = { id: 'cmd-ro', name: 'run_command', arguments: { command: 'git status --short' } }
+
+    expect(needsWriteCoordination(runCommandTool, mutatingA1)).toBe(true)
+    expect(needsWriteCoordination(runCommandTool, readOnlyA)).toBe(false)
+
+    const releaseA1 = await acquireToolWriteAsync(mutatingA1, runCommandTool, { workspacePath: wsA })
+    try {
+      // Disjoint workspace B acquires immediately without waiting for workspace A
+      const releaseB = acquireToolWrite(mutatingB, runCommandTool, { workspacePath: wsB })
+      expect(releaseB).toBeTypeOf('function')
+      releaseB?.()
+
+      // Read-only command in workspace A does not contend with mutating command in workspace A
+      const releaseRo = acquireToolWrite(readOnlyA, runCommandTool, { workspacePath: wsA })
+      expect(releaseRo).toBeTypeOf('function')
+      releaseRo?.()
+
+      // Second mutating command in workspace A queues behind A1 and resolves once A1 releases
+      let a2Acquired = false
+      const pA2 = acquireToolWriteAsync(mutatingA2, runCommandTool, { workspacePath: wsA }).then(rel => {
+        a2Acquired = true
+        return rel
+      })
+      await new Promise(r => setTimeout(r, 15))
+      expect(a2Acquired).toBe(false)
+      releaseA1()
+      const releaseA2 = await pA2
+      expect(a2Acquired).toBe(true)
+      releaseA2()
+    } finally {
+      releaseA1()
+    }
   })
 })

@@ -12,8 +12,10 @@ import type {
   ContinuumReference,
   ContinuumTimelineEvent,
 } from '@fluxos/contracts/continuumTypes'
+import type { AgentTurn } from '@fluxos/contracts/agentTypes'
 import type { MemoryContinuitySummary, MemoryHistoryHit, MemoryHistorySource, MemoryPolicy } from '@fluxos/contracts/memoryTypes'
 import { sanitizeMemoryText } from './sanitizer'
+import { buildWorkingMemoryContinuumPayload, extractSessionWorkingMemory } from './sessionMemoryExtractor'
 
 const hash = (text: string) => createHash('sha256').update(text).digest('hex')
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/
@@ -26,6 +28,467 @@ const ENTITY_EVENT_TEXT_MAX = 400
 const MAX_ENTITIES_PER_BATCH = 6
 const MAX_TIMELINE_EVENTS = 200
 const ROSTER_MAX_ENTITIES = 40
+export const NINETY_DAYS_MS = 90 * 86_400_000
+
+const TOKEN_SCAN_RE = /[A-Za-z0-9_]+|[\u4e00-\u9fff]+/g
+const EXACT_PATH_RE = /(?:^|[\s`'"([{<])((?:\.\/)?(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]+|[A-Za-z0-9._-]+\.(?:ts|tsx|js|jsx|mjs|cjs|py|rs|go|java|kt|c|cc|cpp|h|hpp|cs|rb|php|swift|json|yaml|yml|toml|md|mdc|sql|sh|zsh|css|scss|html|vue|svelte|lock))(?:(?::|#L)\d+)?(?=$|[\s`'")\]}>.,;!?])/g
+const BACKTICK_SYMBOL_RE = /`([A-Za-z_][A-Za-z0-9_.:/-]{1,120})`/g
+const IDENTIFIER_SCAN_RE = /[A-Za-z0-9_]+/g
+
+export function normalizeLexicalText(text: string): string {
+  if (!text) return ''
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) >= 0x80) {
+      return text.normalize('NFKC')
+    }
+  }
+  return text
+}
+
+function isUpper(code: number): boolean {
+  return code >= 65 && code <= 90
+}
+
+function isLower(code: number): boolean {
+  return code >= 97 && code <= 122
+}
+
+function isDigit(code: number): boolean {
+  return code >= 48 && code <= 57
+}
+
+function pushIdentifierTokens(raw: string, out: string[], includeCompound: boolean): void {
+  let hasUpperOrUnderscore = false
+  for (let i = 0; i < raw.length; i += 1) {
+    const c = raw.charCodeAt(i)
+    if (c === 95 || (c >= 65 && c <= 90)) {
+      hasUpperOrUnderscore = true
+      break
+    }
+  }
+  if (!hasUpperOrUnderscore) {
+    out.push(raw)
+    return
+  }
+
+  const startOutLen = out.length
+  let segStart = 0
+  for (let i = 0; i <= raw.length; i += 1) {
+    if (i === raw.length || raw.charCodeAt(i) === 95) {
+      if (i > segStart) {
+        let subStart = segStart
+        for (let j = segStart + 1; j < i; j += 1) {
+          const prev = raw.charCodeAt(j - 1)
+          const curr = raw.charCodeAt(j)
+          const prevLowerOrDigit = isLower(prev) || isDigit(prev)
+          const acronymBoundary = isUpper(prev) && isUpper(curr) && j + 1 < i && isLower(raw.charCodeAt(j + 1))
+          if ((prevLowerOrDigit && isUpper(curr)) || acronymBoundary) {
+            out.push(raw.slice(subStart, j).toLowerCase())
+            subStart = j
+          }
+        }
+        out.push(raw.slice(subStart, i).toLowerCase())
+      }
+      segStart = i + 1
+    }
+  }
+
+  const emittedCount = out.length - startOutLen
+  if (includeCompound && emittedCount > 1) {
+    const rawLower = raw.toLowerCase()
+    out.push(rawLower)
+    if (rawLower.includes('_')) {
+      out.push(rawLower.replace(/_/g, ''))
+    }
+  }
+}
+
+/**
+ * Splits queries and documents across camelCase/PascalCase, snake_case,
+ * file path segments, and CJK bigrams with zero external dependencies.
+ */
+export function tokenizeLexical(text: string, mode: 'query' | 'doc' = 'doc'): string[] {
+  const normalized = normalizeLexicalText(text)
+  if (!normalized) return []
+  const tokens: string[] = []
+  const includeCompound = mode === 'doc'
+  TOKEN_SCAN_RE.lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = TOKEN_SCAN_RE.exec(normalized)) !== null) {
+    const raw = match[0]
+    const first = raw.charCodeAt(0)
+    if (first >= 0x4e00 && first <= 0x9fff) {
+      if (raw.length === 1) {
+        tokens.push(raw)
+      } else {
+        for (let i = 0; i < raw.length - 1; i += 1) {
+          tokens.push(raw.slice(i, i + 2))
+        }
+      }
+    } else {
+      pushIdentifierTokens(raw, tokens, includeCompound)
+    }
+  }
+  return tokens
+}
+
+export interface CjkPhraseConstraint {
+  termIndices: number[]
+  minMatched: number
+}
+
+export interface PreparedLexicalQuery {
+  raw: string
+  terms: string[]
+  singleCjkTerms: Set<string>
+  cjkPhraseConstraints: CjkPhraseConstraint[]
+  exactPaths: string[]
+  exactSymbols: string[]
+  rawLowerWords: Set<string>
+}
+
+export function prepareLexicalQuery(query: string): PreparedLexicalQuery {
+  const normalized = normalizeLexicalText(query.trim())
+  if (!normalized) {
+    return {
+      raw: '',
+      terms: [],
+      singleCjkTerms: new Set(),
+      cjkPhraseConstraints: [],
+      exactPaths: [],
+      exactSymbols: [],
+      rawLowerWords: new Set(),
+    }
+  }
+
+  const terms = Array.from(new Set(tokenizeLexical(normalized, 'query')))
+  const termIndexByToken = new Map<string, number>()
+  for (let i = 0; i < terms.length; i += 1) {
+    termIndexByToken.set(terms[i], i)
+  }
+  const singleCjkTerms = new Set(terms.filter(term => term.length === 1 && term.charCodeAt(0) >= 0x4e00 && term.charCodeAt(0) <= 0x9fff))
+
+  // Contiguous CJK phrases of >=3 chars emit >=2 bigrams; require >=2 bigrams from the phrase
+  // so a generic 2-char suffix (e.g. "项目" in "甲项目") never false-matches unrelated phrases ("跨项目人物").
+  const cjkPhraseConstraints: CjkPhraseConstraint[] = []
+  for (const cjkMatch of normalized.matchAll(/[\u4e00-\u9fff]{3,}/g)) {
+    const phrase = cjkMatch[0]
+    const indices: number[] = []
+    const seenIdx = new Set<number>()
+    for (let i = 0; i < phrase.length - 1; i += 1) {
+      const bg = phrase.slice(i, i + 2)
+      const idx = termIndexByToken.get(bg)
+      if (idx !== undefined && !seenIdx.has(idx)) {
+        seenIdx.add(idx)
+        indices.push(idx)
+      }
+    }
+    if (indices.length >= 2) {
+      cjkPhraseConstraints.push({
+        termIndices: indices,
+        minMatched: Math.max(2, Math.ceil(indices.length * 0.5)),
+      })
+    }
+  }
+
+  const exactPathsSet = new Set<string>()
+  EXACT_PATH_RE.lastIndex = 0
+  let pathMatch: RegExpExecArray | null
+  while ((pathMatch = EXACT_PATH_RE.exec(normalized)) !== null) {
+    const cleaned = pathMatch[1].replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').toLowerCase()
+    if (cleaned) exactPathsSet.add(cleaned)
+  }
+
+  const exactSymbolsSet = new Set<string>()
+  BACKTICK_SYMBOL_RE.lastIndex = 0
+  let btMatch: RegExpExecArray | null
+  while ((btMatch = BACKTICK_SYMBOL_RE.exec(normalized)) !== null) {
+    const sym = btMatch[1].trim().toLowerCase()
+    if (sym && !sym.includes('/')) exactSymbolsSet.add(sym)
+  }
+
+  const rawLowerWords = new Set<string>()
+  IDENTIFIER_SCAN_RE.lastIndex = 0
+  let idMatch: RegExpExecArray | null
+  while ((idMatch = IDENTIFIER_SCAN_RE.exec(normalized)) !== null) {
+    const ident = idMatch[0]
+    const lower = ident.toLowerCase()
+    rawLowerWords.add(lower)
+    if (ident.includes('_') && ident.length >= 3) {
+      exactSymbolsSet.add(lower)
+    } else {
+      for (let i = 1; i < ident.length; i += 1) {
+        const prev = ident.charCodeAt(i - 1)
+        const curr = ident.charCodeAt(i)
+        if (((isLower(prev) || isDigit(prev)) && isUpper(curr)) || (isUpper(prev) && isUpper(curr) && i + 1 < ident.length && isLower(ident.charCodeAt(i + 1)))) {
+          exactSymbolsSet.add(lower)
+          break
+        }
+      }
+    }
+  }
+
+  return {
+    raw: normalized,
+    terms,
+    singleCjkTerms,
+    cjkPhraseConstraints,
+    exactPaths: Array.from(exactPathsSet),
+    exactSymbols: Array.from(exactSymbolsSet),
+    rawLowerWords,
+  }
+}
+
+export interface Bm25FieldInput {
+  text: string
+  weight: number
+}
+
+export interface Bm25DocumentInput {
+  fields: Bm25FieldInput[]
+  anchorPath?: string
+  anchorSymbol?: string
+  evidencePaths?: string[]
+  multiplier?: number
+  pretokenizedFields?: Array<{ counts: Map<string, number>; normalizedText: string; tokenCount: number; weight: number }>
+  combinedLower?: string
+}
+
+function isWordCharCode(code: number): boolean {
+  return (code >= 97 && code <= 122) || (code >= 65 && code <= 90) || (code >= 48 && code <= 57) || code === 95
+}
+
+function containsBoundedIdentifier(haystackLower: string, symbolLower: string): boolean {
+  let idx = haystackLower.indexOf(symbolLower)
+  while (idx !== -1) {
+    const beforeOk = idx === 0 || !isWordCharCode(haystackLower.charCodeAt(idx - 1))
+    const afterIdx = idx + symbolLower.length
+    const afterOk = afterIdx >= haystackLower.length || !isWordCharCode(haystackLower.charCodeAt(afterIdx))
+    if (beforeOk && afterOk) return true
+    idx = haystackLower.indexOf(symbolLower, idx + 1)
+  }
+  return false
+}
+
+function isPathCharCode(code: number): boolean {
+  return isWordCharCode(code) || code === 47 || code === 46 || code === 45
+}
+
+function containsBoundedPath(haystackLower: string, pathLower: string): boolean {
+  let idx = haystackLower.indexOf(pathLower)
+  while (idx !== -1) {
+    const prev = idx === 0 ? 0 : haystackLower.charCodeAt(idx - 1)
+    const beforeOk = idx === 0 || prev === 47 || !isPathCharCode(prev)
+    const afterIdx = idx + pathLower.length
+    const afterOk = afterIdx >= haystackLower.length || !isPathCharCode(haystackLower.charCodeAt(afterIdx))
+    if (beforeOk && afterOk) return true
+    idx = haystackLower.indexOf(pathLower, idx + 1)
+  }
+  return false
+}
+
+function matchesExactSymbolOrPath(
+  doc: Bm25DocumentInput,
+  query: PreparedLexicalQuery,
+  combinedLower: string,
+): boolean {
+  if (doc.anchorPath) {
+    const normAnchor = doc.anchorPath.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').toLowerCase()
+    for (const qp of query.exactPaths) {
+      if (normAnchor === qp || normAnchor.endsWith(`/${qp}`)) return true
+    }
+  }
+  if (doc.evidencePaths && query.exactPaths.length > 0) {
+    for (const rawEv of doc.evidencePaths) {
+      const normEv = rawEv.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').toLowerCase()
+      for (const qp of query.exactPaths) {
+        if (normEv === qp || normEv.endsWith(`/${qp}`)) return true
+      }
+    }
+  }
+  if (doc.anchorSymbol) {
+    const normSym = doc.anchorSymbol.trim().toLowerCase()
+    if (normSym && (query.rawLowerWords.has(normSym) || query.exactSymbols.includes(normSym))) {
+      return true
+    }
+  }
+  for (const qp of query.exactPaths) {
+    if (containsBoundedPath(combinedLower, qp)) return true
+  }
+  for (const sym of query.exactSymbols) {
+    if (containsBoundedIdentifier(combinedLower, sym)) return true
+  }
+  return false
+}
+
+export function computeRecencyBoost(updatedAt: number, now: number): number {
+  if (!updatedAt || updatedAt <= 0 || !now || now <= 0) return 1
+  const ageMs = Math.max(0, now - updatedAt)
+  if (ageMs >= NINETY_DAYS_MS) return 1
+  return 1 + 0.2 * (1 - ageMs / NINETY_DAYS_MS)
+}
+
+/**
+ * Zero-dependency BM25F + Code-Identifier/Path Boost scorer.
+ * Exact symbol/path match gets a 3.0x boost; domain multipliers (rule, pinned,
+ * freshness, 90-day recency) compose multiplicatively.
+ */
+export function scoreBm25FDocuments(
+  docs: readonly Bm25DocumentInput[],
+  query: PreparedLexicalQuery,
+): number[] {
+  const n = docs.length
+  if (n === 0) return []
+  const scores = new Array<number>(n).fill(0)
+  const termCount = query.terms.length
+  if (termCount === 0) {
+    for (let i = 0; i < n; i += 1) {
+      scores[i] = docs[i].multiplier ?? 1
+    }
+    return scores
+  }
+
+  const df = new Float64Array(termCount)
+  const candidates: Array<{
+    index: number
+    tf: Float64Array
+    dl: number
+    exactBoost: number
+    multiplier: number
+  }> = []
+
+  let totalApproxDl = 0
+
+  for (let i = 0; i < n; i += 1) {
+    const doc = docs[i]
+    let combinedLower = doc.combinedLower
+    if (combinedLower === undefined) {
+      let joined = ''
+      for (let f = 0; f < doc.fields.length; f += 1) {
+        const ft = doc.fields[f].text
+        if (ft) joined = joined ? `${joined} ${ft}` : ft
+      }
+      combinedLower = normalizeLexicalText(joined).toLowerCase()
+    }
+
+    const approxDl = Math.max(1, Math.ceil(combinedLower.length / 4))
+    totalApproxDl += approxDl
+
+    let anySubstringHit = false
+    for (let t = 0; t < termCount; t += 1) {
+      if (combinedLower.includes(query.terms[t])) {
+        anySubstringHit = true
+        break
+      }
+    }
+    if (!anySubstringHit) continue
+
+    const tf = new Float64Array(termCount)
+    let dl = 0
+
+    if (doc.pretokenizedFields) {
+      for (const pf of doc.pretokenizedFields) {
+        dl += pf.tokenCount
+        for (let t = 0; t < termCount; t += 1) {
+          const term = query.terms[t]
+          let count = pf.counts.get(term) ?? 0
+          if (count === 0 && query.singleCjkTerms.has(term) && pf.normalizedText.includes(term)) {
+            let pos = pf.normalizedText.indexOf(term)
+            while (pos !== -1) {
+              count += 1
+              pos = pf.normalizedText.indexOf(term, pos + 1)
+            }
+          }
+          if (count > 0) tf[t] += pf.weight * count
+        }
+      }
+    } else {
+      for (let f = 0; f < doc.fields.length; f += 1) {
+        const field = doc.fields[f]
+        if (!field.text || field.weight <= 0) continue
+        const normField = normalizeLexicalText(field.text)
+        const fieldTokens = tokenizeLexical(normField, 'doc')
+        dl += fieldTokens.length
+        const counts = new Map<string, number>()
+        for (let k = 0; k < fieldTokens.length; k += 1) {
+          const tok = fieldTokens[k]
+          counts.set(tok, (counts.get(tok) ?? 0) + 1)
+        }
+        for (let t = 0; t < termCount; t += 1) {
+          const term = query.terms[t]
+          let count = counts.get(term) ?? 0
+          if (count === 0 && query.singleCjkTerms.has(term) && normField.includes(term)) {
+            let pos = normField.indexOf(term)
+            while (pos !== -1) {
+              count += 1
+              pos = normField.indexOf(term, pos + 1)
+            }
+          }
+          if (count > 0) tf[t] += field.weight * count
+        }
+      }
+    }
+
+    if (query.cjkPhraseConstraints.length > 0) {
+      for (const constraint of query.cjkPhraseConstraints) {
+        let matchedInPhrase = 0
+        for (const idx of constraint.termIndices) {
+          if (tf[idx] > 0) matchedInPhrase += 1
+        }
+        if (matchedInPhrase > 0 && matchedInPhrase < constraint.minMatched) {
+          for (const idx of constraint.termIndices) {
+            tf[idx] = 0
+          }
+        }
+      }
+    }
+
+    let matchedAny = false
+    for (let t = 0; t < termCount; t += 1) {
+      if (tf[t] > 0) {
+        df[t] += 1
+        matchedAny = true
+      }
+    }
+    if (!matchedAny) continue
+
+    const exactBoost = matchesExactSymbolOrPath(doc, query, combinedLower) ? 3.0 : 1.0
+    candidates.push({
+      index: i,
+      tf,
+      dl: Math.max(1, dl),
+      exactBoost,
+      multiplier: doc.multiplier ?? 1,
+    })
+  }
+
+  if (candidates.length === 0) return scores
+
+  const avgdl = Math.max(1, totalApproxDl / n)
+  const k1 = 1.2
+  const b = 0.4
+  const idf = new Float64Array(termCount)
+  for (let t = 0; t < termCount; t += 1) {
+    if (df[t] > 0) {
+      idf[t] = Math.max(0.35, Math.log(1 + (n - df[t] + 0.5) / (df[t] + 0.5)))
+    }
+  }
+
+  for (let c = 0; c < candidates.length; c += 1) {
+    const cand = candidates[c]
+    const normFactor = k1 * (1 - b + b * (cand.dl / avgdl))
+    let rawBm25 = 0
+    for (let t = 0; t < termCount; t += 1) {
+      const freq = cand.tf[t]
+      if (freq > 0) {
+        rawBm25 += idf[t] * ((freq * (k1 + 1)) / (freq + normFactor))
+      }
+    }
+    scores[cand.index] = rawBm25 * cand.exactBoost * cand.multiplier
+  }
+
+  return scores
+}
 
 interface WorkspaceState {
   schemaVersion: 1
@@ -503,23 +966,38 @@ export class ContinuumStore {
 
   /** Person entities are shared across workspaces; project/topic stay local. */
   searchEntities(query: string, limit = 3): ContinuumEntityDossier[] {
-    const tokens = query.trim().normalize('NFKC').toLowerCase()
-    if (!tokens) return []
-    const scored: Array<{ dossier: ContinuumEntityDossier; score: number }> = []
+    const prepared = prepareLexicalQuery(query)
+    if (prepared.terms.length === 0) return []
+    const now = this.now()
+    const entries: Array<{ dossier: ContinuumEntityDossier; doc: Bm25DocumentInput }> = []
     for (const scope of ['person', 'workspace'] as const) {
       for (const record of this.entityIndex(scope).values()) {
         const dossier = this.readEntityFile(scope, record.slug)
         if (!dossier) continue
-        const haystack = `${record.name} ${record.aliases.join(' ')}`.normalize('NFKC').toLowerCase()
-        let score = 0
-        if (haystack.includes(tokens)) score += 4
-        const body = `${dossier.summary} ${dossier.timeline.map(event => event.text).join(' ')}`.normalize('NFKC').toLowerCase()
-        if (body.includes(tokens)) score += 2
-        for (const token of tokens.split(/\s+/)) if (token && (haystack.includes(token) || body.includes(token))) score += 1
-        if (score > 0) scored.push({ dossier, score })
+        const namesText = [record.name, ...record.aliases].join(' ')
+        const timelineText = dossier.timeline.map(event => event.text).join(' ')
+        entries.push({
+          dossier,
+          doc: {
+            fields: [
+              { text: namesText, weight: 3.0 },
+              { text: dossier.summary, weight: 1.5 },
+              { text: timelineText, weight: 1.0 },
+            ],
+            anchorSymbol: record.name,
+            multiplier: computeRecencyBoost(dossier.updatedAt, now),
+          },
+        })
       }
     }
-    return scored.sort((a, b) => b.score - a.score).slice(0, limit).map(entry => entry.dossier)
+    if (entries.length === 0) return []
+    const scores = scoreBm25FDocuments(entries.map(e => e.doc), prepared)
+    return entries
+      .map((entry, idx) => ({ dossier: entry.dossier, score: scores[idx] }))
+      .filter(entry => entry.score > 0)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, limit)
+      .map(entry => entry.dossier)
   }
 
   /** Compact name roster (both scopes) so the extractor reuses established names. */
@@ -602,20 +1080,112 @@ export interface ContinuumMaintenanceOutcome {
   entityCalls: number
 }
 
+export interface ContinuumMaintenanceRunOptions {
+  turns?: readonly AgentTurn[]
+  conversationId?: string
+  title?: string
+  workspaceId?: string | null
+}
+
 /**
- * One maintenance cycle: mechanically append daily rollups from pending
- * history, then (budget permitting) extract entities from the same batch.
+ * One maintenance cycle: deterministically persist zero-LLM working memory
+ * (`verifiedCommands` & `resolvedFailures`), mechanically append daily rollups
+ * from pending history, then (budget permitting) extract entities from the same batch.
  * All model work flows through the host-injected `generate`.
  */
 export class ContinuumMaintenance {
-  constructor(private readonly store: ContinuumStore, private readonly history: MemoryHistorySource,
-    private readonly policy: () => MemoryPolicy, private readonly summaries: () => MemoryContinuitySummary[],
-    private readonly suppressedKeys: () => string[], private readonly now: () => number = Date.now) {}
+  constructor(
+    private readonly store: ContinuumStore,
+    private readonly history: MemoryHistorySource,
+    private readonly policy: () => MemoryPolicy,
+    private readonly summaries: () => MemoryContinuitySummary[],
+    private readonly suppressedKeys: () => string[],
+    private readonly now: () => number = Date.now,
+    private readonly sessionTurns?: () => ContinuumMaintenanceRunOptions | readonly AgentTurn[] | undefined,
+  ) {}
 
-  async run(generate: (prompt: string, maxTokens: number, signal: AbortSignal) => Promise<string>, signal: AbortSignal): Promise<ContinuumMaintenanceOutcome> {
+  private persistWorkingMemory(runOpts?: ContinuumMaintenanceRunOptions): { dailyAppended: number; entitiesTouched: number } {
+    const turns = runOpts?.turns
+    if (!turns || turns.length === 0) return { dailyAppended: 0, entitiesTouched: 0 }
+
+    const snapshot = extractSessionWorkingMemory(turns)
+    const payload = buildWorkingMemoryContinuumPayload(snapshot)
+    if (payload.dailyDetails.length === 0 && payload.entityEvents.length === 0) {
+      return { dailyAppended: 0, entitiesTouched: 0 }
+    }
+
+    const effectiveTs = snapshot.updatedAt >= 946_684_800_000 ? snapshot.updatedAt : this.now()
+    const day = isoDate(effectiveTs)
+    const convId = sanitizeLabel(runOpts?.conversationId || 'working-memory', 64).replace(/[^A-Za-z0-9._-]+/g, '-') || 'working-memory'
+    const title = sanitizeLabel(runOpts?.title || 'Session Working Memory', 80) || 'Session Working Memory'
+
+    let dailyAppended = 0
+    if (payload.dailyDetails.length > 0) {
+      dailyAppended = this.store.appendDaily(day, [
+        {
+          conversationId: convId,
+          title,
+          workspaceId: runOpts?.workspaceId ?? null,
+          summary: sanitizeText(payload.summary, DAILY_SUMMARY_MAX),
+          keyDetails: payload.dailyDetails.slice(0, DAILY_DETAILS_PER_CONVERSATION * 2).map(text => ({
+            text: sanitizeText(text, DAILY_DETAIL_TEXT_MAX),
+            refs: [],
+          })),
+        },
+      ])
+    }
+
+    let entitiesTouched = 0
+    if (payload.entityEvents.length > 0) {
+      const existing = this.store.readEntity('working-memory')
+      const existingKeys = new Set((existing?.timeline ?? []).map(ev => `${ev.date}::${ev.text}`))
+      const events: ContinuumTimelineEvent[] = payload.entityEvents.map(rawText => {
+        const cleanText = sanitizeText(rawText, ENTITY_EVENT_TEXT_MAX)
+        return {
+          date: day,
+          at: Date.parse(`${day}T00:00:00Z`) || effectiveTs,
+          text: cleanText,
+          refs: [],
+        }
+      })
+      const hasNewEvent = !existing || events.some(ev => !existingKeys.has(`${ev.date}::${ev.text}`))
+      if (hasNewEvent) {
+        const mergedSummary = existing?.summary && existing.summary !== payload.entitySummary
+          ? sanitizeText(`${payload.entitySummary}\n${existing.summary}`, ENTITY_SUMMARY_MAX)
+          : sanitizeText(payload.entitySummary, ENTITY_SUMMARY_MAX)
+        this.store.upsertEntity({
+          name: 'Working Memory',
+          kind: 'topic',
+          aliases: ['working-memory', 'verified-commands', 'resolved-failures'],
+          summary: mergedSummary,
+          events,
+        })
+        entitiesTouched = 1
+      }
+    }
+
+    return { dailyAppended, entitiesTouched }
+  }
+
+  async run(
+    generate: (prompt: string, maxTokens: number, signal: AbortSignal) => Promise<string>,
+    signal: AbortSignal,
+    options?: ContinuumMaintenanceRunOptions | readonly AgentTurn[],
+  ): Promise<ContinuumMaintenanceOutcome> {
     const outcome: ContinuumMaintenanceOutcome = { dailyAppended: 0, entitiesTouched: 0, entityCalls: 0 }
     const policy = this.policy()
     if (!policy.continuumEnabled || !policy.referenceHistory || signal.aborted) return outcome
+
+    const rawOpts = options ?? this.sessionTurns?.()
+    const normalizedOpts: ContinuumMaintenanceRunOptions | undefined = Array.isArray(rawOpts)
+      ? { turns: rawOpts }
+      : (rawOpts as ContinuumMaintenanceRunOptions | undefined)
+
+    // 0) Deterministic zero-LLM working memory persistence (`SPEC-19` §3.4).
+    const wmOutcome = this.persistWorkingMemory(normalizedOpts)
+    outcome.dailyAppended += wmOutcome.dailyAppended
+    outcome.entitiesTouched += wmOutcome.entitiesTouched
+
     const suppressed = this.suppressedKeys()
     const daily = await this.history.pending(this.store.checkpoints(), policy.maxInputCharacters, suppressed, signal)
     if (signal.aborted) return outcome

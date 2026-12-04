@@ -6,6 +6,9 @@ import {
   MAX_STREAM_TOOL_ARGUMENT_CHARS,
   appendBoundedString,
   isOutputLimitFinishReason,
+  isRefusalFinishReason,
+  normalizeCompletedToolArgumentsJson,
+  type CompletedStreamToolCall,
 } from '../modelStream'
 
 export interface AnthropicStreamToolCall {
@@ -34,6 +37,7 @@ export interface AnthropicStreamCallbacks {
   onTextDelta?: (text: string) => void
   onReasoningDelta?: (text: string) => void
   onToolCallDelta?: (toolCall: AnthropicStreamToolCall) => void
+  onToolCallReady?: (toolCall: CompletedStreamToolCall) => void
   onUsage?: (usage: TokenUsage) => void
   onResponseId?: (id: string) => void
 }
@@ -44,6 +48,10 @@ export class AnthropicStreamParser {
   private readonly rawReasoningBlocks: AnthropicThinkingBlock[] = []
   private readonly contentBlockTypes = new Map<number, string>()
   private readonly contentBlockReasoningIndex = new Map<number, number>()
+  private readonly contentBlockToolOrdinal = new Map<number, number>()
+  private readonly toolBlockIndexByOrdinal = new Map<number, number>()
+  private readonly readyToolOrdinals = new Set<number>()
+  private nextToolEmitOrdinal = 0
   private readonly toolCallMap = new Map<string, AnthropicStreamToolCall>()
   private usage: TokenUsage = { source: 'unknown' }
   private reportedInput = false
@@ -54,6 +62,7 @@ export class AnthropicStreamParser {
   private sawTerminalEvent = false
   private interrupted = false
   private streamFailure = ''
+  private refusalStopReason = ''
   private pendingSseEventType = ''
   private receivedData = false
 
@@ -88,8 +97,13 @@ export class AnthropicStreamParser {
   }
 
   snapshot(): AnthropicStreamSnapshot {
+    const text = this.textBuffer.toString()
+    const streamFailure = this.streamFailure
+      || (!text.trim() && !this.toolCallMap.size && this.refusalStopReason
+        ? `Model refused or filtered the request (stop_reason: ${this.refusalStopReason})`
+        : '')
     return {
-      text: this.textBuffer.toString(),
+      text,
       reasoning: this.reasoningBuffer.toString(),
       rawReasoningBlocks: this.rawReasoningBlocks.map(block => ({ ...block })),
       toolCalls: [...this.toolCallMap.values()].map(toolCall => ({ ...toolCall })),
@@ -99,7 +113,7 @@ export class AnthropicStreamParser {
       cacheCreationTokens: this.cacheCreationTokens,
       sawTerminalEvent: this.sawTerminalEvent,
       interrupted: this.interrupted,
-      streamFailure: this.streamFailure,
+      streamFailure,
       receivedData: this.receivedData,
     }
   }
@@ -126,8 +140,15 @@ export class AnthropicStreamParser {
       this.handleContentBlockStart(event)
       return
     }
+    if (eventType === 'content_block_stop') {
+      this.handleContentBlockStop(event)
+      return
+    }
     if (eventType === 'message_stop') {
       this.sawTerminalEvent = true
+      if (!this.interrupted && !this.streamFailure) {
+        this.flushAllRemainingToolCalls()
+      }
       return
     }
     if (eventType === 'message_delta') {
@@ -209,23 +230,70 @@ export class AnthropicStreamParser {
       if (accepted) this.callbacks.onTextDelta?.(accepted)
     }
     if (contentBlock?.type === 'tool_use') {
+      const blockIndex = typeof event.index === 'number' ? event.index : this.toolCallMap.size
+      let ordinal = this.contentBlockToolOrdinal.get(blockIndex)
+      if (ordinal === undefined) {
+        ordinal = this.toolCallMap.size
+        this.contentBlockToolOrdinal.set(blockIndex, ordinal)
+        this.toolBlockIndexByOrdinal.set(ordinal, blockIndex)
+      }
       const initialInput = contentBlock.input
         && typeof contentBlock.input === 'object'
         && Object.keys(contentBlock.input).length > 0
         ? JSON.stringify(contentBlock.input)
         : ''
-      this.toolCallMap.set(`idx-${event.index}`, {
-        id: contentBlock.id || `toolu_${event.index}`,
+      this.toolCallMap.set(`idx-${blockIndex}`, {
+        id: contentBlock.id || `toolu_${blockIndex}`,
         name: contentBlock.name,
         argumentsJson: initialInput,
       })
     }
   }
 
+  private handleContentBlockStop(event: Record<string, any>): void {
+    const blockIndex = typeof event.index === 'number' ? event.index : -1
+    if (blockIndex < 0 || this.contentBlockTypes.get(blockIndex) !== 'tool_use') return
+    const ordinal = this.contentBlockToolOrdinal.get(blockIndex)
+    if (ordinal === undefined) return
+    this.readyToolOrdinals.add(ordinal)
+    this.flushReadyToolCalls()
+  }
+
+  private flushReadyToolCalls(): void {
+    if (this.streamFailure || this.interrupted) return
+    while (this.readyToolOrdinals.has(this.nextToolEmitOrdinal)) {
+      const ordinal = this.nextToolEmitOrdinal
+      this.nextToolEmitOrdinal += 1
+      const blockIndex = this.toolBlockIndexByOrdinal.get(ordinal)
+      const toolCall = blockIndex !== undefined ? this.toolCallMap.get(`idx-${blockIndex}`) : undefined
+      if (!toolCall || !toolCall.id.trim() || !toolCall.name.trim()) continue
+      const normalizedArgs = normalizeCompletedToolArgumentsJson(toolCall.argumentsJson)
+      if (normalizedArgs === null) continue
+      this.callbacks.onToolCallReady?.({
+        index: ordinal,
+        id: toolCall.id,
+        name: toolCall.name,
+        argumentsJson: normalizedArgs,
+      })
+    }
+  }
+
+  private flushAllRemainingToolCalls(): void {
+    for (const ordinal of this.toolBlockIndexByOrdinal.keys()) {
+      this.readyToolOrdinals.add(ordinal)
+    }
+    this.flushReadyToolCalls()
+  }
+
   private handleMessageDelta(event: Record<string, any>): void {
     if (event.delta?.stop_reason) {
       this.sawTerminalEvent = true
-      this.interrupted = this.interrupted || isOutputLimitFinishReason(event.delta.stop_reason)
+      if (isRefusalFinishReason(event.delta.stop_reason)) {
+        this.refusalStopReason = String(event.delta.stop_reason)
+        this.interrupted = true
+      } else {
+        this.interrupted = this.interrupted || isOutputLimitFinishReason(event.delta.stop_reason)
+      }
     }
     if (event.delta?.signature) {
       for (let index = this.rawReasoningBlocks.length - 1; index >= 0; index -= 1) {

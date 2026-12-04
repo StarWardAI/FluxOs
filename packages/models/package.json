@@ -27,6 +27,14 @@
       "types": "./dist/modelDiscovery.d.ts",
       "import": "./dist/modelDiscovery.js"
     },
+    "./modelFamily": {
+      "types": "./dist/modelFamily.d.ts",
+      "import": "./dist/modelFamily.js"
+    },
+    "./endpointCapabilityCache": {
+      "types": "./dist/endpointCapabilityCache.d.ts",
+      "import": "./dist/endpointCapabilityCache.js"
+    },
     "./modelMessages": {
       "types": "./dist/modelMessages.d.ts",
       "import": "./dist/modelMessages.js"

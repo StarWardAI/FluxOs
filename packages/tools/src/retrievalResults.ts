@@ -3,14 +3,29 @@ import type { CodeNavigationResult, SearchContentPage, SearchFilesPage } from '@
 
 export function codeNavigationResult(result: CodeNavigationResult, relativePath: (path: string) => string): RetrievalResult {
   const { locations, ...metadata } = result
+  const isTsJs = result.language === 'typescript' || result.language === 'javascript'
   return { operation: 'code_navigation', scope: relativePath(result.path),
-    resources: locations.map(location => ({ path: relativePath(location.path), kind: 'file', state: 'found',
-      line: location.line, column: location.column, endLine: location.endLine, endColumn: location.endColumn,
-      sourceVersion: location.sourceVersion, preview: location.preview,
-      symbolName: location.name, isWriteAccess: location.isWriteAccess,
-      lines: [{ line: location.line, text: location.preview }],
-      ...(location.message && location.code !== undefined ? { annotation: `${location.category} TS${location.code}: ${location.message}`,
-        diagnostic: { code: location.code, category: location.category ?? 'message', message: location.message } } : {}) })),
+    resources: locations.map(location => {
+      const extLoc = location as typeof location & { externalDeclaration?: boolean; editableWorkspaceHint?: string }
+      const diagAnnotation = location.message && location.code !== undefined
+        ? `${location.category} ${isTsJs ? `TS${location.code}` : `LSP${location.code}`}: ${location.message}`
+        : undefined
+      const extAnnotation = extLoc.externalDeclaration
+        ? `[externalDeclaration=true]${extLoc.editableWorkspaceHint ? ` ${extLoc.editableWorkspaceHint}` : ''}`
+        : undefined
+      const combinedAnnotation = [diagAnnotation, extAnnotation].filter(Boolean).join('\n') || undefined
+      return {
+        path: relativePath(location.path), kind: 'file', state: 'found',
+        line: location.line, column: location.column, endLine: location.endLine, endColumn: location.endColumn,
+        sourceVersion: location.sourceVersion, preview: location.preview,
+        symbolName: location.name, isWriteAccess: location.isWriteAccess,
+        lines: [{ line: location.line, text: location.preview }],
+        ...(combinedAnnotation ? { annotation: combinedAnnotation } : {}),
+        ...(location.message && location.code !== undefined
+          ? { diagnostic: { code: location.code, category: location.category ?? 'message', message: location.message } }
+          : {}),
+      }
+    }),
     total: result.total, totalIsExact: result.totalIsExact, truncated: result.truncated, nextOffset: result.nextOffset, warning: result.warning,
     navigation: { ...metadata, workspaceRoot: '.', path: relativePath(result.path), projectPath: result.projectPath ? relativePath(result.projectPath) : undefined,
       ...(result.fallback ? { fallback: { ...result.fallback, path: relativePath(result.fallback.path) } } : {}) } }
@@ -18,12 +33,14 @@ export function codeNavigationResult(result: CodeNavigationResult, relativePath:
 
 export function formatCodeNavigation(result: RetrievalResult): string {
   const info = result.navigation!
-  const lines = [`${info.operation}: ${info.path}; status: ${info.status}; language: ${info.language}`, info.warning]
+  const lines: string[] = [`${info.operation}: ${info.path}; status: ${info.status}; language: ${info.language}`]
+  if (info.warning) lines.push(info.warning)
   if (info.projectPath) lines.push(`Project: ${info.projectPath}`)
-  if (info.sourceVersion) lines.push(`source_version: ${info.sourceVersion}; project_version: ${info.projectVersion}`)
   lines.push(`Returned ${result.resources.length} of ${result.totalIsExact ? '' : 'at least '}${result.total} locations; positions use one-based UTF-16 columns and exclusive ends.`)
-  for (const resource of result.resources) lines.push(`${resource.path}:${resource.line}:${resource.column}-${resource.endLine}:${resource.endColumn} (source_version=${resource.sourceVersion})\n${resource.annotation ? `${resource.annotation}\n` : ''}${resource.preview ?? ''}`)
-  if (info.nextOffset !== undefined) lines.push(`Continue with the same query, offset=${info.nextOffset}, project_version=${info.projectVersion}; changed projects require a fresh query.`)
+  for (const resource of result.resources) {
+    lines.push(`${resource.path}:${resource.line}:${resource.column}-${resource.endLine}:${resource.endColumn}\n${resource.annotation ? `${resource.annotation}\n` : ''}${resource.preview ?? ''}`)
+  }
+  if (info.nextOffset !== undefined) lines.push(`Continue with the same query and offset=${info.nextOffset}; changed projects require a fresh query.`)
   return lines.join('\n')
 }
 

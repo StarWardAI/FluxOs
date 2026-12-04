@@ -1,6 +1,6 @@
 // Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
 
-exports[`provider wire parity frozen before adapter extraction > anthropic_messages / anthropic / claude-3-7-sonnet / custom=false 1`] = `
+exports[`provider wire parity frozen before adapter extraction > anthropic_messages / anthropic / claude-sonnet-5-5 / custom=false 1`] = `
 {
   "reasoningEffort": "high",
   "reasoningEnabled": true,
@@ -21,7 +21,10 @@ exports[`provider wire parity frozen before adapter extraction > anthropic_messa
           "role": "user",
         },
       ],
-      "model": "claude-3-7-sonnet",
+      "model": "claude-sonnet-5-5",
+      "output_config": {
+        "effort": "high",
+      },
       "stream": true,
       "system": [
         {
@@ -32,43 +35,71 @@ exports[`provider wire parity frozen before adapter extraction > anthropic_messa
           "type": "text",
         },
       ],
+      "thinking": {
+        "type": "adaptive",
+      },
       "tool_choice": {
         "type": "auto",
       },
       "tools": [
         {
-          "description": "Read a bounded numbered line range, up to 200 lines by default. When line mode returns file.sourceVersion, pass it to edit_file or multi_edit as source_version. For giant lines or exact UTF-8 text use byte_offset=0. The byteRange.version is only for byte pagination. Numbered snippets can be pasted directly into edit_file or multi_edit.",
+          "description": "Apply multi-file "*** Begin Patch" / "*** End Patch" edits ("*** Add/Update/Delete File:", "*** Move to:", "@@" hunks).",
           "input_schema": {
             "additionalProperties": false,
             "properties": {
-              "byte_limit": {
-                "description": "Byte budget in byte mode; default 16384, maximum 32768.",
-                "maximum": 32768,
-                "minimum": 4,
-                "type": "integer",
-              },
-              "byte_offset": {
-                "description": "Zero-based UTF-8 byte offset; enables raw byte mode. Start at 0, then use nextOffset.",
-                "maximum": 9007199254740991,
-                "minimum": 0,
-                "type": "integer",
-              },
-              "limit": {
-                "description": "Number of lines to read. Defaults to 200, maximum 2000.",
-                "type": "number",
-              },
-              "offset": {
-                "description": "Starting line number (1-based). Defaults to 1.",
-                "type": "number",
-              },
-              "path": {
-                "description": "File path (relative to workspace root)",
+              "patch": {
+                "description": "Patch text (" " context, "-" removal, "+" addition).",
                 "minLength": 1,
                 "type": "string",
               },
-              "source_version": {
-                "description": "Version returned by the first byte page; required for nonzero byte_offset. Changed files are rejected.",
-                "pattern": "^[a-f0-9]{64}$",
+            },
+            "required": [
+              "patch",
+            ],
+            "type": "object",
+          },
+          "name": "apply_patch",
+        },
+        {
+          "description": "Invoke a deferred or MCP tool discovered via tool_search with its exact name and structured arguments object.",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "arguments": {
+                "description": "Arguments object matching the discovered tool schema.",
+                "type": "object",
+              },
+              "name": {
+                "description": "Exact discovered tool name.",
+                "minLength": 1,
+                "type": "string",
+              },
+            },
+            "required": [
+              "name",
+              "arguments",
+            ],
+            "type": "object",
+          },
+          "name": "call_tool",
+        },
+        {
+          "description": "Read a file with L1: line numbers (default 2000 lines / 50 KiB).",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "limit": {
+                "default": 2000,
+                "description": "Max lines (default 2000).",
+                "type": "number",
+              },
+              "offset": {
+                "description": "1-based start line (default 1).",
+                "type": "number",
+              },
+              "path": {
+                "description": "Workspace-relative path.",
+                "minLength": 1,
                 "type": "string",
               },
             },
@@ -80,62 +111,22 @@ exports[`provider wire parity frozen before adapter extraction > anthropic_messa
           "name": "read_file",
         },
         {
-          "description": "Apply a structured patch with add, update, move, or delete operations. Pass observed source_versions for updates, moves, and deletes to reject stale observations before writing. Add and move destinations must be absent. Hunks follow original source order. Use @@ <exact source line> as an anchor and *** End of File to require the final source suffix. Ambiguous matches fail. Multi-file writes are not atomic. Inspect committed, pending and unknown effects before retrying a partial patch.",
-          "input_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "patch": {
-                "description": "Patch text wrapped in '*** Begin Patch' and '*** End Patch'. Update hunks use '@@' or '@@ <exact source line>'; context lines start with a space, removals with '-', additions with '+'. Optional '*** End of File' ends the file's last hunk. Do not supply a unified diff or Markdown fence.",
-                "minLength": 1,
-                "type": "string",
-              },
-              "source_versions": {
-                "description": "One entry per observed existing source. Use the sourceVersion from read_file line mode or code_navigation for each path. With this parameter, all existing patch sources require a version. Omit destinations and new files.",
-                "items": {
-                  "additionalProperties": false,
-                  "properties": {
-                    "path": {
-                      "maxLength": 4096,
-                      "minLength": 1,
-                      "type": "string",
-                    },
-                    "source_version": {
-                      "pattern": "^[a-f0-9]{64}$",
-                      "type": "string",
-                    },
-                  },
-                  "required": [
-                    "path",
-                    "source_version",
-                  ],
-                  "type": "object",
-                },
-                "maxItems": 200,
-                "minItems": 1,
-                "type": "array",
-              },
-            },
-            "required": [
-              "patch",
-            ],
-            "type": "object",
+          "cache_control": {
+            "type": "ephemeral",
           },
-          "name": "apply_patch",
-        },
-        {
-          "description": "Find permitted built-in and connected MCP tools by capability, name, description or schema fields. Returns matching tool schemas in the result; invoke a discovered tool through call_tool using its exact name and JSON arguments. Verify required arguments and refine weak matches. Discovery does not authorize execution.",
+          "description": "Discover deferred built-in and MCP tools by capability or name. Invoke discovered tools via call_tool.",
           "input_schema": {
             "additionalProperties": false,
             "properties": {
               "limit": {
                 "default": 5,
-                "description": "Maximum matching tools to describe (default 5, range 1 to 8).",
+                "description": "Maximum tools to return (1..8, default 5).",
                 "maximum": 8,
                 "minimum": 1,
                 "type": "integer",
               },
               "query": {
-                "description": "Intent or capability to search for, such as "issue tracker comments" or "browser screenshot".",
+                "description": "Capability or tool keywords (e.g. "git commit", "code navigation").",
                 "minLength": 1,
                 "type": "string",
               },
@@ -147,39 +138,11 @@ exports[`provider wire parity frozen before adapter extraction > anthropic_messa
           },
           "name": "tool_search",
         },
-        {
-          "cache_control": {
-            "type": "ephemeral",
-          },
-          "description": "Invoke a tool discovered by tool_search. Set name to its exact tool name and arguments_json to a JSON object encoded as a string, following the returned schema. The host validates the target, arguments and current permissions before execution. Do not call call_tool or tool_search through this tool.",
-          "input_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "arguments_json": {
-                "description": "JSON-encoded object containing the target tool arguments, for example {"path":"src/main.ts"}.",
-                "minLength": 1,
-                "type": "string",
-              },
-              "name": {
-                "description": "Exact discovered tool name.",
-                "minLength": 1,
-                "type": "string",
-              },
-            },
-            "required": [
-              "name",
-              "arguments_json",
-            ],
-            "type": "object",
-          },
-          "name": "call_tool",
-        },
       ],
     },
     "headers": {
       "Content-Type": "application/json",
       "User-Agent": "fluxagent-cli/1.0.1 (platform; arch)",
-      "anthropic-beta": "token-efficient-tools-2025-02-19",
       "anthropic-version": "2023-06-01",
       "originator": "fluxagent_cli",
       "x-api-key": "fixture-key",
@@ -205,7 +168,7 @@ exports[`provider wire parity frozen before adapter extraction > anthropic_messa
 }
 `;
 
-exports[`provider wire parity frozen before adapter extraction > anthropic_messages / custom / claude-sonnet-4-6 / custom=false 1`] = `
+exports[`provider wire parity frozen before adapter extraction > anthropic_messages / custom / claude-sonnet-5-5 / custom=false 1`] = `
 {
   "reasoningEffort": "high",
   "reasoningEnabled": true,
@@ -226,7 +189,10 @@ exports[`provider wire parity frozen before adapter extraction > anthropic_messa
           "role": "user",
         },
       ],
-      "model": "claude-sonnet-4-6",
+      "model": "claude-sonnet-5-5",
+      "output_config": {
+        "effort": "high",
+      },
       "stream": true,
       "system": [
         {
@@ -242,38 +208,63 @@ exports[`provider wire parity frozen before adapter extraction > anthropic_messa
       },
       "tools": [
         {
-          "description": "Read a bounded numbered line range, up to 200 lines by default. When line mode returns file.sourceVersion, pass it to edit_file or multi_edit as source_version. For giant lines or exact UTF-8 text use byte_offset=0. The byteRange.version is only for byte pagination. Numbered snippets can be pasted directly into edit_file or multi_edit.",
+          "description": "Apply multi-file "*** Begin Patch" / "*** End Patch" edits ("*** Add/Update/Delete File:", "*** Move to:", "@@" hunks).",
           "input_schema": {
             "additionalProperties": false,
             "properties": {
-              "byte_limit": {
-                "description": "Byte budget in byte mode; default 16384, maximum 32768.",
-                "maximum": 32768,
-                "minimum": 4,
-                "type": "integer",
-              },
-              "byte_offset": {
-                "description": "Zero-based UTF-8 byte offset; enables raw byte mode. Start at 0, then use nextOffset.",
-                "maximum": 9007199254740991,
-                "minimum": 0,
-                "type": "integer",
-              },
-              "limit": {
-                "description": "Number of lines to read. Defaults to 200, maximum 2000.",
-                "type": "number",
-              },
-              "offset": {
-                "description": "Starting line number (1-based). Defaults to 1.",
-                "type": "number",
-              },
-              "path": {
-                "description": "File path (relative to workspace root)",
+              "patch": {
+                "description": "Patch text (" " context, "-" removal, "+" addition).",
                 "minLength": 1,
                 "type": "string",
               },
-              "source_version": {
-                "description": "Version returned by the first byte page; required for nonzero byte_offset. Changed files are rejected.",
-                "pattern": "^[a-f0-9]{64}$",
+            },
+            "required": [
+              "patch",
+            ],
+            "type": "object",
+          },
+          "name": "apply_patch",
+        },
+        {
+          "description": "Invoke a deferred or MCP tool discovered via tool_search with its exact name and structured arguments object.",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "arguments": {
+                "description": "Arguments object matching the discovered tool schema.",
+                "type": "object",
+              },
+              "name": {
+                "description": "Exact discovered tool name.",
+                "minLength": 1,
+                "type": "string",
+              },
+            },
+            "required": [
+              "name",
+              "arguments",
+            ],
+            "type": "object",
+          },
+          "name": "call_tool",
+        },
+        {
+          "description": "Read a file with L1: line numbers (default 2000 lines / 50 KiB).",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "limit": {
+                "default": 2000,
+                "description": "Max lines (default 2000).",
+                "type": "number",
+              },
+              "offset": {
+                "description": "1-based start line (default 1).",
+                "type": "number",
+              },
+              "path": {
+                "description": "Workspace-relative path.",
+                "minLength": 1,
                 "type": "string",
               },
             },
@@ -285,62 +276,22 @@ exports[`provider wire parity frozen before adapter extraction > anthropic_messa
           "name": "read_file",
         },
         {
-          "description": "Apply a structured patch with add, update, move, or delete operations. Pass observed source_versions for updates, moves, and deletes to reject stale observations before writing. Add and move destinations must be absent. Hunks follow original source order. Use @@ <exact source line> as an anchor and *** End of File to require the final source suffix. Ambiguous matches fail. Multi-file writes are not atomic. Inspect committed, pending and unknown effects before retrying a partial patch.",
-          "input_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "patch": {
-                "description": "Patch text wrapped in '*** Begin Patch' and '*** End Patch'. Update hunks use '@@' or '@@ <exact source line>'; context lines start with a space, removals with '-', additions with '+'. Optional '*** End of File' ends the file's last hunk. Do not supply a unified diff or Markdown fence.",
-                "minLength": 1,
-                "type": "string",
-              },
-              "source_versions": {
-                "description": "One entry per observed existing source. Use the sourceVersion from read_file line mode or code_navigation for each path. With this parameter, all existing patch sources require a version. Omit destinations and new files.",
-                "items": {
-                  "additionalProperties": false,
-                  "properties": {
-                    "path": {
-                      "maxLength": 4096,
-                      "minLength": 1,
-                      "type": "string",
-                    },
-                    "source_version": {
-                      "pattern": "^[a-f0-9]{64}$",
-                      "type": "string",
-                    },
-                  },
-                  "required": [
-                    "path",
-                    "source_version",
-                  ],
-                  "type": "object",
-                },
-                "maxItems": 200,
-                "minItems": 1,
-                "type": "array",
-              },
-            },
-            "required": [
-              "patch",
-            ],
-            "type": "object",
+          "cache_control": {
+            "type": "ephemeral",
           },
-          "name": "apply_patch",
-        },
-        {
-          "description": "Find permitted built-in and connected MCP tools by capability, name, description or schema fields. Returns matching tool schemas in the result; invoke a discovered tool through call_tool using its exact name and JSON arguments. Verify required arguments and refine weak matches. Discovery does not authorize execution.",
+          "description": "Discover deferred built-in and MCP tools by capability or name. Invoke discovered tools via call_tool.",
           "input_schema": {
             "additionalProperties": false,
             "properties": {
               "limit": {
                 "default": 5,
-                "description": "Maximum matching tools to describe (default 5, range 1 to 8).",
+                "description": "Maximum tools to return (1..8, default 5).",
                 "maximum": 8,
                 "minimum": 1,
                 "type": "integer",
               },
               "query": {
-                "description": "Intent or capability to search for, such as "issue tracker comments" or "browser screenshot".",
+                "description": "Capability or tool keywords (e.g. "git commit", "code navigation").",
                 "minLength": 1,
                 "type": "string",
               },
@@ -351,33 +302,6 @@ exports[`provider wire parity frozen before adapter extraction > anthropic_messa
             "type": "object",
           },
           "name": "tool_search",
-        },
-        {
-          "cache_control": {
-            "type": "ephemeral",
-          },
-          "description": "Invoke a tool discovered by tool_search. Set name to its exact tool name and arguments_json to a JSON object encoded as a string, following the returned schema. The host validates the target, arguments and current permissions before execution. Do not call call_tool or tool_search through this tool.",
-          "input_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "arguments_json": {
-                "description": "JSON-encoded object containing the target tool arguments, for example {"path":"src/main.ts"}.",
-                "minLength": 1,
-                "type": "string",
-              },
-              "name": {
-                "description": "Exact discovered tool name.",
-                "minLength": 1,
-                "type": "string",
-              },
-            },
-            "required": [
-              "name",
-              "arguments_json",
-            ],
-            "type": "object",
-          },
-          "name": "call_tool",
         },
       ],
     },
@@ -434,42 +358,76 @@ exports[`provider wire parity frozen before adapter extraction > openai_chat / d
       "stream_options": {
         "include_usage": true,
       },
+      "thinking": {
+        "type": "enabled",
+      },
       "tools": [
         {
           "function": {
-            "description": "Read a bounded numbered line range, up to 200 lines by default. When line mode returns file.sourceVersion, pass it to edit_file or multi_edit as source_version. For giant lines or exact UTF-8 text use byte_offset=0. The byteRange.version is only for byte pagination. Numbered snippets can be pasted directly into edit_file or multi_edit.",
+            "description": "Apply multi-file "*** Begin Patch" / "*** End Patch" edits ("*** Add/Update/Delete File:", "*** Move to:", "@@" hunks).",
+            "name": "apply_patch",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "patch": {
+                  "description": "Patch text (" " context, "-" removal, "+" addition).",
+                  "minLength": 1,
+                  "type": "string",
+                },
+              },
+              "required": [
+                "patch",
+              ],
+              "type": "object",
+            },
+          },
+          "type": "function",
+        },
+        {
+          "function": {
+            "description": "Invoke a deferred or MCP tool discovered via tool_search with its exact name and structured arguments object.",
+            "name": "call_tool",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "arguments": {
+                  "description": "Arguments object matching the discovered tool schema.",
+                  "type": "object",
+                },
+                "name": {
+                  "description": "Exact discovered tool name.",
+                  "minLength": 1,
+                  "type": "string",
+                },
+              },
+              "required": [
+                "name",
+                "arguments",
+              ],
+              "type": "object",
+            },
+          },
+          "type": "function",
+        },
+        {
+          "function": {
+            "description": "Read a file with L1: line numbers (default 2000 lines / 50 KiB).",
             "name": "read_file",
             "parameters": {
               "additionalProperties": false,
               "properties": {
-                "byte_limit": {
-                  "description": "Byte budget in byte mode; default 16384, maximum 32768.",
-                  "maximum": 32768,
-                  "minimum": 4,
-                  "type": "integer",
-                },
-                "byte_offset": {
-                  "description": "Zero-based UTF-8 byte offset; enables raw byte mode. Start at 0, then use nextOffset.",
-                  "maximum": 9007199254740991,
-                  "minimum": 0,
-                  "type": "integer",
-                },
                 "limit": {
-                  "description": "Number of lines to read. Defaults to 200, maximum 2000.",
+                  "default": 2000,
+                  "description": "Max lines (default 2000).",
                   "type": "number",
                 },
                 "offset": {
-                  "description": "Starting line number (1-based). Defaults to 1.",
+                  "description": "1-based start line (default 1).",
                   "type": "number",
                 },
                 "path": {
-                  "description": "File path (relative to workspace root)",
+                  "description": "Workspace-relative path.",
                   "minLength": 1,
-                  "type": "string",
-                },
-                "source_version": {
-                  "description": "Version returned by the first byte page; required for nonzero byte_offset. Changed files are rejected.",
-                  "pattern": "^[a-f0-9]{64}$",
                   "type": "string",
                 },
               },
@@ -483,99 +441,26 @@ exports[`provider wire parity frozen before adapter extraction > openai_chat / d
         },
         {
           "function": {
-            "description": "Apply a structured patch with add, update, move, or delete operations. Pass observed source_versions for updates, moves, and deletes to reject stale observations before writing. Add and move destinations must be absent. Hunks follow original source order. Use @@ <exact source line> as an anchor and *** End of File to require the final source suffix. Ambiguous matches fail. Multi-file writes are not atomic. Inspect committed, pending and unknown effects before retrying a partial patch.",
-            "name": "apply_patch",
-            "parameters": {
-              "additionalProperties": false,
-              "properties": {
-                "patch": {
-                  "description": "Patch text wrapped in '*** Begin Patch' and '*** End Patch'. Update hunks use '@@' or '@@ <exact source line>'; context lines start with a space, removals with '-', additions with '+'. Optional '*** End of File' ends the file's last hunk. Do not supply a unified diff or Markdown fence.",
-                  "minLength": 1,
-                  "type": "string",
-                },
-                "source_versions": {
-                  "description": "One entry per observed existing source. Use the sourceVersion from read_file line mode or code_navigation for each path. With this parameter, all existing patch sources require a version. Omit destinations and new files.",
-                  "items": {
-                    "additionalProperties": false,
-                    "properties": {
-                      "path": {
-                        "maxLength": 4096,
-                        "minLength": 1,
-                        "type": "string",
-                      },
-                      "source_version": {
-                        "pattern": "^[a-f0-9]{64}$",
-                        "type": "string",
-                      },
-                    },
-                    "required": [
-                      "path",
-                      "source_version",
-                    ],
-                    "type": "object",
-                  },
-                  "maxItems": 200,
-                  "minItems": 1,
-                  "type": "array",
-                },
-              },
-              "required": [
-                "patch",
-              ],
-              "type": "object",
-            },
-          },
-          "type": "function",
-        },
-        {
-          "function": {
-            "description": "Find permitted built-in and connected MCP tools by capability, name, description or schema fields. Returns matching tool schemas in the result; invoke a discovered tool through call_tool using its exact name and JSON arguments. Verify required arguments and refine weak matches. Discovery does not authorize execution.",
+            "description": "Discover deferred built-in and MCP tools by capability or name. Invoke discovered tools via call_tool.",
             "name": "tool_search",
             "parameters": {
               "additionalProperties": false,
               "properties": {
                 "limit": {
                   "default": 5,
-                  "description": "Maximum matching tools to describe (default 5, range 1 to 8).",
+                  "description": "Maximum tools to return (1..8, default 5).",
                   "maximum": 8,
                   "minimum": 1,
                   "type": "integer",
                 },
                 "query": {
-                  "description": "Intent or capability to search for, such as "issue tracker comments" or "browser screenshot".",
+                  "description": "Capability or tool keywords (e.g. "git commit", "code navigation").",
                   "minLength": 1,
                   "type": "string",
                 },
               },
               "required": [
                 "query",
-              ],
-              "type": "object",
-            },
-          },
-          "type": "function",
-        },
-        {
-          "function": {
-            "description": "Invoke a tool discovered by tool_search. Set name to its exact tool name and arguments_json to a JSON object encoded as a string, following the returned schema. The host validates the target, arguments and current permissions before execution. Do not call call_tool or tool_search through this tool.",
-            "name": "call_tool",
-            "parameters": {
-              "additionalProperties": false,
-              "properties": {
-                "arguments_json": {
-                  "description": "JSON-encoded object containing the target tool arguments, for example {"path":"src/main.ts"}.",
-                  "minLength": 1,
-                  "type": "string",
-                },
-                "name": {
-                  "description": "Exact discovered tool name.",
-                  "minLength": 1,
-                  "type": "string",
-                },
-              },
-              "required": [
-                "name",
-                "arguments_json",
               ],
               "type": "object",
             },
@@ -611,7 +496,7 @@ exports[`provider wire parity frozen before adapter extraction > openai_chat / d
 }
 `;
 
-exports[`provider wire parity frozen before adapter extraction > openai_chat / kimi / kimi-k2.5 / custom=false 1`] = `
+exports[`provider wire parity frozen before adapter extraction > openai_chat / kimi / kimi-k3 / custom=false 1`] = `
 {
   "reasoningEffort": "high",
   "reasoningEnabled": true,
@@ -628,9 +513,9 @@ exports[`provider wire parity frozen before adapter extraction > openai_chat / k
           "role": "user",
         },
       ],
-      "model": "kimi-k2.5",
+      "model": "kimi-k3",
       "parallel_tool_calls": true,
-      "prompt_cache_key": "tf:kimi-k2.5:vibe:7c3b7h:vj8o2f",
+      "prompt_cache_key": "tf:kimi-k3:7c3b7h:dnatwc",
       "reasoning_effort": "high",
       "stream": true,
       "stream_options": {
@@ -640,39 +525,70 @@ exports[`provider wire parity frozen before adapter extraction > openai_chat / k
       "tools": [
         {
           "function": {
-            "description": "Read a bounded numbered line range, up to 200 lines by default. When line mode returns file.sourceVersion, pass it to edit_file or multi_edit as source_version. For giant lines or exact UTF-8 text use byte_offset=0. The byteRange.version is only for byte pagination. Numbered snippets can be pasted directly into edit_file or multi_edit.",
+            "description": "Apply multi-file "*** Begin Patch" / "*** End Patch" edits ("*** Add/Update/Delete File:", "*** Move to:", "@@" hunks).",
+            "name": "apply_patch",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "patch": {
+                  "description": "Patch text (" " context, "-" removal, "+" addition).",
+                  "minLength": 1,
+                  "type": "string",
+                },
+              },
+              "required": [
+                "patch",
+              ],
+              "type": "object",
+            },
+          },
+          "type": "function",
+        },
+        {
+          "function": {
+            "description": "Invoke a deferred or MCP tool discovered via tool_search with its exact name and structured arguments object.",
+            "name": "call_tool",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "arguments": {
+                  "description": "Arguments object matching the discovered tool schema.",
+                  "type": "object",
+                },
+                "name": {
+                  "description": "Exact discovered tool name.",
+                  "minLength": 1,
+                  "type": "string",
+                },
+              },
+              "required": [
+                "name",
+                "arguments",
+              ],
+              "type": "object",
+            },
+          },
+          "type": "function",
+        },
+        {
+          "function": {
+            "description": "Read a file with L1: line numbers (default 2000 lines / 50 KiB).",
             "name": "read_file",
             "parameters": {
               "additionalProperties": false,
               "properties": {
-                "byte_limit": {
-                  "description": "Byte budget in byte mode; default 16384, maximum 32768.",
-                  "maximum": 32768,
-                  "minimum": 4,
-                  "type": "integer",
-                },
-                "byte_offset": {
-                  "description": "Zero-based UTF-8 byte offset; enables raw byte mode. Start at 0, then use nextOffset.",
-                  "maximum": 9007199254740991,
-                  "minimum": 0,
-                  "type": "integer",
-                },
                 "limit": {
-                  "description": "Number of lines to read. Defaults to 200, maximum 2000.",
+                  "default": 2000,
+                  "description": "Max lines (default 2000).",
                   "type": "number",
                 },
                 "offset": {
-                  "description": "Starting line number (1-based). Defaults to 1.",
+                  "description": "1-based start line (default 1).",
                   "type": "number",
                 },
                 "path": {
-                  "description": "File path (relative to workspace root)",
+                  "description": "Workspace-relative path.",
                   "minLength": 1,
-                  "type": "string",
-                },
-                "source_version": {
-                  "description": "Version returned by the first byte page; required for nonzero byte_offset. Changed files are rejected.",
-                  "pattern": "^[a-f0-9]{64}$",
                   "type": "string",
                 },
               },
@@ -686,99 +602,26 @@ exports[`provider wire parity frozen before adapter extraction > openai_chat / k
         },
         {
           "function": {
-            "description": "Apply a structured patch with add, update, move, or delete operations. Pass observed source_versions for updates, moves, and deletes to reject stale observations before writing. Add and move destinations must be absent. Hunks follow original source order. Use @@ <exact source line> as an anchor and *** End of File to require the final source suffix. Ambiguous matches fail. Multi-file writes are not atomic. Inspect committed, pending and unknown effects before retrying a partial patch.",
-            "name": "apply_patch",
-            "parameters": {
-              "additionalProperties": false,
-              "properties": {
-                "patch": {
-                  "description": "Patch text wrapped in '*** Begin Patch' and '*** End Patch'. Update hunks use '@@' or '@@ <exact source line>'; context lines start with a space, removals with '-', additions with '+'. Optional '*** End of File' ends the file's last hunk. Do not supply a unified diff or Markdown fence.",
-                  "minLength": 1,
-                  "type": "string",
-                },
-                "source_versions": {
-                  "description": "One entry per observed existing source. Use the sourceVersion from read_file line mode or code_navigation for each path. With this parameter, all existing patch sources require a version. Omit destinations and new files.",
-                  "items": {
-                    "additionalProperties": false,
-                    "properties": {
-                      "path": {
-                        "maxLength": 4096,
-                        "minLength": 1,
-                        "type": "string",
-                      },
-                      "source_version": {
-                        "pattern": "^[a-f0-9]{64}$",
-                        "type": "string",
-                      },
-                    },
-                    "required": [
-                      "path",
-                      "source_version",
-                    ],
-                    "type": "object",
-                  },
-                  "maxItems": 200,
-                  "minItems": 1,
-                  "type": "array",
-                },
-              },
-              "required": [
-                "patch",
-              ],
-              "type": "object",
-            },
-          },
-          "type": "function",
-        },
-        {
-          "function": {
-            "description": "Find permitted built-in and connected MCP tools by capability, name, description or schema fields. Returns matching tool schemas in the result; invoke a discovered tool through call_tool using its exact name and JSON arguments. Verify required arguments and refine weak matches. Discovery does not authorize execution.",
+            "description": "Discover deferred built-in and MCP tools by capability or name. Invoke discovered tools via call_tool.",
             "name": "tool_search",
             "parameters": {
               "additionalProperties": false,
               "properties": {
                 "limit": {
                   "default": 5,
-                  "description": "Maximum matching tools to describe (default 5, range 1 to 8).",
+                  "description": "Maximum tools to return (1..8, default 5).",
                   "maximum": 8,
                   "minimum": 1,
                   "type": "integer",
                 },
                 "query": {
-                  "description": "Intent or capability to search for, such as "issue tracker comments" or "browser screenshot".",
+                  "description": "Capability or tool keywords (e.g. "git commit", "code navigation").",
                   "minLength": 1,
                   "type": "string",
                 },
               },
               "required": [
                 "query",
-              ],
-              "type": "object",
-            },
-          },
-          "type": "function",
-        },
-        {
-          "function": {
-            "description": "Invoke a tool discovered by tool_search. Set name to its exact tool name and arguments_json to a JSON object encoded as a string, following the returned schema. The host validates the target, arguments and current permissions before execution. Do not call call_tool or tool_search through this tool.",
-            "name": "call_tool",
-            "parameters": {
-              "additionalProperties": false,
-              "properties": {
-                "arguments_json": {
-                  "description": "JSON-encoded object containing the target tool arguments, for example {"path":"src/main.ts"}.",
-                  "minLength": 1,
-                  "type": "string",
-                },
-                "name": {
-                  "description": "Exact discovered tool name.",
-                  "minLength": 1,
-                  "type": "string",
-                },
-              },
-              "required": [
-                "name",
-                "arguments_json",
               ],
               "type": "object",
             },
@@ -814,13 +657,13 @@ exports[`provider wire parity frozen before adapter extraction > openai_chat / k
 }
 `;
 
-exports[`provider wire parity frozen before adapter extraction > openai_chat / openai / gpt-5.6 / custom=false 1`] = `
+exports[`provider wire parity frozen before adapter extraction > openai_chat / openai / gpt-6.2-astra / custom=false 1`] = `
 {
   "reasoningEffort": "high",
   "reasoningEnabled": true,
   "request": {
     "body": {
-      "max_tokens": 4096,
+      "max_completion_tokens": 4096,
       "messages": [
         {
           "content": "fixture system",
@@ -831,9 +674,9 @@ exports[`provider wire parity frozen before adapter extraction > openai_chat / o
           "role": "user",
         },
       ],
-      "model": "gpt-5.6",
+      "model": "gpt-6.2-astra",
       "parallel_tool_calls": true,
-      "prompt_cache_key": "tf:gpt-5.6:vibe:7c3b7h:1l8eeit",
+      "prompt_cache_key": "tf:gpt-6.2-astra:7c3b7h:1loyg2v",
       "prompt_cache_options": {
         "ttl": "30m",
       },
@@ -846,47 +689,71 @@ exports[`provider wire parity frozen before adapter extraction > openai_chat / o
       "tools": [
         {
           "function": {
-            "description": "Read a bounded numbered line range, up to 200 lines by default. When line mode returns file.sourceVersion, pass it to edit_file or multi_edit as source_version. For giant lines or exact UTF-8 text use byte_offset=0. The byteRange.version is only for byte pagination. Numbered snippets can be pasted directly into edit_file or multi_edit.",
+            "description": "Apply multi-file "*** Begin Patch" / "*** End Patch" edits ("*** Add/Update/Delete File:", "*** Move to:", "@@" hunks).",
+            "name": "apply_patch",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "patch": {
+                  "description": "Patch text (" " context, "-" removal, "+" addition).",
+                  "minLength": 1,
+                  "type": "string",
+                },
+              },
+              "required": [
+                "patch",
+              ],
+              "type": "object",
+            },
+            "strict": true,
+          },
+          "type": "function",
+        },
+        {
+          "function": {
+            "description": "Invoke a deferred or MCP tool discovered via tool_search with its exact name and structured arguments object.",
+            "name": "call_tool",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "arguments": {
+                  "description": "Arguments object matching the discovered tool schema.",
+                  "type": "object",
+                },
+                "name": {
+                  "description": "Exact discovered tool name.",
+                  "minLength": 1,
+                  "type": "string",
+                },
+              },
+              "required": [
+                "name",
+                "arguments",
+              ],
+              "type": "object",
+            },
+            "strict": true,
+          },
+          "type": "function",
+        },
+        {
+          "function": {
+            "description": "Read a file with L1: line numbers (default 2000 lines / 50 KiB).",
             "name": "read_file",
             "parameters": {
               "additionalProperties": false,
               "properties": {
-                "byte_limit": {
-                  "anyOf": [
-                    {
-                      "maximum": 32768,
-                      "minimum": 4,
-                      "type": "integer",
-                    },
-                    {
-                      "type": "null",
-                    },
-                  ],
-                  "description": "Byte budget in byte mode; default 16384, maximum 32768.",
-                },
-                "byte_offset": {
-                  "anyOf": [
-                    {
-                      "maximum": 9007199254740991,
-                      "minimum": 0,
-                      "type": "integer",
-                    },
-                    {
-                      "type": "null",
-                    },
-                  ],
-                  "description": "Zero-based UTF-8 byte offset; enables raw byte mode. Start at 0, then use nextOffset.",
-                },
                 "limit": {
                   "anyOf": [
                     {
+                      "default": 2000,
                       "type": "number",
                     },
                     {
                       "type": "null",
                     },
                   ],
-                  "description": "Number of lines to read. Defaults to 200, maximum 2000.",
+                  "description": "Max lines (default 2000).",
                 },
                 "offset": {
                   "anyOf": [
@@ -897,33 +764,18 @@ exports[`provider wire parity frozen before adapter extraction > openai_chat / o
                       "type": "null",
                     },
                   ],
-                  "description": "Starting line number (1-based). Defaults to 1.",
+                  "description": "1-based start line (default 1).",
                 },
                 "path": {
-                  "description": "File path (relative to workspace root)",
+                  "description": "Workspace-relative path.",
                   "minLength": 1,
                   "type": "string",
-                },
-                "source_version": {
-                  "anyOf": [
-                    {
-                      "pattern": "^[a-f0-9]{64}$",
-                      "type": "string",
-                    },
-                    {
-                      "type": "null",
-                    },
-                  ],
-                  "description": "Version returned by the first byte page; required for nonzero byte_offset. Changed files are rejected.",
                 },
               },
               "required": [
                 "path",
                 "offset",
                 "limit",
-                "byte_offset",
-                "byte_limit",
-                "source_version",
               ],
               "type": "object",
             },
@@ -933,62 +785,7 @@ exports[`provider wire parity frozen before adapter extraction > openai_chat / o
         },
         {
           "function": {
-            "description": "Apply a structured patch with add, update, move, or delete operations. Pass observed source_versions for updates, moves, and deletes to reject stale observations before writing. Add and move destinations must be absent. Hunks follow original source order. Use @@ <exact source line> as an anchor and *** End of File to require the final source suffix. Ambiguous matches fail. Multi-file writes are not atomic. Inspect committed, pending and unknown effects before retrying a partial patch.",
-            "name": "apply_patch",
-            "parameters": {
-              "additionalProperties": false,
-              "properties": {
-                "patch": {
-                  "description": "Patch text wrapped in '*** Begin Patch' and '*** End Patch'. Update hunks use '@@' or '@@ <exact source line>'; context lines start with a space, removals with '-', additions with '+'. Optional '*** End of File' ends the file's last hunk. Do not supply a unified diff or Markdown fence.",
-                  "minLength": 1,
-                  "type": "string",
-                },
-                "source_versions": {
-                  "anyOf": [
-                    {
-                      "items": {
-                        "additionalProperties": false,
-                        "properties": {
-                          "path": {
-                            "maxLength": 4096,
-                            "minLength": 1,
-                            "type": "string",
-                          },
-                          "source_version": {
-                            "pattern": "^[a-f0-9]{64}$",
-                            "type": "string",
-                          },
-                        },
-                        "required": [
-                          "path",
-                          "source_version",
-                        ],
-                        "type": "object",
-                      },
-                      "maxItems": 200,
-                      "minItems": 1,
-                      "type": "array",
-                    },
-                    {
-                      "type": "null",
-                    },
-                  ],
-                  "description": "One entry per observed existing source. Use the sourceVersion from read_file line mode or code_navigation for each path. With this parameter, all existing patch sources require a version. Omit destinations and new files.",
-                },
-              },
-              "required": [
-                "patch",
-                "source_versions",
-              ],
-              "type": "object",
-            },
-            "strict": true,
-          },
-          "type": "function",
-        },
-        {
-          "function": {
-            "description": "Find permitted built-in and connected MCP tools by capability, name, description or schema fields. Returns matching tool schemas in the result; invoke a discovered tool through call_tool using its exact name and JSON arguments. Verify required arguments and refine weak matches. Discovery does not authorize execution.",
+            "description": "Discover deferred built-in and MCP tools by capability or name. Invoke discovered tools via call_tool.",
             "name": "tool_search",
             "parameters": {
               "additionalProperties": false,
@@ -1005,10 +802,10 @@ exports[`provider wire parity frozen before adapter extraction > openai_chat / o
                       "type": "null",
                     },
                   ],
-                  "description": "Maximum matching tools to describe (default 5, range 1 to 8).",
+                  "description": "Maximum tools to return (1..8, default 5).",
                 },
                 "query": {
-                  "description": "Intent or capability to search for, such as "issue tracker comments" or "browser screenshot".",
+                  "description": "Capability or tool keywords (e.g. "git commit", "code navigation").",
                   "minLength": 1,
                   "type": "string",
                 },
@@ -1016,34 +813,6 @@ exports[`provider wire parity frozen before adapter extraction > openai_chat / o
               "required": [
                 "query",
                 "limit",
-              ],
-              "type": "object",
-            },
-            "strict": true,
-          },
-          "type": "function",
-        },
-        {
-          "function": {
-            "description": "Invoke a tool discovered by tool_search. Set name to its exact tool name and arguments_json to a JSON object encoded as a string, following the returned schema. The host validates the target, arguments and current permissions before execution. Do not call call_tool or tool_search through this tool.",
-            "name": "call_tool",
-            "parameters": {
-              "additionalProperties": false,
-              "properties": {
-                "arguments_json": {
-                  "description": "JSON-encoded object containing the target tool arguments, for example {"path":"src/main.ts"}.",
-                  "minLength": 1,
-                  "type": "string",
-                },
-                "name": {
-                  "description": "Exact discovered tool name.",
-                  "minLength": 1,
-                  "type": "string",
-                },
-              },
-              "required": [
-                "name",
-                "arguments_json",
               ],
               "type": "object",
             },
@@ -1124,39 +893,70 @@ exports[`provider wire parity frozen before adapter extraction > openai_chat / o
       "tools": [
         {
           "function": {
-            "description": "Read a bounded numbered line range, up to 200 lines by default. When line mode returns file.sourceVersion, pass it to edit_file or multi_edit as source_version. For giant lines or exact UTF-8 text use byte_offset=0. The byteRange.version is only for byte pagination. Numbered snippets can be pasted directly into edit_file or multi_edit.",
+            "description": "Apply multi-file "*** Begin Patch" / "*** End Patch" edits ("*** Add/Update/Delete File:", "*** Move to:", "@@" hunks).",
+            "name": "apply_patch",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "patch": {
+                  "description": "Patch text (" " context, "-" removal, "+" addition).",
+                  "minLength": 1,
+                  "type": "string",
+                },
+              },
+              "required": [
+                "patch",
+              ],
+              "type": "object",
+            },
+          },
+          "type": "function",
+        },
+        {
+          "function": {
+            "description": "Invoke a deferred or MCP tool discovered via tool_search with its exact name and structured arguments object.",
+            "name": "call_tool",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "arguments": {
+                  "description": "Arguments object matching the discovered tool schema.",
+                  "type": "object",
+                },
+                "name": {
+                  "description": "Exact discovered tool name.",
+                  "minLength": 1,
+                  "type": "string",
+                },
+              },
+              "required": [
+                "name",
+                "arguments",
+              ],
+              "type": "object",
+            },
+          },
+          "type": "function",
+        },
+        {
+          "function": {
+            "description": "Read a file with L1: line numbers (default 2000 lines / 50 KiB).",
             "name": "read_file",
             "parameters": {
               "additionalProperties": false,
               "properties": {
-                "byte_limit": {
-                  "description": "Byte budget in byte mode; default 16384, maximum 32768.",
-                  "maximum": 32768,
-                  "minimum": 4,
-                  "type": "integer",
-                },
-                "byte_offset": {
-                  "description": "Zero-based UTF-8 byte offset; enables raw byte mode. Start at 0, then use nextOffset.",
-                  "maximum": 9007199254740991,
-                  "minimum": 0,
-                  "type": "integer",
-                },
                 "limit": {
-                  "description": "Number of lines to read. Defaults to 200, maximum 2000.",
+                  "default": 2000,
+                  "description": "Max lines (default 2000).",
                   "type": "number",
                 },
                 "offset": {
-                  "description": "Starting line number (1-based). Defaults to 1.",
+                  "description": "1-based start line (default 1).",
                   "type": "number",
                 },
                 "path": {
-                  "description": "File path (relative to workspace root)",
+                  "description": "Workspace-relative path.",
                   "minLength": 1,
-                  "type": "string",
-                },
-                "source_version": {
-                  "description": "Version returned by the first byte page; required for nonzero byte_offset. Changed files are rejected.",
-                  "pattern": "^[a-f0-9]{64}$",
                   "type": "string",
                 },
               },
@@ -1170,99 +970,26 @@ exports[`provider wire parity frozen before adapter extraction > openai_chat / o
         },
         {
           "function": {
-            "description": "Apply a structured patch with add, update, move, or delete operations. Pass observed source_versions for updates, moves, and deletes to reject stale observations before writing. Add and move destinations must be absent. Hunks follow original source order. Use @@ <exact source line> as an anchor and *** End of File to require the final source suffix. Ambiguous matches fail. Multi-file writes are not atomic. Inspect committed, pending and unknown effects before retrying a partial patch.",
-            "name": "apply_patch",
-            "parameters": {
-              "additionalProperties": false,
-              "properties": {
-                "patch": {
-                  "description": "Patch text wrapped in '*** Begin Patch' and '*** End Patch'. Update hunks use '@@' or '@@ <exact source line>'; context lines start with a space, removals with '-', additions with '+'. Optional '*** End of File' ends the file's last hunk. Do not supply a unified diff or Markdown fence.",
-                  "minLength": 1,
-                  "type": "string",
-                },
-                "source_versions": {
-                  "description": "One entry per observed existing source. Use the sourceVersion from read_file line mode or code_navigation for each path. With this parameter, all existing patch sources require a version. Omit destinations and new files.",
-                  "items": {
-                    "additionalProperties": false,
-                    "properties": {
-                      "path": {
-                        "maxLength": 4096,
-                        "minLength": 1,
-                        "type": "string",
-                      },
-                      "source_version": {
-                        "pattern": "^[a-f0-9]{64}$",
-                        "type": "string",
-                      },
-                    },
-                    "required": [
-                      "path",
-                      "source_version",
-                    ],
-                    "type": "object",
-                  },
-                  "maxItems": 200,
-                  "minItems": 1,
-                  "type": "array",
-                },
-              },
-              "required": [
-                "patch",
-              ],
-              "type": "object",
-            },
-          },
-          "type": "function",
-        },
-        {
-          "function": {
-            "description": "Find permitted built-in and connected MCP tools by capability, name, description or schema fields. Returns matching tool schemas in the result; invoke a discovered tool through call_tool using its exact name and JSON arguments. Verify required arguments and refine weak matches. Discovery does not authorize execution.",
+            "description": "Discover deferred built-in and MCP tools by capability or name. Invoke discovered tools via call_tool.",
             "name": "tool_search",
             "parameters": {
               "additionalProperties": false,
               "properties": {
                 "limit": {
                   "default": 5,
-                  "description": "Maximum matching tools to describe (default 5, range 1 to 8).",
+                  "description": "Maximum tools to return (1..8, default 5).",
                   "maximum": 8,
                   "minimum": 1,
                   "type": "integer",
                 },
                 "query": {
-                  "description": "Intent or capability to search for, such as "issue tracker comments" or "browser screenshot".",
+                  "description": "Capability or tool keywords (e.g. "git commit", "code navigation").",
                   "minLength": 1,
                   "type": "string",
                 },
               },
               "required": [
                 "query",
-              ],
-              "type": "object",
-            },
-          },
-          "type": "function",
-        },
-        {
-          "function": {
-            "description": "Invoke a tool discovered by tool_search. Set name to its exact tool name and arguments_json to a JSON object encoded as a string, following the returned schema. The host validates the target, arguments and current permissions before execution. Do not call call_tool or tool_search through this tool.",
-            "name": "call_tool",
-            "parameters": {
-              "additionalProperties": false,
-              "properties": {
-                "arguments_json": {
-                  "description": "JSON-encoded object containing the target tool arguments, for example {"path":"src/main.ts"}.",
-                  "minLength": 1,
-                  "type": "string",
-                },
-                "name": {
-                  "description": "Exact discovered tool name.",
-                  "minLength": 1,
-                  "type": "string",
-                },
-              },
-              "required": [
-                "name",
-                "arguments_json",
               ],
               "type": "object",
             },
@@ -1300,12 +1027,15 @@ exports[`provider wire parity frozen before adapter extraction > openai_chat / o
 }
 `;
 
-exports[`provider wire parity frozen before adapter extraction > openai_responses / openai / gpt-5.6 / custom=false 1`] = `
+exports[`provider wire parity frozen before adapter extraction > openai_responses / openai / gpt-6.2-astra / custom=false 1`] = `
 {
   "reasoningEffort": "high",
   "reasoningEnabled": true,
   "request": {
     "body": {
+      "include": [
+        "reasoning.encrypted_content",
+      ],
       "input": [
         {
           "content": "fixture input",
@@ -1314,9 +1044,9 @@ exports[`provider wire parity frozen before adapter extraction > openai_response
       ],
       "instructions": "fixture system",
       "max_output_tokens": 4096,
-      "model": "gpt-5.6",
+      "model": "gpt-6.2-astra",
       "parallel_tool_calls": true,
-      "prompt_cache_key": "tf:gpt-5.6:vibe:7c3b7h:18c6o51",
+      "prompt_cache_key": "tf:gpt-6.2-astra:7c3b7h:18rhv9z",
       "prompt_cache_options": {
         "ttl": "30m",
       },
@@ -1332,47 +1062,67 @@ exports[`provider wire parity frozen before adapter extraction > openai_response
       "tool_choice": "auto",
       "tools": [
         {
-          "description": "Read a bounded numbered line range, up to 200 lines by default. When line mode returns file.sourceVersion, pass it to edit_file or multi_edit as source_version. For giant lines or exact UTF-8 text use byte_offset=0. The byteRange.version is only for byte pagination. Numbered snippets can be pasted directly into edit_file or multi_edit.",
+          "description": "Apply multi-file "*** Begin Patch" / "*** End Patch" edits ("*** Add/Update/Delete File:", "*** Move to:", "@@" hunks).",
+          "name": "apply_patch",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "patch": {
+                "description": "Patch text (" " context, "-" removal, "+" addition).",
+                "minLength": 1,
+                "type": "string",
+              },
+            },
+            "required": [
+              "patch",
+            ],
+            "type": "object",
+          },
+          "strict": true,
+          "type": "function",
+        },
+        {
+          "description": "Invoke a deferred or MCP tool discovered via tool_search with its exact name and structured arguments object.",
+          "name": "call_tool",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "arguments": {
+                "description": "Arguments object matching the discovered tool schema.",
+                "type": "object",
+              },
+              "name": {
+                "description": "Exact discovered tool name.",
+                "minLength": 1,
+                "type": "string",
+              },
+            },
+            "required": [
+              "name",
+              "arguments",
+            ],
+            "type": "object",
+          },
+          "strict": true,
+          "type": "function",
+        },
+        {
+          "description": "Read a file with L1: line numbers (default 2000 lines / 50 KiB).",
           "name": "read_file",
           "parameters": {
             "additionalProperties": false,
             "properties": {
-              "byte_limit": {
-                "anyOf": [
-                  {
-                    "maximum": 32768,
-                    "minimum": 4,
-                    "type": "integer",
-                  },
-                  {
-                    "type": "null",
-                  },
-                ],
-                "description": "Byte budget in byte mode; default 16384, maximum 32768.",
-              },
-              "byte_offset": {
-                "anyOf": [
-                  {
-                    "maximum": 9007199254740991,
-                    "minimum": 0,
-                    "type": "integer",
-                  },
-                  {
-                    "type": "null",
-                  },
-                ],
-                "description": "Zero-based UTF-8 byte offset; enables raw byte mode. Start at 0, then use nextOffset.",
-              },
               "limit": {
                 "anyOf": [
                   {
+                    "default": 2000,
                     "type": "number",
                   },
                   {
                     "type": "null",
                   },
                 ],
-                "description": "Number of lines to read. Defaults to 200, maximum 2000.",
+                "description": "Max lines (default 2000).",
               },
               "offset": {
                 "anyOf": [
@@ -1383,33 +1133,18 @@ exports[`provider wire parity frozen before adapter extraction > openai_response
                     "type": "null",
                   },
                 ],
-                "description": "Starting line number (1-based). Defaults to 1.",
+                "description": "1-based start line (default 1).",
               },
               "path": {
-                "description": "File path (relative to workspace root)",
+                "description": "Workspace-relative path.",
                 "minLength": 1,
                 "type": "string",
-              },
-              "source_version": {
-                "anyOf": [
-                  {
-                    "pattern": "^[a-f0-9]{64}$",
-                    "type": "string",
-                  },
-                  {
-                    "type": "null",
-                  },
-                ],
-                "description": "Version returned by the first byte page; required for nonzero byte_offset. Changed files are rejected.",
               },
             },
             "required": [
               "path",
               "offset",
               "limit",
-              "byte_offset",
-              "byte_limit",
-              "source_version",
             ],
             "type": "object",
           },
@@ -1417,60 +1152,7 @@ exports[`provider wire parity frozen before adapter extraction > openai_response
           "type": "function",
         },
         {
-          "description": "Apply a structured patch with add, update, move, or delete operations. Pass observed source_versions for updates, moves, and deletes to reject stale observations before writing. Add and move destinations must be absent. Hunks follow original source order. Use @@ <exact source line> as an anchor and *** End of File to require the final source suffix. Ambiguous matches fail. Multi-file writes are not atomic. Inspect committed, pending and unknown effects before retrying a partial patch.",
-          "name": "apply_patch",
-          "parameters": {
-            "additionalProperties": false,
-            "properties": {
-              "patch": {
-                "description": "Patch text wrapped in '*** Begin Patch' and '*** End Patch'. Update hunks use '@@' or '@@ <exact source line>'; context lines start with a space, removals with '-', additions with '+'. Optional '*** End of File' ends the file's last hunk. Do not supply a unified diff or Markdown fence.",
-                "minLength": 1,
-                "type": "string",
-              },
-              "source_versions": {
-                "anyOf": [
-                  {
-                    "items": {
-                      "additionalProperties": false,
-                      "properties": {
-                        "path": {
-                          "maxLength": 4096,
-                          "minLength": 1,
-                          "type": "string",
-                        },
-                        "source_version": {
-                          "pattern": "^[a-f0-9]{64}$",
-                          "type": "string",
-                        },
-                      },
-                      "required": [
-                        "path",
-                        "source_version",
-                      ],
-                      "type": "object",
-                    },
-                    "maxItems": 200,
-                    "minItems": 1,
-                    "type": "array",
-                  },
-                  {
-                    "type": "null",
-                  },
-                ],
-                "description": "One entry per observed existing source. Use the sourceVersion from read_file line mode or code_navigation for each path. With this parameter, all existing patch sources require a version. Omit destinations and new files.",
-              },
-            },
-            "required": [
-              "patch",
-              "source_versions",
-            ],
-            "type": "object",
-          },
-          "strict": true,
-          "type": "function",
-        },
-        {
-          "description": "Find permitted built-in and connected MCP tools by capability, name, description or schema fields. Returns matching tool schemas in the result; invoke a discovered tool through call_tool using its exact name and JSON arguments. Verify required arguments and refine weak matches. Discovery does not authorize execution.",
+          "description": "Discover deferred built-in and MCP tools by capability or name. Invoke discovered tools via call_tool.",
           "name": "tool_search",
           "parameters": {
             "additionalProperties": false,
@@ -1487,10 +1169,10 @@ exports[`provider wire parity frozen before adapter extraction > openai_response
                     "type": "null",
                   },
                 ],
-                "description": "Maximum matching tools to describe (default 5, range 1 to 8).",
+                "description": "Maximum tools to return (1..8, default 5).",
               },
               "query": {
-                "description": "Intent or capability to search for, such as "issue tracker comments" or "browser screenshot".",
+                "description": "Capability or tool keywords (e.g. "git commit", "code navigation").",
                 "minLength": 1,
                 "type": "string",
               },
@@ -1498,32 +1180,6 @@ exports[`provider wire parity frozen before adapter extraction > openai_response
             "required": [
               "query",
               "limit",
-            ],
-            "type": "object",
-          },
-          "strict": true,
-          "type": "function",
-        },
-        {
-          "description": "Invoke a tool discovered by tool_search. Set name to its exact tool name and arguments_json to a JSON object encoded as a string, following the returned schema. The host validates the target, arguments and current permissions before execution. Do not call call_tool or tool_search through this tool.",
-          "name": "call_tool",
-          "parameters": {
-            "additionalProperties": false,
-            "properties": {
-              "arguments_json": {
-                "description": "JSON-encoded object containing the target tool arguments, for example {"path":"src/main.ts"}.",
-                "minLength": 1,
-                "type": "string",
-              },
-              "name": {
-                "description": "Exact discovered tool name.",
-                "minLength": 1,
-                "type": "string",
-              },
-            },
-            "required": [
-              "name",
-              "arguments_json",
             ],
             "type": "object",
           },
@@ -1559,12 +1215,15 @@ exports[`provider wire parity frozen before adapter extraction > openai_response
 }
 `;
 
-exports[`provider wire parity frozen before adapter extraction > openai_responses / openai / gpt-5.6 / custom=true 1`] = `
+exports[`provider wire parity frozen before adapter extraction > openai_responses / openai / gpt-6.2-astra / custom=true 1`] = `
 {
   "reasoningEffort": "high",
   "reasoningEnabled": true,
   "request": {
     "body": {
+      "include": [
+        "reasoning.encrypted_content",
+      ],
       "input": [
         {
           "content": "fixture input",
@@ -1573,9 +1232,9 @@ exports[`provider wire parity frozen before adapter extraction > openai_response
       ],
       "instructions": "fixture system",
       "max_output_tokens": 4096,
-      "model": "gpt-5.6",
+      "model": "gpt-6.2-astra",
       "parallel_tool_calls": false,
-      "prompt_cache_key": "tf:gpt-5.6:vibe:7c3b7h:1hjv8ev",
+      "prompt_cache_key": "tf:gpt-6.2-astra:7c3b7h:1ea9y9u",
       "prompt_cache_options": {
         "ttl": "30m",
       },
@@ -1591,47 +1250,56 @@ exports[`provider wire parity frozen before adapter extraction > openai_response
       "tool_choice": "auto",
       "tools": [
         {
-          "description": "Read a bounded numbered line range, up to 200 lines by default. When line mode returns file.sourceVersion, pass it to edit_file or multi_edit as source_version. For giant lines or exact UTF-8 text use byte_offset=0. The byteRange.version is only for byte pagination. Numbered snippets can be pasted directly into edit_file or multi_edit.",
+          "description": "Apply multi-file "*** Begin Patch" / "*** End Patch" edits ("*** Add/Update/Delete File:", "*** Move to:", "@@" hunks).
+Pass the literal patch text. Do not wrap it in JSON or a code fence.",
+          "format": {
+            "type": "text",
+          },
+          "name": "apply_patch",
+          "type": "custom",
+        },
+        {
+          "description": "Invoke a deferred or MCP tool discovered via tool_search with its exact name and structured arguments object.",
+          "name": "call_tool",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "arguments": {
+                "description": "Arguments object matching the discovered tool schema.",
+                "type": "object",
+              },
+              "name": {
+                "description": "Exact discovered tool name.",
+                "minLength": 1,
+                "type": "string",
+              },
+            },
+            "required": [
+              "name",
+              "arguments",
+            ],
+            "type": "object",
+          },
+          "strict": true,
+          "type": "function",
+        },
+        {
+          "description": "Read a file with L1: line numbers (default 2000 lines / 50 KiB).",
           "name": "read_file",
           "parameters": {
             "additionalProperties": false,
             "properties": {
-              "byte_limit": {
-                "anyOf": [
-                  {
-                    "maximum": 32768,
-                    "minimum": 4,
-                    "type": "integer",
-                  },
-                  {
-                    "type": "null",
-                  },
-                ],
-                "description": "Byte budget in byte mode; default 16384, maximum 32768.",
-              },
-              "byte_offset": {
-                "anyOf": [
-                  {
-                    "maximum": 9007199254740991,
-                    "minimum": 0,
-                    "type": "integer",
-                  },
-                  {
-                    "type": "null",
-                  },
-                ],
-                "description": "Zero-based UTF-8 byte offset; enables raw byte mode. Start at 0, then use nextOffset.",
-              },
               "limit": {
                 "anyOf": [
                   {
+                    "default": 2000,
                     "type": "number",
                   },
                   {
                     "type": "null",
                   },
                 ],
-                "description": "Number of lines to read. Defaults to 200, maximum 2000.",
+                "description": "Max lines (default 2000).",
               },
               "offset": {
                 "anyOf": [
@@ -1642,33 +1310,18 @@ exports[`provider wire parity frozen before adapter extraction > openai_response
                     "type": "null",
                   },
                 ],
-                "description": "Starting line number (1-based). Defaults to 1.",
+                "description": "1-based start line (default 1).",
               },
               "path": {
-                "description": "File path (relative to workspace root)",
+                "description": "Workspace-relative path.",
                 "minLength": 1,
                 "type": "string",
-              },
-              "source_version": {
-                "anyOf": [
-                  {
-                    "pattern": "^[a-f0-9]{64}$",
-                    "type": "string",
-                  },
-                  {
-                    "type": "null",
-                  },
-                ],
-                "description": "Version returned by the first byte page; required for nonzero byte_offset. Changed files are rejected.",
               },
             },
             "required": [
               "path",
               "offset",
               "limit",
-              "byte_offset",
-              "byte_limit",
-              "source_version",
             ],
             "type": "object",
           },
@@ -1676,16 +1329,7 @@ exports[`provider wire parity frozen before adapter extraction > openai_response
           "type": "function",
         },
         {
-          "description": "Apply a structured patch with add, update, move, or delete operations. Pass observed source_versions for updates, moves, and deletes to reject stale observations before writing. Add and move destinations must be absent. Hunks follow original source order. Use @@ <exact source line> as an anchor and *** End of File to require the final source suffix. Ambiguous matches fail. Multi-file writes are not atomic. Inspect committed, pending and unknown effects before retrying a partial patch.
-Pass the literal patch text. Do not wrap it in JSON or a code fence.",
-          "format": {
-            "type": "text",
-          },
-          "name": "apply_patch",
-          "type": "custom",
-        },
-        {
-          "description": "Find permitted built-in and connected MCP tools by capability, name, description or schema fields. Returns matching tool schemas in the result; invoke a discovered tool through call_tool using its exact name and JSON arguments. Verify required arguments and refine weak matches. Discovery does not authorize execution.",
+          "description": "Discover deferred built-in and MCP tools by capability or name. Invoke discovered tools via call_tool.",
           "name": "tool_search",
           "parameters": {
             "additionalProperties": false,
@@ -1702,10 +1346,10 @@ Pass the literal patch text. Do not wrap it in JSON or a code fence.",
                     "type": "null",
                   },
                 ],
-                "description": "Maximum matching tools to describe (default 5, range 1 to 8).",
+                "description": "Maximum tools to return (1..8, default 5).",
               },
               "query": {
-                "description": "Intent or capability to search for, such as "issue tracker comments" or "browser screenshot".",
+                "description": "Capability or tool keywords (e.g. "git commit", "code navigation").",
                 "minLength": 1,
                 "type": "string",
               },
@@ -1713,32 +1357,6 @@ Pass the literal patch text. Do not wrap it in JSON or a code fence.",
             "required": [
               "query",
               "limit",
-            ],
-            "type": "object",
-          },
-          "strict": true,
-          "type": "function",
-        },
-        {
-          "description": "Invoke a tool discovered by tool_search. Set name to its exact tool name and arguments_json to a JSON object encoded as a string, following the returned schema. The host validates the target, arguments and current permissions before execution. Do not call call_tool or tool_search through this tool.",
-          "name": "call_tool",
-          "parameters": {
-            "additionalProperties": false,
-            "properties": {
-              "arguments_json": {
-                "description": "JSON-encoded object containing the target tool arguments, for example {"path":"src/main.ts"}.",
-                "minLength": 1,
-                "type": "string",
-              },
-              "name": {
-                "description": "Exact discovered tool name.",
-                "minLength": 1,
-                "type": "string",
-              },
-            },
-            "required": [
-              "name",
-              "arguments_json",
             ],
             "type": "object",
           },

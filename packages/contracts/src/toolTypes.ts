@@ -1,4 +1,25 @@
-import type { AgentTool, AgentMode } from './agentTypes'
+import type { AgentTool, AgentMode, ToolOutputSource } from './agentTypes'
+
+export * from './execPolicyTypes'
+
+export interface ToolOutputSourceRef extends ToolOutputSource {
+  spillPath?: string
+  truncated?: boolean
+}
+
+declare module './agentTypes' {
+  interface ToolOutputSource {
+    spillPath?: string
+    truncated?: boolean
+  }
+}
+
+declare module './toolAccess' {
+  interface ToolPermissionContext {
+    workspaceTrusted?: boolean
+    userExecPolicyPath?: string
+  }
+}
 
 export interface EnhancedToolDef extends AgentTool {
   maxResultSizeChars?: number
@@ -26,4 +47,7 @@ export interface PermissionCheckResult {
   rule?: PermissionRule
   reason?: string
   decisionId?: string
+  requiresUnsandboxed?: boolean
+  bypassImmune?: boolean
+  protectedTarget?: string
 }

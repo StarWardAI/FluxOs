@@ -1,14 +1,16 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { EventEmitter } from 'node:events'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { createServer } from 'node:http'
 import { PassThrough } from 'node:stream'
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { CommandOutput, Result } from '@fluxos/contracts/toolExecutor'
 import { commandProcessOutcome } from '@fluxos/contracts/toolResultData'
-import { NodeToolExecutor } from './nodeToolExecutor'
+import { NodeToolExecutor, ShellSnapshotManager } from './nodeToolExecutor'
+import { validateToolArgs } from './toolRegistry'
+import { resolveNodePtyProvider } from './ptyAdapter'
 import { listOwnedBackgroundCommands } from './backgroundCommandOwnership'
 import { RuntimeTaskManager } from './runtimeTaskManager'
 import { WebResearchService } from './webResearchService'
@@ -207,15 +209,26 @@ describe('NodeToolExecutor file and process lifecycle', () => {
     expect(approved.data?.stdout.trim()).toBe('hello')
   }), shellTestTimeout)
 
-  it('does not let an approval decision expand the capability profile', async () => withWorkspace(async ({ workspace }) => {
-    const executor = new NodeToolExecutor(workspace)
+  it('fails closed when OS sandboxing is disabled in workspace-write mode and enforces OS sandboxing when enabled', async () => withWorkspace(async ({ workspace }) => {
+    const unsandboxedBlocked = new NodeToolExecutor(workspace, {
+      capabilityProfile: 'workspace-write',
+      sandbox: { enabled: false, failIfUnavailable: true },
+    })
 
-    const result = await executor.runCommand('echo hello', workspace, {}, 5000, true)
+    const result = await unsandboxedBlocked.runCommand('echo hello', workspace, {}, 5000, true)
 
     expect(result.success).toBe(false)
     expect(result.error).toContain('workspace-write')
-    expect(executor.getRuntimeTaskManager().listTasks()).toEqual([])
-  }))
+    expect(unsandboxedBlocked.getRuntimeTaskManager().listTasks()).toEqual([])
+
+    const sandboxExecutor = new NodeToolExecutor(workspace, { capabilityProfile: 'workspace-write' })
+    if (sandboxExecutor.getSandboxStatus().available) {
+      const sandboxed = await sandboxExecutor.runCommand('echo sandbox-hello', workspace, {}, shellTimeout, true)
+      expect(sandboxed.success).toBe(true)
+      expect(sandboxed.data?.stdout.trim()).toBe('sandbox-hello')
+      expect(sandboxed.data?.sandbox?.sandboxed).toBe(true)
+    }
+  }), shellTestTimeout)
 
   it('blocks writes before touching disk in read-only mode', async () => withWorkspace(async ({ workspace }) => {
     const executor = new NodeToolExecutor(workspace, { capabilityProfile: 'read-only' })
@@ -448,7 +461,7 @@ describe('NodeToolExecutor file and process lifecycle', () => {
   }))
 
   it('does not report a completed command as timed out after event-loop contention', async () => withWorkspace(async ({ workspace }) => {
-    const executor = new NodeToolExecutor(workspace)
+    const executor = new NodeToolExecutor(workspace, { capabilityProfile: 'danger-full-access' })
     const readyPath = join(workspace, 'child-ready')
     const command = `require('node:fs').writeFileSync(${JSON.stringify(readyPath)}, 'ready'); process.stdout.write('done')`
     const pending = executor.runProcess(process.execPath, ['-e', command], workspace, undefined, 25)
@@ -1302,4 +1315,541 @@ describe('NodeToolExecutor webSearch', () => {
     expect(envRes.success, envRes.error).toBe(true)
     expect(JSON.parse(envRes.data!.stdout)).toEqual({ electron: null, safe: 'kept' })
   }))
+})
+
+describe('NodeToolExecutor SPEC-03 & SPEC-04 capabilities', () => {
+  it('computes SHA-256 sourceVersion in readFileRange for files larger than 256 KiB (up to 16 MiB)', async () => withWorkspace(async ({ workspace }) => {
+    const largeSource = join(workspace, 'big-module.ts')
+    const lines = Array.from({ length: 12_000 }, (_, i) => `export const symbol_${i} = "${'x'.repeat(40)}_${i}";`)
+    const fullText = `${lines.join('\n')}\n`
+    expect(Buffer.byteLength(fullText, 'utf8')).toBeGreaterThan(512 * 1024)
+    writeFileSync(largeSource, fullText, 'utf-8')
+
+    const executor = new NodeToolExecutor(workspace)
+    const range = await executor.readFileRange(largeSource, 0, 15)
+    expect(range.success).toBe(true)
+    expect(range.data?.sourceVersion).toBe(hashText(fullText))
+    expect(range.data?.startLine).toBe(1)
+    expect(range.data?.endLine).toBe(15)
+  }))
+
+  it('retains 512 KiB head + 512 KiB tail with omitted byte marker when foreground output exceeds 1 MiB', async () => withWorkspace(async ({ workspace }) => {
+    const executor = new NodeToolExecutor(workspace)
+    const script = [
+      'const head = "HEAD_SENTINEL:" + "H".repeat(64 * 1024 - 14);',
+      'const mid = "M".repeat(64 * 1024);',
+      'const tail = "T".repeat(64 * 1024 - 14) + ":TAIL_SENTINEL";',
+      'process.stdout.write(head);',
+      'for (let i = 0; i < 46; i++) process.stdout.write(mid);',
+      'process.stdout.write(tail);',
+    ].join(' ')
+    const res = await executor.runProcess(process.execPath, ['-e', script], workspace, undefined, 15_000)
+    expect(res.success).toBe(true)
+    expect(res.data?.truncated).toBe(true)
+    expect(res.data?.outputBytes).toBe(3 * 1024 * 1024)
+    expect(res.data?.stdout.startsWith('HEAD_SENTINEL:')).toBe(true)
+    expect(res.data?.stdout.endsWith(':TAIL_SENTINEL')).toBe(true)
+    expect(res.data?.stdout).toContain('\n... [2097152 bytes omitted] ...\n')
+  }), 15_000)
+
+  it.skipIf(process.platform === 'win32')('persists POSIX runCommand CWD across calls, preserves non-zero exit codes, and clamps out-of-workspace escapes', async () => withWorkspace(async ({ workspace }) => {
+    const nested = join(workspace, 'packages', 'subpkg')
+    mkdirSync(nested, { recursive: true })
+
+    // Test unsandboxed (temp marker) and sandboxed (<scratchDir>/.flux_cwd) when available
+    const profiles: Array<'danger-full-access' | 'workspace-write'> = ['danger-full-access']
+    const probeExecutor = new NodeToolExecutor(workspace, { capabilityProfile: 'workspace-write' })
+    if (probeExecutor.getSandboxStatus().available) {
+      profiles.push('workspace-write')
+    }
+
+    for (const profile of profiles) {
+      mkdirSync(nested, { recursive: true })
+      const executor = new NodeToolExecutor(workspace, {
+        capabilityProfile: profile,
+        ownerSessionId: `session-${profile}`,
+      })
+
+      // 1. `cd packages/subpkg && false` preserves exitCode 1, clean stdout, and updates tracked CWD
+      const step1 = await executor.runCommand('cd packages/subpkg && false', workspace, {}, shellTimeout, true)
+      expect(step1.success).toBe(true)
+      expect(step1.data?.exitCode).toBe(1)
+      expect(step1.data?.stdout).toBe('')
+      expect((step1.data as CommandOutput & { cwd?: string })?.cwd).toBe(nested)
+
+      // 2. Subsequent `pwd` inherits `packages/subpkg`
+      const step2 = await executor.runCommand('pwd -P', workspace, {}, shellTimeout, true)
+      expect(step2.success).toBe(true)
+      expect(step2.data?.exitCode).toBe(0)
+      expect(step2.data?.stdout.trim()).toBe(nested)
+
+      // 3. Attempting `cd /etc` clamps back to `workspace`
+      const step3 = await executor.runCommand('cd /etc', workspace, {}, shellTimeout, true)
+      expect(step3.success).toBe(true)
+      const step4 = await executor.runCommand('pwd -P', workspace, {}, shellTimeout, true)
+      expect(step4.data?.stdout.trim()).toBe(workspace)
+
+      // 4. Deleting tracked directory auto-resets next command back to `workspace`
+      await executor.runCommand('cd packages/subpkg', workspace, {}, shellTimeout, true)
+      expect(executor.getTrackedShellCwd()).toBe(nested)
+      rmSync(nested, { recursive: true, force: true })
+      const step5 = await executor.runCommand('pwd -P', workspace, {}, shellTimeout, true)
+      expect(step5.success).toBe(true)
+      expect(step5.data?.stdout.trim()).toBe(workspace)
+    }
+  }), shellTestTimeout * 2)
+
+  it('gracefully falls back to pipe mode when ptyProvider is null and binds real node-pty TIOCSWINSZ when present', async () => withWorkspace(async ({ workspace }) => {
+    // 1. Explicit pipe fallback (`ptyProvider: null`)
+    const pipeExecutor = new NodeToolExecutor(workspace, {
+      capabilityProfile: 'danger-full-access',
+      ptyProvider: null,
+    })
+    const shell = process.platform === 'win32' ? 'cmd.exe' : '/bin/sh'
+    const pipeCreated = await pipeExecutor.ptyCreate({ cwd: workspace, shell, cols: 90, rows: 25 })
+    expect(pipeCreated.success).toBe(true)
+    const pipeSessionId = pipeCreated.data!.sessionId
+    expect((pipeCreated.data!.session as unknown as { tty?: boolean }).tty).toBe(false)
+    const pipeResized = await pipeExecutor.ptyResize(pipeSessionId, 120, 40)
+    expect(pipeResized).toEqual({ success: true, data: { cols: 120, rows: 40, tty: false } })
+    await pipeExecutor.ptyKill(pipeSessionId)
+
+    // 2. Real node-pty verification when node-pty is discoverable on host
+    const siblingFluxAgent = resolve(process.cwd(), '../FluxAgent')
+    const realPtyProvider = resolveNodePtyProvider([siblingFluxAgent])
+    if (!realPtyProvider || process.platform === 'win32') return
+
+    const ptyExecutor = new NodeToolExecutor(workspace, {
+      capabilityProfile: 'danger-full-access',
+      ptySearchPaths: [siblingFluxAgent],
+    })
+    const created = await ptyExecutor.ptyCreate({ cwd: workspace, shell: '/bin/sh', cols: 100, rows: 30 })
+    expect(created.success).toBe(true)
+    const sessionId = created.data!.sessionId
+    expect((created.data!.session as unknown as { tty?: boolean }).tty).toBe(true)
+
+    try {
+      await ptyExecutor.ptyWrite(
+        sessionId,
+        'python3 -c "import sys, os; s = os.get_terminal_size(); print(\'TTY_INIT\', sys.stdout.isatty(), s.columns, s.lines)"\n',
+      )
+      await vi.waitFor(async () => {
+        const buf = await ptyExecutor.ptyGetBuffer(sessionId)
+        expect(buf.data).toContain('TTY_INIT True 100 30')
+      }, { timeout: 5_000, interval: 40 })
+
+      const resizeRes = await ptyExecutor.ptyResize(sessionId, 132, 44)
+      expect(resizeRes).toEqual({ success: true, data: { cols: 132, rows: 44, tty: true } })
+
+      await ptyExecutor.ptyWrite(
+        sessionId,
+        'python3 -c "import os; s = os.get_terminal_size(); print(\'TTY_RESIZED\', s.columns, s.lines)"\n',
+      )
+      await vi.waitFor(async () => {
+        const buf = await ptyExecutor.ptyGetBuffer(sessionId)
+        expect(buf.data).toContain('TTY_RESIZED 132 44')
+      }, { timeout: 5_000, interval: 40 })
+    } finally {
+      expect(await ptyExecutor.ptyKill(sessionId)).toMatchObject({ success: true })
+    }
+  }), shellTestTimeout)
+})
+
+describe('NodeToolExecutor SPEC-19 ergonomics & execution upgrades', () => {
+  it('defaults readFileRange to 2000 lines / 50 KiB with compact L1: numbering and pagination footer', async () => withWorkspace(async ({ workspace }) => {
+    const filePath = join(workspace, 'thousand.ts')
+    const lines = Array.from({ length: 2_300 }, (_, i) => `export const v${i + 1} = ${i + 1}`)
+    writeFileSync(filePath, lines.join('\n'), 'utf-8')
+
+    const executor = new NodeToolExecutor(workspace)
+    const res = await executor.readFileRange('thousand.ts')
+    expect(res.success).toBe(true)
+    expect(res.data?.startLine).toBe(1)
+    expect(res.data?.endLine).toBe(2000)
+    expect(res.data?.truncated).toBe(true)
+    expect(res.data?.totalLines).toBe(2300)
+    expect(res.data?.formattedContent).toContain('L1: export const v1 = 1')
+    expect(res.data?.formattedContent).toContain('L2000: export const v2000 = 2000')
+    expect(res.data?.formattedContent).toContain('[Showing lines 1-2000 of 2300. Use offset=2001 to continue.]')
+  }))
+
+  it('includes Did you mean <relativePath>? hint when readFile or readFileRange hits ENOENT', async () => withWorkspace(async ({ workspace }) => {
+    mkdirSync(join(workspace, 'src', 'core'), { recursive: true })
+    writeFileSync(join(workspace, 'src', 'core', 'agentEngine.ts'), 'export class AgentEngine {}\n', 'utf-8')
+
+    const executor = new NodeToolExecutor(workspace)
+    const missingRead = await executor.readFile('src/core/agentEngne.ts')
+    expect(missingRead.success).toBe(false)
+    expect(missingRead.error).toContain('Did you mean src/core/agentEngine.ts?')
+
+    const missingRange = await executor.readFileRange('agentEngine.ts')
+    expect(missingRange.success).toBe(false)
+    expect(missingRange.error).toContain('Did you mean src/core/agentEngine.ts?')
+  }))
+
+  it('defaults listTree omitted or empty path to workspace root', async () => withWorkspace(async ({ workspace }) => {
+    writeFileSync(join(workspace, 'README.md'), '# Demo\n', 'utf-8')
+    const executor = new NodeToolExecutor(workspace)
+
+    const defaultList = await executor.listTree()
+    const emptyList = await executor.listTree('')
+    expect(defaultList.success).toBe(true)
+    expect(emptyList.success).toBe(true)
+    expect(defaultList.data?.children?.some(c => c.name === 'README.md')).toBe(true)
+    expect(emptyList.data?.children?.some(c => c.name === 'README.md')).toBe(true)
+  }))
+
+  it('injects NO_COLOR=1, PAGER=cat, GIT_PAGER=cat in non-TTY shell env (unless overridden) and appends [exit code: <code>]', async () => withWorkspace(async ({ workspace }) => {
+    const executor = new NodeToolExecutor(workspace, { capabilityProfile: 'danger-full-access' })
+    const cmd = `node -e "process.stdout.write(JSON.stringify({ noColor: process.env.NO_COLOR, pager: process.env.PAGER, gitPager: process.env.GIT_PAGER }))"`
+
+    const defaultRes = await executor.runCommand(cmd, workspace, undefined, shellTimeout, true)
+    expect(defaultRes.success).toBe(true)
+    expect(JSON.parse(defaultRes.data!.stdout)).toEqual({
+      noColor: '1',
+      pager: 'cat',
+      gitPager: 'cat',
+    })
+    expect((defaultRes.data as CommandOutput & { formattedOutput?: string }).formattedOutput).toContain('[exit code: 0]')
+
+    const overriddenRes = await executor.runCommand(
+      cmd,
+      workspace,
+      { NO_COLOR: '0', PAGER: 'less' },
+      shellTimeout,
+      true,
+    )
+    expect(overriddenRes.success).toBe(true)
+    expect(JSON.parse(overriddenRes.data!.stdout)).toEqual({
+      noColor: '0',
+      pager: 'less',
+      gitPager: 'cat',
+    })
+
+    const nonZeroRes = await executor.runCommand('node -e "process.exit(3)"', workspace, undefined, shellTimeout, true)
+    expect(nonZeroRes.success).toBe(true)
+    expect((nonZeroRes.data as CommandOutput & { formattedOutput?: string }).formattedOutput).toContain('[exit code: 3]')
+  }), shellTestTimeout)
+
+  it('supports read_terminal wait_ms blocking until exit or new output and chars stdin write', async () => withWorkspace(async ({ workspace }) => {
+    const executor = new NodeToolExecutor(workspace, {
+      capabilityProfile: 'danger-full-access',
+      ptyProvider: null,
+    })
+
+    // 1. Background command that exits after ~120ms wakes readTerminal(wait_ms=5000) early with exitCode=0
+    const started = await executor.startBackgroundCommand(
+      `node -e "setTimeout(() => { console.log('delayed-done'); process.exit(0) }, 120)"`,
+      workspace,
+      undefined,
+      true,
+    )
+    expect(started.success).toBe(true)
+    const termId = started.data!.sessionId
+
+    const t0 = Date.now()
+    const waited = await executor.readTerminal({ session_id: termId, wait_ms: 5_000 })
+    const elapsed = Date.now() - t0
+    expect(waited.success).toBe(true)
+    expect(waited.data).toContain('delayed-done')
+    expect(waited.session?.status).toBe('exited')
+    expect(waited.session?.exitCode).toBe(0)
+    expect(waited.formattedOutput).toContain('[exit code: 0]')
+    expect(elapsed).toBeLessThan(3_000)
+
+    // 2. Interactive stdin write via chars + wait_ms
+    const repl = await executor.startBackgroundCommand(
+      `node -e "process.stdin.on('data', d => { process.stdout.write('ECHO:' + d.toString().trim() + '\\n'); process.exit(0) })"`,
+      workspace,
+      undefined,
+      true,
+    )
+    expect(repl.success).toBe(true)
+    const replId = repl.data!.sessionId
+    try {
+      const echoed = await executor.readTerminal({
+        terminal_id: replId,
+        chars: 'ping-payload\n',
+        wait_ms: 5_000,
+      })
+      expect(echoed.success).toBe(true)
+      expect(echoed.data).toContain('ECHO:ping-payload')
+      expect(echoed.session?.status).toBe('exited')
+    } finally {
+      await executor.ptyKillAll()
+    }
+  }), shellTestTimeout)
+})
+
+describe('NodeToolExecutor SPEC-24 unified PTY, shell snapshot, and zero-tax execution', () => {
+  it('validates yield_time_ms and tty on run_command tool schema', () => {
+    expect(validateToolArgs('run_command', { command: 'npm run dev', yield_time_ms: 300, tty: true })).toEqual({ valid: true })
+    expect(validateToolArgs('run_command', { command: 'npm run dev', yield_time_ms: 0 })).toEqual({ valid: true })
+    expect(validateToolArgs('run_command', { command: 'npm run dev', yield_time_ms: -10 }).valid).toBe(false)
+    expect(validateToolArgs('run_command', { command: 'npm run dev', tty: 'yes' }).valid).toBe(false)
+  })
+
+  it.skipIf(process.platform === 'win32')('captures login/interactive shell snapshot once, skips rc re-sourcing on subsequent commands, and avoids /bin/ps on fast runs', async () => withWorkspace(async ({ workspace }) => {
+    const fakeHome = makeTempDir('fluxos-exec-snap-home-')
+    const rcCounter = join(fakeHome, 'rc-count.log')
+    const customBin = join(fakeHome, '.custom-toolchain', 'bin')
+    mkdirSync(customBin, { recursive: true })
+    try {
+      const rcScript = [
+        `echo "rc-loaded" >> "${rcCounter}"`,
+        `export MY_SNAPSHOT_TOOLCHAIN="flux-toolchain-v1"`,
+        `export PATH="${customBin}:$PATH"`,
+      ].join('\n')
+      writeFileSync(join(fakeHome, '.zshrc'), rcScript, 'utf8')
+      writeFileSync(join(fakeHome, '.bashrc'), rcScript, 'utf8')
+
+      const snapManager = new ShellSnapshotManager({
+        timeoutMs: 5_000,
+        baseEnv: { ...process.env, HOME: fakeHome },
+      })
+      const executor = new NodeToolExecutor(workspace, {
+        capabilityProfile: 'danger-full-access',
+        shellSnapshotManager: snapManager,
+      })
+
+      const processStopsSetSpy = vi.spyOn(
+        (executor as unknown as { processStops: WeakMap<object, unknown> }).processStops,
+        'set',
+      )
+      const terminateSpy = vi.spyOn(
+        executor as unknown as { terminateProcessTree: (...args: unknown[]) => Promise<unknown> },
+        'terminateProcessTree',
+      )
+
+      const r1 = await executor.runCommand('echo "$MY_SNAPSHOT_TOOLCHAIN|$PATH"', workspace, undefined, shellTimeout, true)
+      const r2 = await executor.runCommand('echo ok', workspace, undefined, shellTimeout, true)
+      const r3 = await executor.runCommand('echo "$MY_SNAPSHOT_TOOLCHAIN"', workspace, undefined, shellTimeout, true)
+
+      expect(r1.success).toBe(true)
+      expect(r1.data?.stdout.trim()).toContain('flux-toolchain-v1|')
+      expect(r1.data?.stdout.trim()).toContain(customBin)
+      expect(r2.success).toBe(true)
+      expect(r2.data?.stdout.trim()).toBe('ok')
+      expect(r3.data?.stdout.trim()).toBe('flux-toolchain-v1')
+
+      // .zshrc / .bashrc sourced ONLY ONCE during one-shot snapshot capture!
+      const rcLoads = readFileSync(rcCounter, 'utf8').trim().split('\n')
+      expect(rcLoads).toHaveLength(1)
+
+      // Fast `runCommand` completed without constructing a process terminator or spawning `/bin/ps`!
+      expect(processStopsSetSpy).not.toHaveBeenCalled()
+      expect(terminateSpy).not.toHaveBeenCalled()
+
+      // Aborting/timing out a process tree with backgrounded child still reaps 100% of descendants!
+      const childPidFile = join(workspace, 'descendant.pid')
+      const timedOutTree = await executor.runCommand(
+        `${JSON.stringify(process.execPath)} -e 'const fs=require("fs"); setInterval(()=>{},1000); fs.writeFileSync(${JSON.stringify(childPidFile)}, String(process.pid))' & wait`,
+        workspace,
+        undefined,
+        350,
+        true,
+      )
+      expect(timedOutTree.success).toBe(false)
+      expect(timedOutTree.data?.timedOut).toBe(true)
+      expect(terminateSpy).toHaveBeenCalledOnce()
+      if (existsSync(childPidFile)) {
+        const childPid = Number(readFileSync(childPidFile, 'utf8').trim())
+        let descendantAlive = false
+        try {
+          process.kill(childPid, 0)
+          descendantAlive = true
+        } catch {
+          descendantAlive = false
+        }
+        expect(descendantAlive).toBe(false)
+      }
+    } finally {
+      rmSync(fakeHome, { recursive: true, force: true })
+    }
+  }), shellTestTimeout)
+
+  it.skipIf(process.platform === 'win32')('returns immediate EOF on foreground interactive prompts instead of hanging 60s', async () => withWorkspace(async ({ workspace }) => {
+    const executor = new NodeToolExecutor(workspace, { capabilityProfile: 'danger-full-access' })
+    const t0 = Date.now()
+    const res = await executor.runCommand(
+      'read -r ans && echo "GOT:$ans" || echo "EOF_OK:$GIT_TERMINAL_PROMPT:$GCM_INTERACTIVE:$GH_PAGER:$DEBIAN_FRONTEND"',
+      workspace,
+      undefined,
+      60_000,
+      true,
+    )
+    const elapsed = Date.now() - t0
+    expect(res.success).toBe(true)
+    expect(elapsed).toBeLessThan(2_000)
+    expect(res.data?.stdout.trim()).toBe('EOF_OK:0:never:cat:noninteractive')
+  }), shellTestTimeout)
+
+  it.skipIf(process.platform === 'win32')('persists cross-turn CWD + safe exported env, reports cwdChanged, survives user EXIT traps, and honors explicitCwd without clobbering', async () => withWorkspace(async ({ workspace }) => {
+    const subA = join(workspace, 'subdir')
+    const subB = join(subA, 'nested')
+    const otherDir = join(workspace, 'other')
+    mkdirSync(subB, { recursive: true })
+    mkdirSync(otherDir, { recursive: true })
+
+    const executor = new NodeToolExecutor(workspace, {
+      capabilityProfile: 'danger-full-access',
+      ownerSessionId: 'spec24-session',
+    })
+
+    // Turn 1: cd + export safe developer var + attempt dangerous LD_PRELOAD
+    const t1 = await executor.runCommand(
+      'cd subdir && export MY_BUILD_TAG=flux42 && export LD_PRELOAD=/tmp/evil.so',
+      workspace,
+      undefined,
+      shellTimeout,
+      true,
+    )
+    expect(t1.success).toBe(true)
+    expect(t1.data?.previousCwd).toBe(workspace)
+    expect(t1.data?.cwd).toBe(subA)
+    expect(t1.data?.cwdChanged).toBe(true)
+
+    // Turn 2: inherits subdir + MY_BUILD_TAG, while LD_PRELOAD was filtered out
+    const t2 = await executor.runCommand(
+      'printf "%s|%s|%s" "$(pwd -P)" "$MY_BUILD_TAG" "${LD_PRELOAD:-scrubbed}"',
+      workspace,
+      undefined,
+      shellTimeout,
+      true,
+    )
+    expect(t2.success).toBe(true)
+    expect(t2.data?.stdout).toBe(`${subA}|flux42|scrubbed`)
+    expect(t2.data?.previousCwd).toBe(subA)
+    expect(t2.data?.cwd).toBe(subA)
+    expect(t2.data?.cwdChanged).toBe(false)
+
+    // Turn 3: user command installs its own `trap ... EXIT` and exits with code 5
+    const t3 = await executor.runCommand(
+      `trap 'printf "TRAP_BYE"; export FROM_EXIT_TRAP=survived' EXIT\ncd nested\nexit 5`,
+      workspace,
+      undefined,
+      shellTimeout,
+      true,
+    )
+    expect(t3.success).toBe(true)
+    expect(t3.data?.exitCode).toBe(5)
+    expect(t3.data?.stdout).toBe('TRAP_BYE')
+    expect(t3.data?.previousCwd).toBe(subA)
+    expect(t3.data?.cwd).toBe(subB)
+    expect(t3.data?.cwdChanged).toBe(true)
+
+    // Turn 4: explicitCwd on a single call runs in `otherDir` without clobbering `subB`, and sees FROM_EXIT_TRAP
+    const t4 = await executor.runCommand(
+      'printf "%s|%s" "$(pwd -P)" "$FROM_EXIT_TRAP"',
+      otherDir,
+      undefined,
+      shellTimeout,
+      true,
+      undefined,
+      [0],
+      undefined,
+      undefined,
+      { explicitCwd: true },
+    )
+    expect(t4.success).toBe(true)
+    expect(t4.data?.stdout).toBe(`${otherDir}|survived`)
+    expect(t4.data?.cwdChanged).toBe(false)
+    expect(executor.getTrackedShellCwd()).toBe(subB)
+  }), shellTestTimeout)
+
+  it('promotes foreground command on yield_time_ms without killing it and wakes ptyGetBuffer(sessionId, sinceSeq, waitMs) immediately on output', async () => withWorkspace(async ({ workspace }) => {
+    const executor = new NodeToolExecutor(workspace, {
+      capabilityProfile: 'danger-full-access',
+      ptyProvider: null,
+    })
+
+    const script = [
+      'process.stdout.write("BOOTING\\n");',
+      'setTimeout(() => process.stdout.write("READY_EVENT_LINE\\n"), 450);',
+      'setInterval(() => {}, 1000);',
+    ].join(' ')
+
+    try {
+      const promoted = await executor.runCommand(
+        `${JSON.stringify(process.execPath)} -e ${JSON.stringify(script)}`,
+        workspace,
+        undefined,
+        60_000,
+        true,
+        undefined,
+        [0],
+        undefined,
+        undefined,
+        { yieldTimeMs: 300 },
+      )
+
+      expect(promoted.success).toBe(true)
+      expect(promoted.data?.timedOut).toBe(true)
+      expect(promoted.data?.promotedToBackground).toBe(true)
+      expect(promoted.data?.stdout).toContain('BOOTING')
+      const sessionId = promoted.data?.sessionId
+      expect(sessionId).toBeTruthy()
+
+      const initialRead = await executor.ptyGetBuffer(sessionId!, 0)
+      const sinceSeq = initialRead.lastSeq ?? 0
+
+      // Event-driven ptyGetBuffer(sessionId, sinceSeq, 5000) wakes within <450ms after READY_EVENT_LINE prints (well below 5000ms!)
+      const waitStart = Date.now()
+      const nextRead = await executor.ptyGetBuffer(sessionId!, sinceSeq, 5_000)
+      const waitElapsed = Date.now() - waitStart
+
+      expect(nextRead.success).toBe(true)
+      expect(nextRead.data).toContain('READY_EVENT_LINE')
+      expect(nextRead.session?.status).toBe('running')
+      expect(waitElapsed).toBeLessThan(1_500)
+
+      // Sandbox policy-drift fence on ptyWrite: tightening denyRead or allowUnsandboxedCommands blocks non-Ctrl-C stdin writes
+      executor.setSandboxConfig({
+        ...executor.getSandboxConfig(),
+        filesystem: {
+          ...executor.getSandboxConfig().filesystem,
+          denyRead: [join(workspace, 'new-secret.pem')],
+        },
+      })
+      const blockedWrite = await executor.ptyWrite(sessionId!, 'cat new-secret.pem\n')
+      expect(blockedWrite.success).toBe(false)
+      expect(blockedWrite.errorKind).toBe('permission')
+      expect(blockedWrite.error).toContain('denyRead')
+
+      // Pure Ctrl-C signal (\x03) and ptyKill remain permitted
+      expect((await executor.ptyWrite(sessionId!, '\x03')).success).toBe(true)
+      expect((await executor.ptyKill(sessionId!)).success).toBe(true)
+    } finally {
+      await executor.ptyKillAll()
+    }
+  }), shellTestTimeout)
+
+  it('supports preferPty: true on startBackgroundCommand when node-pty is available', async () => withWorkspace(async ({ workspace }) => {
+    const siblingFluxAgent = resolve(process.cwd(), '../FluxAgent')
+    const realPtyProvider = resolveNodePtyProvider([siblingFluxAgent])
+    if (!realPtyProvider || process.platform === 'win32') return
+
+    const executor = new NodeToolExecutor(workspace, {
+      capabilityProfile: 'danger-full-access',
+      ptySearchPaths: [siblingFluxAgent],
+    })
+    const started = await executor.startBackgroundCommand(
+      'python3 -c "import sys; print(\'IS_TTY:\', sys.stdout.isatty())"',
+      workspace,
+      undefined,
+      true,
+      undefined,
+      [0],
+      undefined,
+      { preferPty: true },
+    )
+    expect(started.success).toBe(true)
+    expect(started.data?.session.tty).toBe(true)
+    try {
+      const buf = await executor.ptyGetBuffer(started.data!.sessionId, 0, 5_000)
+      expect(buf.data).toContain('IS_TTY: True')
+    } finally {
+      await executor.ptyKillAll()
+    }
+  }), shellTestTimeout)
 })

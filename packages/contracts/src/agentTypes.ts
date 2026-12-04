@@ -1,4 +1,5 @@
 import type { ToolAccessContract } from './toolAccess'
+import type { SandboxConfig } from './sandboxTypes'
 
 export type AgentMode = 'vibe' | 'plan'
 
@@ -117,6 +118,7 @@ export interface AgentTurn {
     interruption?: AgentRunInterruption
     internal?: boolean
     internalKind?: string
+    isSyntheticContext?: boolean
     attachments?: AgentAttachment[]
     capabilities?: AgentCapabilitySelection
     runtimeContext?: string
@@ -124,6 +126,7 @@ export interface AgentTurn {
     workflowContext?: string
     internalError?: string
     workRunId?: string
+    workspaceCheckpointTree?: string
   }
 }
 
@@ -215,11 +218,20 @@ export interface OpenAIReasoningBlock {
   reasoning: string
 }
 
+export interface OpenAIResponsesReasoningItem {
+  type: 'reasoning'
+  id?: string
+  summary: Array<{ type: 'summary_text'; text: string }>
+  encrypted_content?: string | null
+}
+
 export interface RawReasoningPayload {
-  provider: 'anthropic' | 'openai-compatible'
+  provider: 'anthropic' | 'openai-compatible' | 'openai-responses'
   blocks: AnthropicThinkingBlock[]
   /** For OpenAI-compatible providers that return reasoning_content as a plain string */
   reasoningContent?: string
+  /** For OpenAI Responses stateless mode (store: false) encrypted reasoning items */
+  responsesReasoningItems?: OpenAIResponsesReasoningItem[]
 }
 
 export interface AnthropicThinkingBlock {
@@ -325,6 +337,8 @@ export interface ToolOutputSource {
   offset: number
   endOffset: number
   nextOffset?: number
+  truncated?: boolean
+  spillPath?: string
 }
 
 export interface AgentSession {
@@ -365,6 +379,8 @@ export interface AgentConfig {
   shell?: string
   /** Enables structured Git context, status UI, and isolated commits for AI-touched paths. */
   gitEnabled?: boolean
+  /** OS-level sandbox configuration for subprocess and shell execution. */
+  sandbox?: SandboxConfig
 }
 
 export const TASK_ID_PREFIXES: Record<TaskPriority, string> = {
@@ -402,9 +418,9 @@ export const CAPABILITY_PROFILE_LABELS: Record<CapabilityProfile, string> = {
 }
 
 export const CAPABILITY_PROFILE_DESCRIPTIONS: Record<CapabilityProfile, string> = {
-  'read-only': 'Read files inside the workspace; block writes and commands.',
-  'workspace-write': 'Read and write inside the workspace; block host commands and external paths.',
-  'danger-full-access': 'Allow host commands and paths outside the workspace within the approval policy.',
+  'read-only': 'Read workspace files and execute inspection commands inside a read-only OS kernel sandbox.',
+  'workspace-write': 'Read and write inside the workspace and execute commands inside an OS kernel sandbox; protected metadata and host paths remain blocked.',
+  'danger-full-access': 'Allow unsandboxed host commands and external paths within the approval policy; explicit deny rules and protected safety checks remain active.',
 }
 
 export function normalizeApprovalPolicy(value: unknown, fallback: ApprovalPolicy = 'ask'): ApprovalPolicy {

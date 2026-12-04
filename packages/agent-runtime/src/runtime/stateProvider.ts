@@ -5,6 +5,7 @@ import type {
   CapabilityProfile,
   NativeReasoningConfig,
 } from '@fluxos/contracts/agentTypes'
+import type { SandboxConfig } from '@fluxos/contracts/sandboxTypes'
 
 export interface AgentRuntimeConfig {
   provider: FluxAgentProvider
@@ -17,8 +18,10 @@ export interface AgentRuntimeConfig {
   modelCapabilities?: ModelCapabilities
   approvalPolicy?: ApprovalPolicy
   capabilityProfile?: CapabilityProfile
+  sandbox?: SandboxConfig
   gitEnabled?: boolean
   reasoning?: NativeReasoningConfig
+  subAgentModels?: Record<string, string>
   apiConfigs?: FluxAgentApiConfigProfile[]
   activeApiConfigId?: string
 }
@@ -100,6 +103,7 @@ export class DefaultAgentStateProvider implements AgentStateProvider {
       maxOutputTokens: config.maxOutputTokens,
       modelCapabilities: config.modelCapabilities,
       reasoning: config.reasoning,
+      subAgentModels: config.subAgentModels,
     }
   }
 

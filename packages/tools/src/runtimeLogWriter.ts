@@ -1,4 +1,4 @@
-import { appendFile, mkdir, rm } from 'node:fs/promises'
+import { appendFile, lstat, mkdir, rm } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { runtimeLogSegments, type RuntimeLogSegment } from './runtimeLogSegments'
@@ -110,6 +110,14 @@ export class RuntimeLogWriter {
         }
         if (this.fileBytes > 0 && this.fileBytes + batchSize > this.maxFileBytes) {
           await this.rotate()
+        }
+        try {
+          const stat = await lstat(this.activePath)
+          if (stat.isSymbolicLink()) {
+            throw new Error(`Refusing to append runtime log through symlink: ${this.activePath}`)
+          }
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error
         }
         await appendFile(this.activePath, batch.join(''), { encoding: 'utf8', mode: 0o600 })
         this.fileBytes += batchSize

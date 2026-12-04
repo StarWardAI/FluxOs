@@ -110,7 +110,7 @@ describe('TurnStrategyPlanner', () => {
     const properties = readTool?.function?.parameters?.properties || {}
 
     expect(properties).not.toHaveProperty('with_line_numbers')
-    expect(readTool?.function?.description).toContain('pasted directly')
+    expect(readTool?.function?.description).toContain('Read a file')
   })
 
   it('does not expose a redundant change-summary tool', () => {

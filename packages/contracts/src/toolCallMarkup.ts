@@ -8,14 +8,14 @@ export interface TextToolCallParseResult {
 
 // Orphan closing tags are presentation noise and never create tool calls.
 const DSML_CLOSING_TAGS = [
-  /<\s*\/\s*(?:[|｜]\s*){2}DSML\s*(?:[|｜]\s*){2}(?:tool_calls|calls|invoke|parameter)\s*>/gi,
-  /<\s*\/\s*(?:[|｜]\s*){2}DSML\b[^<>]*$/i,
+  /<\s*\/\s*(?:[|｜]\s*){1,2}DSML\s*(?:[|｜]\s*){1,2}(?:function_calls|tool_calls|calls|invoke|parameter)\s*>/gi,
+  /<\s*\/\s*(?:[|｜]\s*){1,2}DSML\b[^<>]*$/i,
 ]
 
-const DSML_OPEN_INVOKE = /<\s*(?:[|｜]\s*){2}DSML\s*(?:[|｜]\s*){2}invoke\b([^>]*)>/gi
-const DSML_CLOSE_INVOKE = /<\s*\/\s*(?:[|｜]\s*){2}DSML\s*(?:[|｜]\s*){2}invoke\s*>/gi
-const DSML_OPEN_PARAMETER = /<\s*(?:[|｜]\s*){2}DSML\s*(?:[|｜]\s*){2}parameter\b([^>]*)>/gi
-const DSML_CLOSE_PARAMETER = /<\s*\/\s*(?:[|｜]\s*){2}DSML\s*(?:[|｜]\s*){2}parameter\s*>/gi
+const DSML_OPEN_INVOKE = /<\s*(?:[|｜]\s*){1,2}DSML\s*(?:[|｜]\s*){1,2}invoke\b([^>]*)>/gi
+const DSML_CLOSE_INVOKE = /<\s*\/\s*(?:[|｜]\s*){1,2}DSML\s*(?:[|｜]\s*){1,2}invoke\s*>/gi
+const DSML_OPEN_PARAMETER = /<\s*(?:[|｜]\s*){1,2}DSML\s*(?:[|｜]\s*){1,2}parameter\b([^>]*)>/gi
+const DSML_CLOSE_PARAMETER = /<\s*\/\s*(?:[|｜]\s*){1,2}DSML\s*(?:[|｜]\s*){1,2}parameter\s*>/gi
 
 const PLAIN_OPEN_INVOKE = /<\s*invoke\b([^>]*)>/gi
 const PLAIN_CLOSE_INVOKE = /<\s*\/\s*invoke\s*>/gi
@@ -25,14 +25,14 @@ const PLAIN_CLOSE_PARAMETER = /<\s*\/\s*parameter\s*>/gi
 const BLOCK_STRIP_PAIRS: ReadonlyArray<readonly [RegExp, RegExp]> = [
   [/<\s*tool_calls\s*>/gi, /<\s*\/\s*tool_calls\s*>/gi],
   [PLAIN_OPEN_INVOKE, PLAIN_CLOSE_INVOKE],
-  [/<\s*(?:[|｜]\s*){2}DSML\s*(?:[|｜]\s*){2}tool_calls\s*>/gi, /<\s*\/\s*(?:[|｜]\s*){2}DSML\s*(?:[|｜]\s*){2}tool_calls\s*>/gi],
+  [/<\s*(?:[|｜]\s*){1,2}DSML\s*(?:[|｜]\s*){1,2}(?:function_calls|tool_calls)\s*>/gi, /<\s*\/\s*(?:[|｜]\s*){1,2}DSML\s*(?:[|｜]\s*){1,2}(?:function_calls|tool_calls)\s*>/gi],
   [DSML_OPEN_INVOKE, DSML_CLOSE_INVOKE],
   [/<\s*runtime_context\s*>/gi, /<\s*\/\s*runtime_context\s*>/gi],
   [/<\s*additional_instructions\s*>/gi, /<\s*\/\s*additional_instructions\s*>/gi],
   [/<\s*recent_files\s*>/gi, /<\s*\/\s*recent_files\s*>/gi],
 ]
 
-const TOOL_MARKUP_START = /<\s*(?:tool_calls|invoke)\b|<\s*(?:[|｜]\s*){2}DSML\s*(?:[|｜]\s*){2}(?:tool_calls|invoke)\b/i
+const TOOL_MARKUP_START = /<\s*(?:tool_calls|invoke)\b|<\s*(?:[|｜]\s*){1,2}DSML\s*(?:[|｜]\s*){1,2}(?:function_calls|tool_calls|invoke)\b/i
 
 function decodeEntities(value: string): string {
   return value
@@ -124,22 +124,115 @@ function stripPairedBlocks(text: string, openPattern: RegExp, closePattern: RegE
 
 const FORBIDDEN_ARG_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 
-function parseInvokes(
-  text: string,
+/**
+ * Mask Markdown fenced code blocks (``` / ~~~) and inline code spans (`...`)
+ * with equal-length whitespace so literal tool-call examples discussed in prose
+ * are never executed as synthetic tool invocations.
+ */
+function maskMarkdownCodeRanges(text: string): string {
+  if (!text.includes('`') && !text.includes('~')) return text
+  const chars = text.split('')
+  let i = 0
+  while (i < chars.length) {
+    const ch = chars[i]
+    // Check fenced code blocks at start of string or start of line (allowing up to 3 leading spaces)
+    const atLineStart = i === 0 || chars[i - 1] === '\n'
+    if (atLineStart) {
+      let indent = i
+      while (indent < chars.length && indent - i < 4 && chars[indent] === ' ') indent += 1
+      const fenceChar = chars[indent]
+      if (fenceChar === '`' || fenceChar === '~') {
+        let fenceLen = 0
+        while (indent + fenceLen < chars.length && chars[indent + fenceLen] === fenceChar) fenceLen += 1
+        if (fenceLen >= 3) {
+          // Find end of opening fence line
+          let cursor = indent + fenceLen
+          while (cursor < chars.length && chars[cursor] !== '\n') cursor += 1
+          let closeEnd = chars.length
+          let linePos = cursor + 1
+          while (linePos < chars.length) {
+            let closeIndent = linePos
+            while (closeIndent < chars.length && closeIndent - linePos < 4 && chars[closeIndent] === ' ') closeIndent += 1
+            let closeTicks = 0
+            while (closeIndent + closeTicks < chars.length && chars[closeIndent + closeTicks] === fenceChar) closeTicks += 1
+            if (closeTicks >= fenceLen) {
+              let trail = closeIndent + closeTicks
+              while (trail < chars.length && (chars[trail] === ' ' || chars[trail] === '\t' || chars[trail] === '\r')) trail += 1
+              if (trail >= chars.length || chars[trail] === '\n') {
+                closeEnd = trail
+                break
+              }
+            }
+            while (linePos < chars.length && chars[linePos] !== '\n') linePos += 1
+            linePos += 1
+          }
+          for (let k = i; k < closeEnd; k += 1) {
+            if (chars[k] !== '\n') chars[k] = ' '
+          }
+          i = closeEnd
+          continue
+        }
+      }
+    }
+
+    // Inline code spans `...` (single line or paragraph-bounded, not crossing blank lines)
+    if (ch === '`') {
+      let tickLen = 0
+      while (i + tickLen < chars.length && chars[i + tickLen] === '`') tickLen += 1
+      let closePos = -1
+      let cursor = i + tickLen
+      while (cursor < chars.length) {
+        if (chars[cursor] === '\n' && chars[cursor + 1] === '\n') break
+        if (chars[cursor] === '`') {
+          let run = 0
+          while (cursor + run < chars.length && chars[cursor + run] === '`') run += 1
+          if (run === tickLen) {
+            closePos = cursor + run
+            break
+          }
+          cursor += run
+          continue
+        }
+        cursor += 1
+      }
+      if (closePos > i) {
+        for (let k = i; k < closePos; k += 1) {
+          if (chars[k] !== '\n') chars[k] = ' '
+        }
+        i = closePos
+        continue
+      }
+      i += tickLen
+      continue
+    }
+
+    i += 1
+  }
+  return chars.join('')
+}
+
+function parseInvokesFromMasked(
+  rawText: string,
+  maskedText: string,
   openInvoke: RegExp,
   closeInvoke: RegExp,
   openParam: RegExp,
   closeParam: RegExp,
   idOffset = 0,
-): ToolCall[] {
+): { calls: ToolCall[]; spans: Array<{ start: number; end: number }> } {
   const toolCalls: ToolCall[] = []
+  const spans: Array<{ start: number; end: number }> = []
   const now = Date.now()
-  for (const invokeBlock of scanTagPairs(text, openInvoke, closeInvoke)) {
-    const name = getAttr(invokeBlock.attrs, 'name')
+  for (const invokeBlock of scanTagPairs(maskedText, openInvoke, closeInvoke)) {
+    const rawOpen = rawText.slice(invokeBlock.start, invokeBlock.end)
+    const rawBlocks = scanTagPairs(rawOpen, openInvoke, closeInvoke)
+    const target = rawBlocks[0]
+    if (!target) continue
+    const name = getAttr(target.attrs, 'name')
     if (!name) continue
 
     const args: Record<string, unknown> = {}
-    for (const paramBlock of scanTagPairs(invokeBlock.body, openParam, closeParam)) {
+    for (const paramBlock of scanTagPairs(target.body, openParam, closeParam)) {
       const paramName = getAttr(paramBlock.attrs, 'name')
       if (!paramName || FORBIDDEN_ARG_KEYS.has(paramName)) continue
       Object.defineProperty(args, paramName, {
@@ -150,6 +243,7 @@ function parseInvokes(
       })
     }
 
+    spans.push({ start: invokeBlock.start, end: invokeBlock.end })
     toolCalls.push({
       id: `text_tool_${now}_${idOffset + toolCalls.length}`,
       name,
@@ -157,7 +251,7 @@ function parseInvokes(
     })
   }
 
-  return toolCalls
+  return { calls: toolCalls, spans }
 }
 
 export function stripTextToolCallMarkup(
@@ -185,30 +279,33 @@ export function stripTextToolCallMarkup(
 }
 
 export function parseTextToolCalls(text: string): TextToolCallParseResult {
-  const plainCalls = parseInvokes(
+  const masked = maskMarkdownCodeRanges(text)
+  const plain = parseInvokesFromMasked(
     text,
+    masked,
     PLAIN_OPEN_INVOKE,
     PLAIN_CLOSE_INVOKE,
     PLAIN_OPEN_PARAMETER,
     PLAIN_CLOSE_PARAMETER,
     0,
   )
-  const dsmlCalls = parseInvokes(
+  const dsml = parseInvokesFromMasked(
     text,
+    masked,
     DSML_OPEN_INVOKE,
     DSML_CLOSE_INVOKE,
     DSML_OPEN_PARAMETER,
     DSML_CLOSE_PARAMETER,
-    plainCalls.length,
+    plain.calls.length,
   )
-  const toolCalls = [...plainCalls, ...dsmlCalls]
+  const toolCalls = [...plain.calls, ...dsml.calls]
   const containsToolMarkup = toolCalls.length > 0
-    || TOOL_MARKUP_START.test(text)
-    || DSML_CLOSING_TAGS.some(pattern => text.search(pattern) >= 0)
+    || TOOL_MARKUP_START.test(masked)
+    || DSML_CLOSING_TAGS.some(pattern => masked.search(pattern) >= 0)
 
   return {
     toolCalls,
-    cleanedText: stripTextToolCallMarkup(text),
+    cleanedText: containsToolMarkup ? stripTextToolCallMarkup(text) : text.trim(),
     containsToolMarkup,
   }
 }

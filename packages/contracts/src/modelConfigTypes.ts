@@ -1,4 +1,5 @@
 import type { ApprovalPolicy, CapabilityProfile, NativeReasoningConfig } from './agentTypes'
+import type { SandboxConfig } from './sandboxTypes'
 
 export interface FluxAgentConfig {
   provider: 'openai' | 'anthropic' | 'deepseek' | 'kimi' | 'glm' | 'openrouter' | 'custom'
@@ -12,8 +13,11 @@ export interface FluxAgentConfig {
   modelMetadataSources?: ModelMetadataSource[]
   approvalPolicy: ApprovalPolicy
   capabilityProfile?: CapabilityProfile
+  sandbox?: SandboxConfig
   gitEnabled: boolean
   reasoning?: NativeReasoningConfig
+  /** Optional role or tier model overrides (e.g. { explorer: '...', fast: '...', balanced: '...' }). */
+  subAgentModels?: Record<string, string>
   apiConfigs?: FluxAgentApiConfigProfile[]
   activeApiConfigId?: string
 }
@@ -43,6 +47,8 @@ export interface ModelCapabilities {
   vision?: boolean
   reasoning?: boolean
   structuredOutput?: boolean
+  temperatureSupported?: boolean
+  interleavedReasoningField?: string
   inputModalities?: string[]
   outputModalities?: string[]
   supportedParameters?: string[]
@@ -50,6 +56,7 @@ export interface ModelCapabilities {
   reasoningEfforts?: Array<NonNullable<NativeReasoningConfig['effort']>>
   reasoningDefaultEffort?: NonNullable<NativeReasoningConfig['effort']>
   reasoningDefaultEnabled?: boolean
+  reasoningToggle?: boolean
   reasoningMandatory?: boolean
   reasoningSupportsMaxTokens?: boolean
 }
@@ -70,6 +77,7 @@ export interface FluxAgentApiConfigProfile {
   modelCapabilities?: ModelCapabilities
   modelMetadataSources?: ModelMetadataSource[]
   reasoning?: NativeReasoningConfig
+  subAgentModels?: Record<string, string>
   createdAt: number
   updatedAt: number
 }

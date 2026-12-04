@@ -2,13 +2,50 @@ import type { AgentStateProvider, ContextCompactionState, ContextReservoirEntry,
 import type { AgentTurn } from '@fluxos/contracts/agentTypes'
 import { toolInvocationKey, toolResultExecutionStatus } from '@fluxos/contracts/toolResultData'
 import { ContextManager } from '../contextManager'
-import { ModelSurface } from '@fluxos/models/modelSurface'
+import { MAX_CONSECUTIVE_COMPACTION_FAILURES } from '../contextPolicy'
+import { ModelSurface, type PruneStaleToolResultsOptions } from '@fluxos/models'
 import type { ModelSurfaceState } from '@fluxos/contracts/modelSurfaceTypes'
+
+export const ANTHROPIC_DEFAULT_CACHE_TTL_MS = 5 * 60_000
+export const ANTHROPIC_EXTENDED_CACHE_TTL_MS = 60 * 60_000
+export const OPENAI_DEEPSEEK_CACHE_TTL_MS = 30 * 60_000
+export const PROMPT_CACHE_WARM_WINDOW_RATIO = 0.88
+export const MICRO_COMPACT_HIGH_WATER_RATIO = 0.85
+
+export interface CacheTtlCheckOptions {
+  provider?: string
+  cacheTtl?: '5m' | '1h'
+  ttlMs?: number
+}
+
+export function resolveProviderCacheTtlMs(options?: CacheTtlCheckOptions): number {
+  if (typeof options?.ttlMs === 'number' && Number.isFinite(options.ttlMs) && options.ttlMs > 0) {
+    return options.ttlMs
+  }
+  const provider = options?.provider?.trim().toLowerCase() ?? ''
+  if (provider === 'anthropic' || provider === 'anthropic-compatible') {
+    return options?.cacheTtl === '1h' ? ANTHROPIC_EXTENDED_CACHE_TTL_MS : ANTHROPIC_DEFAULT_CACHE_TTL_MS
+  }
+  return OPENAI_DEEPSEEK_CACHE_TTL_MS
+}
+
+export function resolveWarmPromptCacheWindowMs(options?: CacheTtlCheckOptions): number {
+  return Math.floor(resolveProviderCacheTtlMs(options) * PROMPT_CACHE_WARM_WINDOW_RATIO)
+}
 
 export interface PreservedContextFile {
   path: string
   content: string
   sourceVersion?: string
+}
+
+export interface SpeculativeCompactionArtifact {
+  startMessageId: string
+  endMessageId: string
+  coveredTurnIds: string[]
+  segment: ContextSegment
+  preservedFiles: PreservedContextFile[]
+  createdAt: number
 }
 
 export type ContextCompactionEventType =
@@ -36,10 +73,13 @@ interface PrepareModelSurfaceOptions {
   modelSurface: ModelSurface
   candidateTurns: AgentTurn[]
   workExecutionContext: string
+  factLedgerContext?: string
   activatedSkills?: Array<{ id: string; content: string }>
   preservedFilesContext?: string
   currentRunId?: string
   supportsVision: boolean
+  coldCachePrune?: boolean
+  microCompact?: boolean | PruneStaleToolResultsOptions
 }
 
 interface PreparedModelSurface {
@@ -57,6 +97,11 @@ export class AgentContextCoordinator {
   private compactionPromise: Promise<boolean> | null = null
   private compactionAbortController: AbortController | null = null
   private compactionHeartbeat: ReturnType<typeof setInterval> | null = null
+  private speculativeArtifact: SpeculativeCompactionArtifact | null = null
+  private speculativePromise: Promise<void> | null = null
+  private speculativeAbortController: AbortController | null = null
+  private consecutiveModelSummaryFailures = 0
+  private lastModelResponseTimestamp = 0
 
   private readonly heartbeatMs: number
   private readonly now: () => number
@@ -110,6 +155,7 @@ export class AgentContextCoordinator {
       for (const result of turn.toolResults ?? []) {
         if (result.name !== 'read_file') continue
         if (toolResultExecutionStatus(result) !== 'completed') continue
+        if (result.output.startsWith('[File ') && result.output.includes('unchanged since earlier read_file')) continue
         const callPath = pathByToolCallId.get(toolInvocationKey(result.toolCallId, result.operationIdentity))
         if (!callPath) continue
         const resource = result.retrieval?.operation === 'read_file' ? result.retrieval.resources[0] : undefined
@@ -150,7 +196,37 @@ export class AgentContextCoordinator {
 
   prepareModelSurface(options: PrepareModelSurfaceOptions): PreparedModelSurface {
     options.modelSurface.syncTurns(options.candidateTurns)
+    // Cache-safe micro-compaction (`SPEC-02` §2.3): only mutate historical tool outputs
+    // when the provider's prompt cache has already expired (>= TTL idle) OR when context
+    // occupancy exceeds the 85% high-water mark before full summarization.
+    const hasLiveReadDedupStub = options.candidateTurns.some(turn =>
+      turn.role === 'tool_result'
+      && turn.toolResults?.some(r => r.name === 'read_file' && r.output.startsWith('[File ') && r.output.includes('unchanged since earlier read_file')),
+    )
+    if (options.microCompact) {
+      const customOpts = typeof options.microCompact === 'object' ? options.microCompact : {}
+      options.modelSurface.pruneStaleToolResults({
+        keepRecentToolTurns: 6,
+        minCharsToPrune: 600,
+        deduplicateReads: !hasLiveReadDedupStub,
+        ...customOpts,
+      })
+    } else if (options.coldCachePrune) {
+      const toolTurnCount = options.candidateTurns.filter(t => t.role === 'tool_result' && t.toolResults?.length).length
+      if (toolTurnCount > 6) {
+        options.modelSurface.pruneStaleToolResults({
+          keepRecentToolTurns: 6,
+          minCharsToPrune: 600,
+          deduplicateReads: !hasLiveReadDedupStub,
+        })
+      } else {
+        options.modelSurface.pruneStaleToolResults(options.currentRunId)
+      }
+    }
     options.modelSurface.appendSnapshot('work_execution', options.workExecutionContext)
+    if (options.factLedgerContext !== undefined) {
+      options.modelSurface.appendSnapshot('fact_ledger', options.factLedgerContext || null)
+    }
     const activeSkillSources = new Set((options.activatedSkills ?? []).map(skill => `activated_skill:${skill.id}`))
     for (const source of options.modelSurface.getSnapshotSources()) {
       if (source.startsWith('activated_skill:') && !activeSkillSources.has(source)) {
@@ -163,14 +239,100 @@ export class AgentContextCoordinator {
     if (options.preservedFilesContext) {
       options.modelSurface.appendSnapshot('compaction_files', options.preservedFilesContext)
     }
-    // A new user request is not a context-pressure signal. Retain the exact
-    // previously sent tool results until explicit compaction or the model's
-    // input budget requires a replacement, so follow-ups keep their prefix.
+    // While prompt cache is warm, retain exact previously sent tool results until
+    // explicit compaction or cold-cache TTL expiry so follow-ups keep their prefix.
     if (options.supportsVision) options.modelSurface.enforceImageBudget()
     return {
       turns: options.modelSurface.projectTurns(),
       state: options.modelSurface.getState(),
     }
+  }
+
+  get lastModelExchangeAt(): number {
+    return this.lastModelResponseTimestamp
+  }
+
+  recordModelResponseTimestamp(timestamp = this.now()): void {
+    this.lastModelResponseTimestamp = timestamp
+  }
+
+  isPromptCacheWarm(now = this.now(), ttlOptions?: CacheTtlCheckOptions): boolean {
+    if (this.lastModelResponseTimestamp <= 0) return false
+    const windowMs = resolveWarmPromptCacheWindowMs(ttlOptions)
+    return (now - this.lastModelResponseTimestamp) <= windowMs
+  }
+
+  shouldColdCachePrune(now = this.now(), ttlOptions?: CacheTtlCheckOptions): boolean {
+    return this.lastModelResponseTimestamp > 0
+      && (now - this.lastModelResponseTimestamp) >= resolveProviderCacheTtlMs(ttlOptions)
+  }
+
+  recordModelSummaryOutcome(succeeded: boolean): void {
+    if (succeeded) {
+      this.consecutiveModelSummaryFailures = 0
+    } else {
+      this.consecutiveModelSummaryFailures += 1
+    }
+  }
+
+  isModelSummaryCircuitOpen(): boolean {
+    return this.consecutiveModelSummaryFailures >= MAX_CONSECUTIVE_COMPACTION_FAILURES
+  }
+
+  getSpeculativeArtifact(): SpeculativeCompactionArtifact | null {
+    return this.speculativeArtifact
+  }
+
+  setSpeculativeArtifact(artifact: SpeculativeCompactionArtifact | null): void {
+    this.speculativeArtifact = artifact
+  }
+
+  consumeMatchingSpeculativeArtifact(
+    startMessageId: string,
+    oldTurns: readonly AgentTurn[],
+  ): SpeculativeCompactionArtifact | null {
+    const candidate = this.speculativeArtifact
+    if (!candidate) return null
+    if (candidate.startMessageId !== startMessageId) {
+      this.speculativeArtifact = null
+      return null
+    }
+    if (candidate.coveredTurnIds.length === 0 || candidate.coveredTurnIds.length > oldTurns.length) {
+      return null
+    }
+    for (let i = 0; i < candidate.coveredTurnIds.length; i += 1) {
+      if (oldTurns[i]?.id !== candidate.coveredTurnIds[i]) {
+        this.speculativeArtifact = null
+        return null
+      }
+    }
+    this.speculativeArtifact = null
+    return candidate
+  }
+
+  isSpeculativeCompactionRunning(): boolean {
+    return this.speculativePromise !== null
+  }
+
+  runSpeculativeCompaction(task: (signal: AbortSignal) => Promise<void>): void {
+    if (this.speculativePromise || this.isCompacting()) return
+    const controller = new AbortController()
+    this.speculativeAbortController = controller
+    const p = task(controller.signal)
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.speculativePromise === p) {
+          this.speculativePromise = null
+          this.speculativeAbortController = null
+        }
+      })
+    this.speculativePromise = p
+  }
+
+  cancelSpeculativeCompaction(): void {
+    this.speculativeAbortController?.abort()
+    this.speculativeAbortController = null
+    this.speculativePromise = null
   }
 
   private pruneReservoir(countTurnChars: (turn: AgentTurn) => number): void {
@@ -277,6 +439,10 @@ export class AgentContextCoordinator {
   }
 
   resetSessionState(): void {
+    this.cancelSpeculativeCompaction()
+    this.speculativeArtifact = null
+    this.consecutiveModelSummaryFailures = 0
+    this.lastModelResponseTimestamp = 0
     this.setCompactionState(null)
     this.forceCompactionBeforeNextCall = false
     this.contextLimitRetry = false
@@ -285,6 +451,8 @@ export class AgentContextCoordinator {
   }
 
   destroy(): void {
+    this.cancelSpeculativeCompaction()
+    this.speculativeArtifact = null
     this.compactionAbortController?.abort()
     if (this.compactionHeartbeat) clearInterval(this.compactionHeartbeat)
     this.compactionHeartbeat = null

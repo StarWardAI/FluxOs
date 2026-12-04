@@ -1,5 +1,13 @@
 import type { SpawnOptions } from 'node:child_process'
-export { createProcessTerminator, terminateOwnedProcess, type ProcessTerminationReceipt } from './processTermination'
+export {
+  createProcessTerminator,
+  processIsAlive,
+  queryProcessStartSignature,
+  terminateOwnedProcess,
+  type CreateProcessTerminatorOptions,
+  type ProcessIdentity,
+  type ProcessTerminationReceipt,
+} from './processTermination'
 
 export interface ShellSpec {
   command: string

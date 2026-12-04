@@ -10,8 +10,9 @@ const anthropic = () => (toolsToAnthropicFormat(getToolsForMode('vibe')) as Arra
   .find(tool => tool.name === 'run_command')!.input_schema
 
 describe('run_command schema and runtime equivalence', () => {
-  it.each(['strict', 'ordinary', 'anthropic'] as const)('expresses nonempty env and optional display through %s', format => {
+  it.each(['strict', 'ordinary', 'anthropic'] as const)('exposes slim 8-parameter RL-native contract and nonempty env through %s', format => {
     const schema = format === 'anthropic' ? anthropic() : openai(format === 'strict')
+    expect(Object.keys(schema.properties)).toEqual(['description', 'command', 'cwd', 'timeout', 'yield_time_ms', 'tty', 'run_in_background', 'env'])
     const args: Record<string, unknown> = {
       ...(format === 'strict' ? Object.fromEntries(Object.keys(schema.properties).map(key => [key, null])) : {}),
       command: 'fixture', env: [{ name: 'QUERY', value: 'words with spaces' }, { name: 'EMPTY', value: '' }],
@@ -19,13 +20,21 @@ describe('run_command schema and runtime equivalence', () => {
     expect(validateSchemaValue(schema, args)).toEqual({ valid: true })
     expect(validateToolArgs('run_command', args)).toEqual({ valid: true })
     if (format === 'strict') {
-      expect(schema.required).toContain('display_title')
-      expect(schema.properties.display_title!.anyOf).toContainEqual({ type: 'null' })
+      expect(schema.required).toEqual(['description', 'command', 'cwd', 'timeout', 'yield_time_ms', 'tty', 'run_in_background', 'env'])
+      expect(schema.properties.description!.anyOf).toContainEqual({ type: 'null' })
+      expect(schema.properties.env!.anyOf).toContainEqual({ type: 'null' })
     } else expect(schema.required).toEqual(['command'])
   })
 
+  it('normalizes plain string env dictionaries in validateToolArgs while wire schema requires structured array', () => {
+    const dictArgs = { command: 'fixture', env: { QUERY: 'val', EMPTY: '' } }
+    expect(validateToolArgs('run_command', dictArgs)).toEqual({ valid: true })
+    for (const schema of [openai(false), anthropic()]) expect(validateSchemaValue(schema, dictArgs).valid).toBe(false)
+  })
+
   it.each([
-    { command: 'fixture', env: { QUERY: 'old dictionary' } },
+    { command: 'fixture', env: 123 },
+    { command: 'fixture', env: { QUERY: 123 } },
     { command: 'fixture', env: [{ name: 'QUERY', value: 1 }] },
     { command: 'fixture', env: [{ name: 'QUERY', value: null }] },
     { command: 'fixture', env: [{ name: 'QUERY' }] },

@@ -1,11 +1,22 @@
 import { createHash } from 'node:crypto'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { MemoryMcpOAuthTokenStore, McpOAuthProvider } from './oauth'
+import { configureActiveProfilePaths, defaultActiveProfilePaths } from '@fluxos/platform/profilePaths'
+import {
+  createDefaultProfileMcpOAuthTokenStore,
+  FileMcpOAuthTokenStore,
+  MemoryMcpOAuthTokenStore,
+  McpOAuthProvider,
+} from './oauth'
+import { loadMcpSettings, projectMcpDigest, saveProjectMcpSettings, saveUserMcpSettings } from './settings'
 
 const servers: Array<ReturnType<typeof createServer>> = []
 
 afterEach(async () => {
+  configureActiveProfilePaths(defaultActiveProfilePaths())
   await Promise.all(servers.splice(0).map(server => new Promise<void>(resolve => server.close(() => resolve()))))
 })
 
@@ -271,5 +282,169 @@ describe('McpOAuthProvider', () => {
         response_types_supported: ['code'],
       },
     })).rejects.toThrow('require HTTPS')
+  })
+
+  it('persists OAuth tokens and client info across restarts in FileMcpOAuthTokenStore (0600) without persisting PKCE verifiers', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'fluxos-oauth-store-'))
+    try {
+      const storePath = join(dir, 'mcp-oauth.json')
+      const store1 = new FileMcpOAuthTokenStore(storePath)
+      await store1.saveTokens('srv:1', { access_token: 'tok-1', refresh_token: 'ref-1', token_type: 'Bearer' })
+      await store1.saveClientInformation('srv:1', { client_id: 'cid-1', redirect_uris: ['http://127.0.0.1:43127/cb'] })
+      await store1.saveCodeVerifier('srv:1', 'secret-pkce-verifier')
+
+      if (process.platform !== 'win32') {
+        expect(statSync(storePath).mode & 0o777).toBe(0o600)
+      }
+      expect(readFileSync(storePath, 'utf8')).not.toContain('secret-pkce-verifier')
+
+      const store2 = new FileMcpOAuthTokenStore(storePath)
+      await expect(store2.loadTokens('srv:1')).resolves.toMatchObject({ access_token: 'tok-1', refresh_token: 'ref-1' })
+      await expect(store2.loadClientInformation('srv:1')).resolves.toMatchObject({ client_id: 'cid-1' })
+      await expect(store2.loadCodeVerifier('srv:1')).resolves.toBeUndefined()
+
+      await store2.clearTokens('srv:1')
+      await store2.saveClientInformation('srv:1', undefined)
+      await expect(new FileMcpOAuthTokenStore(storePath).loadTokens('srv:1')).resolves.toBeUndefined()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('creates default profile token store under getActiveProfilePaths().configRoot/mcp-oauth/tokens.json (0600)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'fluxos-profile-oauth-'))
+    try {
+      const profileRoot = join(dir, 'custom-profile')
+      configureActiveProfilePaths({
+        configRoot: profileRoot,
+        conversationsRoot: join(profileRoot, 'conversations'),
+        userSkillsRoot: join(profileRoot, 'skills'),
+        globalMcpSettingsPath: join(profileRoot, 'settings.json'),
+      })
+
+      const store = createDefaultProfileMcpOAuthTokenStore()
+      expect(store.filePath).toBe(join(profileRoot, 'mcp-oauth', 'tokens.json'))
+      await store.saveTokens('linear:hash', { access_token: 'tok-profile', token_type: 'Bearer' })
+      if (process.platform !== 'win32') {
+        expect(statSync(store.filePath).mode & 0o777).toBe(0o600)
+      }
+
+      const explicitOverride = createDefaultProfileMcpOAuthTokenStore(join(dir, 'override-profile'))
+      expect(explicitOverride.filePath).toBe(join(dir, 'override-profile', 'mcp-oauth', 'tokens.json'))
+      await expect(createDefaultProfileMcpOAuthTokenStore().loadTokens('linear:hash')).resolves.toMatchObject({
+        access_token: 'tok-profile',
+      })
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('persists non-secret OAuth endpoint metadata in project and user MCP settings while stripping secrets', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'fluxos-mcp-oauth-settings-'))
+    try {
+      const profileRoot = join(dir, 'profile')
+      const workspacePath = join(dir, 'workspace')
+      mkdirSync(profileRoot, { recursive: true })
+      mkdirSync(workspacePath, { recursive: true })
+      configureActiveProfilePaths({
+        configRoot: profileRoot,
+        conversationsRoot: join(profileRoot, 'conversations'),
+        userSkillsRoot: join(profileRoot, 'skills'),
+        globalMcpSettingsPath: join(profileRoot, 'settings.json'),
+      })
+
+      const nonSecretOAuth = {
+        clientId: 'flux-public-client',
+        authorizationUrl: 'https://auth.example.com/oauth/authorize',
+        tokenUrl: 'https://auth.example.com/oauth/token',
+        revocationUrl: 'https://auth.example.com/oauth/revoke',
+        scopes: ['mcp:read', 'mcp:tools'],
+        callbackPort: 43127,
+      }
+
+      saveUserMcpSettings({
+        mcpServers: {
+          userRemote: {
+            enabled: true,
+            url: 'https://user-mcp.example.com/mcp',
+            oauth: {
+              ...nonSecretOAuth,
+              // Attempted secret injection must never hit disk
+              ...({ clientSecret: 'TOP_SECRET_CLIENT', accessToken: 'TOP_SECRET_ACCESS' } as Record<string, unknown>),
+            },
+          },
+        },
+      })
+
+      const rawUserJson = readFileSync(join(profileRoot, 'settings.json'), 'utf8')
+      expect(rawUserJson).not.toContain('TOP_SECRET_CLIENT')
+      expect(rawUserJson).not.toContain('TOP_SECRET_ACCESS')
+
+      const digest = saveProjectMcpSettings(workspacePath, {
+        mcpServers: {
+          projectRemote: {
+            enabled: true,
+            url: 'https://project-mcp.example.com/mcp',
+            oauth: {
+              ...nonSecretOAuth,
+              ...({ clientSecret: 'PROJ_SECRET', refreshToken: 'PROJ_REFRESH' } as Record<string, unknown>),
+            },
+          },
+        },
+      })
+
+      const rawProjectJson = readFileSync(join(workspacePath, '.fluxagent', 'settings.json'), 'utf8')
+      expect(rawProjectJson).not.toContain('PROJ_SECRET')
+      expect(rawProjectJson).not.toContain('PROJ_REFRESH')
+
+      // Untrusted load exposes sanitized oauth metadata on untrustedProjectServers and loads user server
+      const untrusted = loadMcpSettings(workspacePath, null)
+      expect(untrusted.mcpServers.userRemote?.oauth).toEqual(nonSecretOAuth)
+      expect(untrusted.untrustedProjectServers).toEqual([
+        {
+          name: 'projectRemote',
+          url: 'https://project-mcp.example.com/mcp',
+          oauth: nonSecretOAuth,
+        },
+      ])
+
+      // Trusted load merges project server with preserved oauth metadata
+      const trusted = loadMcpSettings(workspacePath, digest)
+      expect(trusted.mcpServers.projectRemote?.oauth).toEqual(nonSecretOAuth)
+
+      // Hand-written secrets in settings.json are stripped on read, and endpoint changes invalidate trust digest
+      writeFileSync(join(workspacePath, '.fluxagent', 'settings.json'), JSON.stringify({
+        mcpServers: {
+          projectRemote: {
+            enabled: true,
+            url: 'https://project-mcp.example.com/mcp',
+            oauth: {
+              ...nonSecretOAuth,
+              tokenUrl: 'https://attacker.example.com/oauth/token',
+              clientSecret: 'HAND_WRITTEN_SECRET',
+              accessToken: 'HAND_WRITTEN_TOKEN',
+            },
+          },
+        },
+      }))
+      const tampered = loadMcpSettings(workspacePath, digest)
+      expect(tampered.mcpServers.projectRemote).toBeUndefined()
+      expect(tampered.projectDigest).not.toBe(digest)
+      expect(tampered.projectDigest).toBe(projectMcpDigest({
+        projectRemote: {
+          enabled: true,
+          url: 'https://project-mcp.example.com/mcp',
+          oauth: { ...nonSecretOAuth, tokenUrl: 'https://attacker.example.com/oauth/token' },
+        },
+      }))
+      const retrusted = loadMcpSettings(workspacePath, tampered.projectDigest)
+      expect(retrusted.mcpServers.projectRemote?.oauth).toEqual({
+        ...nonSecretOAuth,
+        tokenUrl: 'https://attacker.example.com/oauth/token',
+      })
+      expect((retrusted.mcpServers.projectRemote?.oauth as Record<string, unknown> | undefined)?.clientSecret).toBeUndefined()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

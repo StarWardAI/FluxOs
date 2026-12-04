@@ -1,5 +1,5 @@
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
-import { extname, join, relative } from 'node:path'
+import { basename, extname, join, relative, sep } from 'node:path'
 import { isWithinRoot, resolveWorkspaceContainedPath } from '../scopeGuard'
 
 export type FindingSeverity = 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW'
@@ -169,11 +169,75 @@ const RULES: readonly SecRule[] = [
 
 const SKIPPED_DIRS = new Set([
   '.git', 'node_modules', 'dist', 'dist-desktop', 'build', 'coverage', '.next', '.turbo', 'vendor', 'venv', '.venv', 'target', 'release',
+  '.ssh', '.gnupg', '.aws', '.kube', '.azure', '.gcloud', '.fluxagent',
+])
+
+const SAFE_ENV_TEMPLATE_NAMES = new Set([
+  '.env.example',
+  '.env.sample',
+  '.env.template',
+  '.env.defaults',
+])
+
+const SENSITIVE_CREDENTIAL_FILENAMES = new Set([
+  'connections.secrets.json',
+  'id_rsa',
+  'id_dsa',
+  'id_ecdsa',
+  'id_ed25519',
+  '.netrc',
+  '.npmrc',
+  '.pypirc',
+  '.git-credentials',
+  '.vault-token',
+])
+
+const SENSITIVE_KEY_EXTENSIONS = new Set([
+  '.pem',
+  '.key',
+  '.p12',
+  '.pfx',
+  '.kdbx',
 ])
 
 const SCANNABLE_EXT = new Set([
   '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.py', '.rb', '.php', '.go', '.java', '.json', '.yml', '.yaml', '.env', '.toml', '.sh',
 ])
+
+function isSensitiveSecretPath(workspaceRoot: string, candidatePath: string): boolean {
+  const rel = relative(workspaceRoot, candidatePath)
+  const segments = (rel ? rel.split(sep) : [basename(candidatePath)]).map(s => s.toLowerCase())
+  for (let i = 0; i < segments.length - 1; i += 1) {
+    if (SKIPPED_DIRS.has(segments[i]!)) return true
+  }
+  const lowerBase = basename(candidatePath).toLowerCase()
+  if (SENSITIVE_CREDENTIAL_FILENAMES.has(lowerBase)) return true
+  if (lowerBase.startsWith('.env') && !SAFE_ENV_TEMPLATE_NAMES.has(lowerBase)) return true
+  if (SENSITIVE_KEY_EXTENSIONS.has(extname(lowerBase))) return true
+  return false
+}
+
+export function redactSecretsInSnippet(rawLine: string): string {
+  return rawLine
+    .trim()
+    .replace(
+      /-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----[^\r\n]*/g,
+      '-----BEGIN PRIVATE KEY----- [REDACTED]',
+    )
+    .replace(
+      /\b(AKIA|ghp_|github_pat_|sk-live-|sk-proj-|xox[baprs]-)[A-Za-z0-9_-]{8,}\b/g,
+      (_full, prefix: string) => `${prefix}****[REDACTED]`,
+    )
+    .replace(
+      /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi,
+      '$1****[REDACTED]',
+    )
+    .replace(
+      /((?:password|passwd|secret|api[_-]?key|access[_-]?token|private[_-]?key)\s*[:=]\s*['"])([^'"]{6,})(['"])/gi,
+      '$1****[REDACTED]$3',
+    )
+    .slice(0, 180)
+}
 
 function collectFiles(
   targetPath: string,
@@ -193,6 +257,7 @@ function collectFiles(
     return out
   }
   if (!isWithinRoot(workspaceRoot, canonical)) return out
+  if (isSensitiveSecretPath(workspaceRoot, canonical)) return out
   if (stat.isFile()) {
     if (stat.size <= 512 * 1024) out.push(canonical)
     return out
@@ -203,12 +268,18 @@ function collectFiles(
   try { entries = readdirSync(canonical, { withFileTypes: true }) } catch { return out }
   for (const entry of entries) {
     if (out.length >= maxFiles) break
-    if (SKIPPED_DIRS.has(entry.name) || entry.isSymbolicLink()) continue
+    if (SKIPPED_DIRS.has(entry.name) || SKIPPED_DIRS.has(entry.name.toLowerCase()) || entry.isSymbolicLink()) continue
     const full = join(canonical, entry.name)
     if (entry.isDirectory()) collectFiles(full, workspaceRoot, maxFiles, out, visitedDirs)
     else if (entry.isFile()) {
+      if (isSensitiveSecretPath(workspaceRoot, full)) continue
       const ext = extname(entry.name).toLowerCase()
-      if ((SCANNABLE_EXT.has(ext) || entry.name.startsWith('.env')) && !entry.name.endsWith('.test.ts') && !entry.name.endsWith('.spec.ts')) {
+      const lowerName = entry.name.toLowerCase()
+      if (
+        (SCANNABLE_EXT.has(ext) || SAFE_ENV_TEMPLATE_NAMES.has(lowerName))
+        && !lowerName.endsWith('.test.ts')
+        && !lowerName.endsWith('.spec.ts')
+      ) {
         try {
           if (lstatSync(full).size <= 512 * 1024) out.push(full)
         } catch {}
@@ -281,7 +352,7 @@ export function runCodeSecScan(options: CodeSecScanOptions): {
             title: rule.title,
             file: rel,
             line: index + 1,
-            snippet: line.trim().slice(0, 180),
+            snippet: redactSecretsInSnippet(line),
             remediation: rule.remediation,
           })
           if (findings.length >= maxFindings) break

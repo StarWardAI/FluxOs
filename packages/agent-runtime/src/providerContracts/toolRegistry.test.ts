@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { getToolByName, getToolsForMode, validateToolArgs } from '@fluxos/tools/toolRegistry'
+import { getResidentToolsForMode, getToolByName, getToolsForMode, validateToolArgs } from '@fluxos/tools/toolRegistry'
 import { toolsToAnthropicFormat, toolsToOpenAIFormat } from '@fluxos/models/toolSchemas'
 
 describe('shell concurrency boundary', () => {
@@ -48,7 +48,16 @@ describe('tool mode boundaries', () => {
     expect(readFile.function.parameters.properties.offset.anyOf).toContainEqual({ type: 'null' })
     expect(multiEdit.function.parameters.properties.edits.items.additionalProperties).toBe(false)
     expect(createTasks.function.parameters.properties.tasks.items.required).toContain('parent_id')
-    expect(runCommand.function.parameters.required).toEqual(expect.arrayContaining(['display_kind', 'display_title']))
+    expect(runCommand.function.parameters.required).toEqual([
+      'description', 'command', 'cwd', 'timeout', 'yield_time_ms', 'tty', 'run_in_background', 'env',
+    ])
+
+    const vibeResident = getResidentToolsForMode('vibe').map(tool => tool.name)
+    const planResident = getResidentToolsForMode('plan').map(tool => tool.name)
+    expect(vibeResident).toHaveLength(15)
+    expect(planResident).toEqual(vibeResident)
+    expect(vibeResident).toEqual(expect.arrayContaining(['read_terminal', 'wait_agents']))
+    expect(vibeResident).not.toContain('read_tool_result')
   })
 
   it('includes array item schemas for Anthropic and rejects extra arguments', () => {

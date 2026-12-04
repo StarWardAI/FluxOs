@@ -1,4 +1,5 @@
 export * from './agentTypes'
+export * from './sandboxTypes'
 export * from './browserTypes'
 export * from './computerTypes'
 export * from './memoryTypes'
@@ -31,5 +32,7 @@ export type { CodeNavigationRequest, CodeNavigationResult, CodeLocation } from '
 export * from './modelUsage'
 
 export * from './childAgentTypes'
+export * from './hookTypes'
+export * from './swarmTypes'
 
 export type { ToolAccessContract, ToolResourceAccess, HostToolPolicy, ToolPermissionContext } from './toolAccess'

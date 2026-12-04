@@ -8,7 +8,7 @@ export interface BundledPlugin {
 }
 
 export const BUNDLED_PLUGINS: BundledPlugin[] = [{
-  enabledByDefault: true,
+  enabledByDefault: false,
   manifest: {
     id: 'fluxagent.office-workagent',
     name: '全能办公工作代理',

@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { existsSync, mkdirSync, realpathSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { PLUGIN_PERMISSIONS, type PluginManifest, type PluginPermission } from '@fluxos/contracts/pluginTypes'
+import { compileMacosSeatbeltPolicy } from '@fluxos/platform/sandbox'
 import { assertApprovedPluginPermissions } from './pluginManifestValidation'
 
 interface PendingInvocation {
@@ -19,21 +20,73 @@ export interface PluginHostOptions {
   workspacePath: string
   storagePath: string
   approvedPermissions: PluginPermission[]
+  allowNodePermissionFallback?: boolean
   onCrash?(message: string): void
 }
 
 const SUPPORTED_CODE_PERMISSIONS = new Set<PluginPermission>(PLUGIN_PERMISSIONS)
 
+export function computeRuntimeExecutableReadableRoots(execPath = process.execPath): string[] {
+  const roots = new Set<string>()
+  const resolvedExec = resolve(execPath)
+  roots.add(resolvedExec)
+  roots.add(dirname(resolvedExec))
+
+  let realExec = resolvedExec
+  try {
+    realExec = realpathSync(resolvedExec)
+    roots.add(realExec)
+    roots.add(dirname(realExec))
+  } catch {
+    // Keep lexical execPath fallback when realpath fails
+  }
+
+  // If running inside a macOS .app bundle (e.g. Electron / FluxAgent.app), allow the outermost .app bundle root
+  // so dyld can load Electron Framework.framework, ICU data, and V8 snapshots without opening user directories.
+  const appMatch = /^(\/[^]+?\.app)(?:\/|$)/.exec(realExec)
+  if (appMatch?.[1]) {
+    roots.add(appMatch[1])
+  }
+
+  // If running from a standard Unix/Node prefix `<prefix>/bin/node` (e.g. ~/.local/opt/node-v24/... or Homebrew Cellar),
+  // include `<prefix>` so Node's adjacent `lib/` and `share/` assets are readable.
+  const execBinDir = dirname(realExec)
+  if (basename(execBinDir) === 'bin') {
+    const installPrefix = dirname(execBinDir)
+    if (installPrefix && installPrefix !== '/' && installPrefix !== '/usr') {
+      roots.add(installPrefix)
+    }
+  }
+
+  // Homebrew-linked Node binaries dynamically link against Cellar/opt dylibs whose realpaths sit outside /opt/homebrew/lib.
+  for (const brewDir of ['/opt/homebrew/Cellar', '/opt/homebrew/opt', '/usr/local/Cellar', '/usr/local/opt']) {
+    if (existsSync(brewDir)) {
+      roots.add(brewDir)
+    }
+  }
+
+  return [...roots]
+}
+
 export function codePluginHostUnavailableReason(options: {
   platform?: NodeJS.Platform
   sandboxExecAvailable?: boolean
   allowedNodeEnvironmentFlags?: { has(value: string): boolean }
+  allowNodePermissionFallback?: boolean
 } = {}): string | undefined {
   const platform = options.platform || process.platform
-  if (platform !== 'darwin') return `Code plugins are unavailable on ${platform}; only declarative plugins are supported`
+  const flags = options.allowedNodeEnvironmentFlags || process.allowedNodeEnvironmentFlags
+  if (platform !== 'darwin') {
+    if (options.allowNodePermissionFallback) {
+      if (!flags.has('--permission') || !flags.has('--allow-fs-read')) {
+        return 'This Node runtime cannot enforce plugin filesystem permissions'
+      }
+      return undefined
+    }
+    return `Code plugins are unavailable on ${platform}; only declarative plugins are supported`
+  }
   const sandboxExecAvailable = options.sandboxExecAvailable ?? existsSync('/usr/bin/sandbox-exec')
   if (!sandboxExecAvailable) return 'Code plugins require the macOS sandbox host, but sandbox-exec is unavailable'
-  const flags = options.allowedNodeEnvironmentFlags || process.allowedNodeEnvironmentFlags
   if (!flags.has('--permission') || !flags.has('--allow-fs-read')) return 'This Node runtime cannot enforce plugin filesystem permissions'
   return undefined
 }
@@ -63,11 +116,13 @@ export class PluginHostProcess {
     if (!manifestMain) return
     const unsupported = unsupportedCodePermissions(this.options.manifest.permissions)
     if (unsupported.length > 0) throw new Error(`Code activation is blocked because these permissions are not implemented: ${unsupported.join(', ')}`)
-    const unavailableReason = codePluginHostUnavailableReason()
+    const unavailableReason = codePluginHostUnavailableReason({
+      allowNodePermissionFallback: this.options.allowNodePermissionFallback,
+    })
     if (unavailableReason) throw new Error(unavailableReason)
     const pluginDirectory = realpathSync(resolve(this.options.pluginDirectory))
     const mainPath = resolve(pluginDirectory, manifestMain)
-    const runnerPath = realpathSync(fileURLToPath(new URL('./pluginHostChild.mjs', import.meta.url)))
+    const runnerPath = realpathSync(fileURLToPath(new URL('./pluginHostChild.mjs', import.meta.url)).replace(/\.asar([\\/])/, '.asar.unpacked$1'))
     const approved = new Set(this.options.approvedPermissions)
     const readPaths = [runnerPath, pluginDirectory]
     const workspacePath = realpathSync(resolve(this.options.workspacePath))
@@ -89,15 +144,77 @@ export class PluginHostProcess {
     // (`(deny network*)` unless `network` permission is approved). Node's `--permission`
     // flag restricts fs/child_process/worker; `--allow-net` is not a Node CLI flag.
     nodeArgs.push(runnerPath, this.options.manifest.id, this.options.conversationId, pluginDirectory, mainPath, workspacePath, storagePath, JSON.stringify([...approved]), JSON.stringify(this.options.manifest))
-    const sandboxProfile = approved.has('network') ? '(version 1)\n(allow default)' : '(version 1)\n(allow default)\n(deny network*)'
     const environment: NodeJS.ProcessEnv = {}
-    for (const key of ['PATH', 'TMPDIR', 'TMP', 'TEMP', 'LANG', 'LC_ALL']) if (process.env[key]) environment[key] = process.env[key]
-    if (process.versions.electron) environment.ELECTRON_RUN_AS_NODE = '1'
-    const child = spawn('/usr/bin/sandbox-exec', ['-p', sandboxProfile, process.execPath, ...nodeArgs], {
-      cwd: pluginDirectory,
-      env: environment,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    })
+    for (const key of ['PATH', 'PATHEXT', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'TMPDIR', 'TMP', 'TEMP', 'LANG', 'LC_ALL']) {
+      if (process.env[key]) environment[key] = process.env[key]
+    }
+    if (process.versions.electron) {
+      environment.ELECTRON_RUN_AS_NODE = '1'
+      environment.ELECTRON_NO_ASAR = '1'
+    }
+
+    let child: ChildProcessWithoutNullStreams
+    if (process.platform === 'darwin') {
+      const explicitReadableRoots = [
+        ...new Set([
+          ...readPaths,
+          ...computeRuntimeExecutableReadableRoots(process.execPath),
+        ]),
+      ]
+      const compiledSeatbelt = compileMacosSeatbeltPolicy({
+        sessionTag: `FLUXPLG_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+        profile: approved.has('filesystem.write') ? 'workspace-write' : 'read-only',
+        workspaceRoot: workspacePath,
+        scratchDir: pluginDirectory,
+        omitScratchDir: true,
+        explicitReadableRoots,
+        config: {
+          enabled: true,
+          failIfUnavailable: true,
+          autoAllowSandboxedCommands: false,
+          allowUnsandboxedCommands: false,
+          excludedCommands: [],
+          filesystem: {
+            writableRoots: approved.has('storage') ? [storagePath] : [],
+            denyWrite: ['.fluxagent'],
+            denyRead: [],
+            allowRead: [],
+            allowGitConfig: false,
+          },
+          network: {
+            mode: approved.has('network') ? 'open' : 'isolated',
+            allowedDomains: [],
+            deniedDomains: [],
+            allowLocalBinding: approved.has('network'),
+            allowUnixSockets: [],
+          },
+        },
+      })
+      // macOS dyld opens `/` (literal "/") during bootstrap and realpath() probes metadata on
+      // symlink targets (needing ENOENT rather than EPERM on dangling links); file-read-data
+      // remains strictly locked to explicitReadableRoots + systemReadPaths.
+      const pluginSeatbeltPolicy = `${compiledSeatbelt.policy}\n(allow file-read-metadata)\n(allow file-read-data (literal "/"))`
+      child = spawn(
+        compiledSeatbelt.executable,
+        ['-p', pluginSeatbeltPolicy, ...compiledSeatbelt.parameterArgs, '--', process.execPath, ...nodeArgs],
+        {
+          cwd: pluginDirectory,
+          env: environment,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        },
+      )
+    } else {
+      child = spawn(
+        process.execPath,
+        nodeArgs,
+        {
+          cwd: pluginDirectory,
+          env: environment,
+          stdio: ['pipe', 'pipe', 'pipe'],
+          windowsHide: true,
+        },
+      )
+    }
     this.child = child
     this.exitPromise = new Promise(resolveExit => child.once('close', resolveExit))
     this.readyPromise = new Promise<void>((resolveReady, rejectReady) => {

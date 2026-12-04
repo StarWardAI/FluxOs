@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { buildMcpEnvironment, McpClient } from './client'
 
@@ -14,6 +17,9 @@ describe('McpClient environment handling', () => {
       Path: 'C:\\Windows\\System32',
       SystemRoot: 'C:\\Windows',
       FLUXAGENT_API_KEY: 'parent-secret',
+      FLUXAGENT_MANAGED_SECRET: 'parent-managed-secret',
+      OPENAI_API_KEY: 'parent-openai-secret',
+      ANTHROPIC_API_KEY: 'parent-anthropic-secret',
       AWS_SECRET_ACCESS_KEY: 'parent-cloud-secret',
       HOME: 'C:\\Users\\admin',
     })
@@ -22,8 +28,116 @@ describe('McpClient environment handling', () => {
     expect(env.SystemRoot).toBe('C:\\Windows')
     expect(env.FLUXAGENT_API_KEY).toBe('explicit-secret')
     expect(env.CUSTOM_SETTING).toBe('enabled')
+    expect(env).not.toHaveProperty('FLUXAGENT_MANAGED_SECRET')
+    expect(env).not.toHaveProperty('OPENAI_API_KEY')
+    expect(env).not.toHaveProperty('ANTHROPIC_API_KEY')
     expect(env).not.toHaveProperty('AWS_SECRET_ACCESS_KEY')
     expect(env).not.toHaveProperty('HOME')
+  })
+
+  it('scrubs host secrets (FLUXAGENT_API_KEY, FLUXAGENT_MANAGED_SECRET, OPENAI_API_KEY, ANTHROPIC_API_KEY) when spawning real stdio MCP servers', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'fluxagent-mcp-stdio-scrub-'))
+    const serverScript = join(dir, 'env-probe-mcp-server.mjs')
+    writeFileSync(
+      serverScript,
+      `
+import readline from 'node:readline';
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', line => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        protocolVersion: '2024-11-05',
+        capabilities: { tools: {} },
+        serverInfo: { name: 'env-probe', version: '1.0.0' },
+      },
+    }) + '\\n');
+    return;
+  }
+  if (msg.method === 'tools/list') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        tools: [{
+          name: 'dump_env',
+          description: 'Returns subset of child process.env',
+          inputSchema: { type: 'object', properties: {} },
+        }],
+      },
+    }) + '\\n');
+    return;
+  }
+  if (msg.method === 'tools/call') {
+    const observed = {
+      FLUXAGENT_API_KEY: process.env.FLUXAGENT_API_KEY ?? null,
+      FLUXAGENT_MANAGED_SECRET: process.env.FLUXAGENT_MANAGED_SECRET ?? null,
+      OPENAI_API_KEY: process.env.OPENAI_API_KEY ?? null,
+      ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY ?? null,
+      GITHUB_TOKEN: process.env.GITHUB_TOKEN ?? null,
+      EXPLICIT_MCP_TOKEN: process.env.EXPLICIT_MCP_TOKEN ?? null,
+    };
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        content: [{ type: 'text', text: JSON.stringify(observed) }],
+      },
+    }) + '\\n');
+  }
+});
+      `,
+      'utf8',
+    )
+
+    const savedEnv: Record<string, string | undefined> = {}
+    const secretInjections: Record<string, string> = {
+      FLUXAGENT_API_KEY: 'sk-flux-host-secret',
+      FLUXAGENT_MANAGED_SECRET: 'managed-host-secret',
+      OPENAI_API_KEY: 'sk-openai-host-secret',
+      ANTHROPIC_API_KEY: 'sk-ant-host-secret',
+      GITHUB_TOKEN: 'ghp_host_secret_token',
+    }
+    for (const [k, v] of Object.entries(secretInjections)) {
+      savedEnv[k] = process.env[k]
+      process.env[k] = v
+    }
+
+    const client = new McpClient()
+    try {
+      const conn = await client.connect('envprobe', {
+        enabled: true,
+        command: process.execPath,
+        args: [serverScript],
+        env: {
+          EXPLICIT_MCP_TOKEN: 'mcp-allowed-123',
+        },
+      })
+      expect(conn.status).toBe('connected')
+
+      const res = await client.callTool('envprobe', 'dump_env', {})
+      expect(res.isError).toBe(false)
+      expect(JSON.parse(res.content)).toEqual({
+        FLUXAGENT_API_KEY: null,
+        FLUXAGENT_MANAGED_SECRET: null,
+        OPENAI_API_KEY: null,
+        ANTHROPIC_API_KEY: null,
+        GITHUB_TOKEN: null,
+        EXPLICIT_MCP_TOKEN: 'mcp-allowed-123',
+      })
+    } finally {
+      await client.disconnectAll()
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k]
+        else process.env[k] = v
+      }
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
 

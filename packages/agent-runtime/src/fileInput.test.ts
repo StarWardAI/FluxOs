@@ -20,12 +20,20 @@ describe('file input admission through the real executor', () => {
   })
   afterEach(() => { engine.destroy(); rmSync(root, { recursive: true, force: true }) })
 
-  it('rejects empty, missing and null required paths through the actual batch preprocessing', async () => {
+  it('rejects empty, missing and null required paths on read_file while normalizing list_directory defaults to "."', async () => {
     const batch = (engine as unknown as { executeToolCalls(calls: ToolCall[]): Promise<ToolResult[]> }).executeToolCalls.bind(engine)
     const argsList = [{ path: '' }, {}, { path: null }]
-    const results = await batch(argsList.map((args, i) => ({ id: `bad-path-${i}`, name: 'list_directory', arguments: args })))
-    expect(results).toHaveLength(argsList.length)
-    for (const result of results) expect(result).toMatchObject({ isError: true, errorKind: 'validation' })
+    const rejected = await batch(argsList.map((args, i) => ({ id: `bad-path-${i}`, name: 'read_file', arguments: args })))
+    expect(rejected).toHaveLength(argsList.length)
+    for (const result of rejected) expect(result).toMatchObject({ isError: true, errorKind: 'validation' })
+
+    writeFileSync(join(root, 'sample.txt'), 'ok\n')
+    const listed = await batch(argsList.map((args, i) => ({ id: `list-default-${i}`, name: 'list_directory', arguments: args })))
+    expect(listed).toHaveLength(argsList.length)
+    for (const result of listed) {
+      expect(result.isError).toBe(false)
+      expect(result.output).toContain('sample.txt')
+    }
   })
 
   it.each(['write_file', 'replace_file'])('%s writes exactly zero bytes', async name => {

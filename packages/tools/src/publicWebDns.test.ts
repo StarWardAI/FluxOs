@@ -1,5 +1,6 @@
 import { lookup } from 'node:dns/promises'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { resolvePublicWebAddresses } from './publicWebDns'
 import { WebResearchService } from './webResearchService'
 
 vi.mock('node:dns/promises', () => ({ lookup: vi.fn() }))
@@ -84,5 +85,40 @@ describe('synthetic DNS recovery for public webpages', () => {
     controller.abort(new Error('caller stopped'))
     expect((await request).success).toBe(false)
     expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('blocks IPv4-mapped IPv6 loopback/private SSRF literals and DNS records while normalizing mapped public IPv4', async () => {
+    const signal = new AbortController().signal
+    for (const blockedMapped of [
+      '::ffff:127.0.0.1',
+      '[::ffff:127.0.0.1]',
+      '0:0:0:0:0:ffff:127.0.0.1',
+      '0:0:0:0:0:ffff:7f00:1',
+      '::ffff:10.0.0.1',
+      '::ffff:169.254.169.254',
+      '0000:0000:0000:0000:0000:ffff:c0a8:0101',
+      '64:ff9b::127.0.0.1',
+      '::ffff:0:127.0.0.1',
+    ]) {
+      await expect(resolvePublicWebAddresses(blockedMapped, signal)).rejects.toThrow(/private-network/)
+    }
+
+    for (const blockedUrl of [
+      'http://[::ffff:127.0.0.1]/admin',
+      'http://[0:0:0:0:0:ffff:127.0.0.1]/admin',
+      'http://[0:0:0:0:0:ffff:169.254.169.254]/latest/meta-data',
+    ]) {
+      const res = await new WebResearchService().fetchPages({ url: blockedUrl })
+      expect(res.success).toBe(false)
+      expect(res.error).toContain('private-network')
+    }
+
+    vi.mocked(lookup).mockResolvedValueOnce([{ address: '::ffff:127.0.0.1', family: 6 }])
+    expect((await new WebResearchService().fetchPages({ url: 'https://rebind.test/' })).success).toBe(false)
+
+    vi.mocked(lookup).mockResolvedValueOnce([{ address: '0:0:0:0:0:ffff:93.184.216.34', family: 6 }])
+    await expect(resolvePublicWebAddresses('dualstack.test', signal)).resolves.toEqual([
+      { address: '93.184.216.34', family: 4 },
+    ])
   })
 })

@@ -42,6 +42,18 @@
       "types": "./dist/editHelpers.d.ts",
       "import": "./dist/editHelpers.js"
     },
+    "./postEditDiagnostics": {
+      "types": "./dist/postEditDiagnostics.d.ts",
+      "import": "./dist/postEditDiagnostics.js"
+    },
+    "./repoMap": {
+      "types": "./dist/repoMap.d.ts",
+      "import": "./dist/repoMap.js"
+    },
+    "./workspaceCheckpointStore": {
+      "types": "./dist/workspaceCheckpointStore.d.ts",
+      "import": "./dist/workspaceCheckpointStore.js"
+    },
     "./gitService": {
       "types": "./dist/gitService.d.ts",
       "import": "./dist/gitService.js"
@@ -70,6 +82,10 @@
       "types": "./dist/memory/service.d.ts",
       "import": "./dist/memory/service.js"
     },
+    "./memory/sessionMemoryExtractor": {
+      "types": "./dist/memory/sessionMemoryExtractor.d.ts",
+      "import": "./dist/memory/sessionMemoryExtractor.js"
+    },
     "./memory/writer": {
       "types": "./dist/memory/writer.d.ts",
       "import": "./dist/memory/writer.js"
@@ -93,6 +109,10 @@
     "./runtimeTaskManager": {
       "types": "./dist/runtimeTaskManager.d.ts",
       "import": "./dist/runtimeTaskManager.js"
+    },
+    "./shellSecurity": {
+      "types": "./dist/shellSecurity.d.ts",
+      "import": "./dist/shellSecurity.js"
     },
     "./toolArgumentNormalization": {
       "types": "./dist/toolArgumentNormalization.d.ts",
@@ -118,14 +138,47 @@
       "types": "./dist/webSourceStore.d.ts",
       "import": "./dist/webSourceStore.js"
     },
+    "./codeNavigation": {
+      "types": "./dist/codeNavigation.d.ts",
+      "import": "./dist/codeNavigation.js"
+    },
     "./codeNavigationWorker": {
       "types": "./dist/codeNavigationWorker.d.ts",
       "import": "./dist/codeNavigationWorker.js",
       "require": "./dist/codeNavigationWorker.js"
     },
+    "./lsp/jsonRpcStdio": {
+      "types": "./dist/lsp/jsonRpcStdio.d.ts",
+      "import": "./dist/lsp/jsonRpcStdio.js"
+    },
+    "./lsp/lspManager": {
+      "types": "./dist/lsp/lspManager.d.ts",
+      "import": "./dist/lsp/lspManager.js"
+    },
+    "./fluxScript/fluxScriptRunner": {
+      "types": "./dist/fluxScript/fluxScriptRunner.d.ts",
+      "import": "./dist/fluxScript/fluxScriptRunner.js"
+    },
+    "./fluxScript/fluxScriptWorker": {
+      "types": "./dist/fluxScript/fluxScriptWorker.d.ts",
+      "import": "./dist/fluxScript/fluxScriptWorker.js",
+      "require": "./dist/fluxScript/fluxScriptWorker.js"
+    },
     "./toolOperationStore": {
       "types": "./dist/toolOperationStore.d.ts",
       "import": "./dist/toolOperationStore.js"
+    },
+    "./headTailBuffer": {
+      "types": "./dist/headTailBuffer.d.ts",
+      "import": "./dist/headTailBuffer.js"
+    },
+    "./shellSessionTracker": {
+      "types": "./dist/shellSessionTracker.d.ts",
+      "import": "./dist/shellSessionTracker.js"
+    },
+    "./ptyAdapter": {
+      "types": "./dist/ptyAdapter.d.ts",
+      "import": "./dist/ptyAdapter.js"
     }
   },
   "scripts": {

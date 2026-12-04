@@ -25,10 +25,10 @@ See [package architecture](docs/architecture/packages.md) for package ownership,
 
 | MIT FluxOs kernel | Apache-2.0 FluxAgent product |
 | --- | --- |
-| contracts, platform, models, tools, extensions, agent-runtime | Electron application and native browser/computer/terminal adapters |
+| contracts, platform, models, tools, extensions, agent-runtime, geek | Electron application, standalone TUI client and native browser/computer/terminal adapters |
 | conversations, profiles, presentation | workbench assembly, DOM renderer, remote protocol, desktop UI and product services |
 
-All nine core packages are MIT licensed, publishable, independently built and tested. The workspace root is private to npm so consumers use the domain package APIs. FluxAgent is maintained in a separate public Apache-2.0 repository and depends on these packages; this repository does not depend on FluxAgent.
+All ten core packages are MIT licensed, publishable, independently built and tested. The workspace root is private to npm so consumers use the domain package APIs. FluxAgent is maintained in separate public Apache-2.0 repositories and depends on these packages; this repository does not depend on FluxAgent.
 
 ## Compatibility
 

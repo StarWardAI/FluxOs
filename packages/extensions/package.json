@@ -19,9 +19,17 @@
       "types": "./dist/agents/loader.d.ts",
       "import": "./dist/agents/loader.js"
     },
+    "./hooks/hookEngine": {
+      "types": "./dist/hooks/hookEngine.d.ts",
+      "import": "./dist/hooks/hookEngine.js"
+    },
     "./mcp/client": {
       "types": "./dist/mcp/client.d.ts",
       "import": "./dist/mcp/client.js"
+    },
+    "./mcp/oauth": {
+      "types": "./dist/mcp/oauth.d.ts",
+      "import": "./dist/mcp/oauth.js"
     },
     "./mcp/paginatedClient": {
       "types": "./dist/mcp/paginatedClient.d.ts",

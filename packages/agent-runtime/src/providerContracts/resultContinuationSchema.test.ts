@@ -15,13 +15,21 @@ describe('continuation schema and access boundaries', () => {
     expect(validateToolArgs('read_tool_result', { source_id: 'id', offset: 0, limit: 16000 }).valid).toBe(true)
     expect(validateToolArgs('read_tool_result', { source_id: 'id', limit: 16001 }).valid).toBe(false)
   })
-  it('exposes both continuations consistently with read-only access metadata', () => {
+  it('exposes slim read_file wire schema, deferred read_tool_result, and resident read_terminal/wait_agents metadata', () => {
     const anthropic = toolsToAnthropicFormat(getToolsForMode('plan')) as any[]
     const openai = toolsToOpenAIFormat(getToolsForMode('plan'), { strict: true }) as any[]
-    expect(anthropic.find(tool => tool.name === 'read_file').input_schema.properties.byte_offset.type).toBe('integer')
-    expect(openai.find(tool => tool.function.name === 'read_file').function.parameters.properties.byte_offset.anyOf).toContainEqual(expect.objectContaining({ type: 'integer', minimum: 0 }))
-    for (const name of ['read_file', 'read_tool_result']) {
-      expect(getToolByName(name)).toMatchObject({ isReadOnly: true, access: { source: 'builtin' } })
+    const readFileAnthropic = anthropic.find(tool => tool.name === 'read_file').input_schema
+    const readFileOpenAI = openai.find(tool => tool.function.name === 'read_file').function.parameters
+    expect(Object.keys(readFileAnthropic.properties)).toEqual(['path', 'offset', 'limit'])
+    expect(readFileOpenAI.required).toEqual(['path', 'offset', 'limit'])
+    expect(readFileOpenAI.properties.offset.anyOf).toContainEqual({ type: 'null' })
+
+    expect(getToolByName('read_file')).toMatchObject({ isReadOnly: true, access: { source: 'builtin', exposure: 'resident' } })
+    expect(getToolByName('read_tool_result')).toMatchObject({ isReadOnly: true, access: { source: 'builtin', exposure: 'deferred' } })
+    expect(getToolByName('read_terminal')).toMatchObject({ isReadOnly: true, access: { source: 'builtin', exposure: 'resident' } })
+    expect(getToolByName('wait_agents')).toMatchObject({ isReadOnly: true, access: { source: 'builtin', exposure: 'resident' } })
+
+    for (const name of ['read_file', 'read_tool_result', 'read_terminal', 'wait_agents']) {
       expect(anthropic.some(tool => tool.name === name)).toBe(true)
       expect(openai.some(tool => tool.function.name === name)).toBe(true)
     }

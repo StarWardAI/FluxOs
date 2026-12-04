@@ -2,10 +2,11 @@ import type { TreeNode } from './types'
 import type { MemoryKind, MemoryScope } from './memoryTypes'
 import type { TerminalBufferResult, TerminalSessionInfo, TerminalStartCommandResult } from './terminalTypes'
 import type { RuntimeTaskPresentation } from './runtimeTaskTypes'
+import type { SandboxConfig, SandboxExecutionReceipt, SandboxRuntimeStatus } from './sandboxTypes'
 import type { ToolResult } from './agentTypes'
 import type { ToolRecovery } from './toolResultData'
-import type { CodeNavigationRequest, CodeNavigationResult } from './codeNavigation'
-export type { CodeNavigationRequest, CodeNavigationResult, CodeLocation } from './codeNavigation'
+import type { CodeNavigationRequest, CodeNavigationResult, RepoMapRequest, RepoMapResult } from './codeNavigation'
+export type { CodeNavigationRequest, CodeNavigationResult, CodeLocation, SupportedNavigationLanguage, RepoMapRequest, RepoMapResult } from './codeNavigation'
 
 export interface Result<T = any> {
   success: boolean
@@ -206,6 +207,11 @@ export interface CommandOutput {
   timedOut?: boolean
   aborted?: boolean
   truncated?: boolean
+  cwd?: string
+  previousCwd?: string
+  cwdChanged?: boolean
+  promotedToBackground?: boolean
+  sessionId?: string
   logPath?: string
   runtimeTaskId?: string
   outputBytes?: number
@@ -218,6 +224,30 @@ export interface CommandOutput {
     escalated: boolean
     error?: string
   }
+  /** OS-level kernel sandbox execution evidence and kernel violation telemetry. */
+  sandbox?: SandboxExecutionReceipt
+}
+
+export interface RunCommandOptions {
+  unsandboxed?: boolean
+  explicitCwd?: boolean
+  persistCwd?: boolean
+  yieldTimeMs?: number
+  tty?: boolean
+  promoteOnYield?: boolean
+  sessionKey?: string
+  sessionId?: string
+}
+
+export interface StartBackgroundCommandOptions {
+  preferPty?: boolean
+  tty?: boolean
+  unsandboxed?: boolean
+  explicitCwd?: boolean
+  sessionKey?: string
+  sessionId?: string
+  cols?: number
+  rows?: number
 }
 
 export interface RequestOptions {
@@ -264,6 +294,9 @@ export interface ToolExecutor {
   searchContentPage?(pattern: string, basePath: string, filePattern?: string, caseInsensitive?: boolean, options?: SearchContentOptions): Promise<Result<SearchContentPage>>
   searchContentBatch?(requests: SearchContentBatchRequest[]): Promise<Array<Result<SearchContentPage>>>
   navigateCode?(request: CodeNavigationRequest): Promise<Result<CodeNavigationResult>>
+  collectPostEditDiagnostics?(filePaths: readonly string[], timeoutMs?: number): Promise<{ formatted: string }>
+  buildRepoMap?(request: RepoMapRequest): Promise<Result<RepoMapResult>>
+  captureWorkspaceCheckpoint?(): Promise<{ treeHash: string; capturedAt: number } | null>
   webSearch?(query: Record<string, any>): Promise<Result<WebSearchResponse>>
   readWebSource?(query: { source_id: string; offset?: number; limit?: number; query?: string }): Promise<Result<Record<string, unknown>>>
   webFetch?(query: Record<string, any>): Promise<Result<WebFetchResponse>>
@@ -272,7 +305,8 @@ export interface ToolExecutor {
   memorySearchHistory?(query: { query: string; limit?: number; from?: number; to?: number }, signal?: AbortSignal): Promise<Result<any>>
   memoryReadHistory?(query: { conversationId: string; messageId: string; offset?: number }): Promise<Result<any>>
   memoryConsolidate?(generate: (prompt: string, maxTokens: number, signal: AbortSignal) => Promise<string>, signal: AbortSignal): Promise<boolean>
-  memoryMaintainContinuum?(generate: (prompt: string, maxTokens: number, signal: AbortSignal) => Promise<string>, signal: AbortSignal): Promise<boolean>
+  memoryMaintainContinuum?(generate: (prompt: string, maxTokens: number, signal: AbortSignal) => Promise<string>, signal: AbortSignal, sessionTurns?: readonly unknown[]): Promise<boolean>
+  addAllowedReadRoot?(dirPath: string): void
   memoryContinuumStatus?(): Promise<Result<any>>
   memoryRecall?(query: { depth: 'recent' | 'topic' | 'deep'; query?: string; entity?: string; date?: string; limit?: number }, signal?: AbortSignal): Promise<Result<any>>
   memoryQuery(query: Record<string, any>): Promise<Result<any>>
@@ -283,17 +317,20 @@ export interface ToolExecutor {
   memoryGetRelevantInjection?(query: Record<string, any>, signal?: AbortSignal): Promise<Result<any>>
 
   // Terminal operations
-  runCommand(command: string, cwd: string, env?: Record<string, string>, timeout?: number, approved?: boolean, signal?: AbortSignal, expectedExitCodes?: number[], presentation?: RuntimeTaskPresentation, reporter?: 'pytest' | 'auto-pytest'): Promise<Result<CommandOutput>>
+  getSandboxStatus?(): SandboxRuntimeStatus
+  setSandboxConfig?(config: SandboxConfig): void
+  getSandboxConfig?(): SandboxConfig
+  runCommand(command: string, cwd: string, env?: Record<string, string>, timeout?: number, approved?: boolean, signal?: AbortSignal, expectedExitCodes?: number[], presentation?: RuntimeTaskPresentation, reporter?: 'pytest' | 'auto-pytest', options?: RunCommandOptions): Promise<Result<CommandOutput>>
   readCommandLog?(taskId: string, conversationId: string, offset: number, maxBytes: number,
     authorize: (command: string, cwd: string) => void): Result<{ content: string; offset: number; nextOffset: number; eof: boolean; omittedBytes: number }>
   /** Execute a process while resolving its working directory through read access. */
   readOnlyProcess?(command: string, args: string[], cwd: string, env?: Record<string, string>, timeout?: number, signal?: AbortSignal): Promise<Result<CommandOutput>>
   runProcess?(command: string, args: string[], cwd: string, env?: Record<string, string>, timeout?: number, signal?: AbortSignal): Promise<Result<CommandOutput>>
   validateCommand?(command: string, cwd: string): Promise<Result<void>>
-  startBackgroundCommand?(command: string, cwd: string, env?: Record<string, string>, approved?: boolean, presentation?: RuntimeTaskPresentation, expectedExitCodes?: number[], signal?: AbortSignal): Promise<Result<TerminalStartCommandResult>>
-  ptyCreate?(options?: { shell?: string; cwd?: string; env?: Record<string, string>; presentation?: RuntimeTaskPresentation; expectedExitCodes?: number[]; signal?: AbortSignal }): Promise<Result<{ sessionId: string; session?: TerminalSessionInfo }>>
-  ptyWrite?(sessionId: string, data: string): Promise<Result<void>>
-  ptyGetBuffer?(sessionId: string, sinceSeq?: number): Promise<Result<string> & TerminalBufferResult>
+  startBackgroundCommand?(command: string, cwd: string, env?: Record<string, string>, approved?: boolean, presentation?: RuntimeTaskPresentation, expectedExitCodes?: number[], signal?: AbortSignal, options?: StartBackgroundCommandOptions): Promise<Result<TerminalStartCommandResult>>
+  ptyCreate?(options?: { shell?: string; cwd?: string; env?: Record<string, string>; cols?: number; rows?: number; tty?: boolean; presentation?: RuntimeTaskPresentation; expectedExitCodes?: number[]; signal?: AbortSignal; unsandboxed?: boolean }): Promise<Result<{ sessionId: string; session?: TerminalSessionInfo }>>
+  ptyWrite?(sessionId: string, data: string, options?: { unsandboxed?: boolean }): Promise<Result<void>>
+  ptyGetBuffer?(sessionId: string, sinceSeq?: number, waitMs?: number, signal?: AbortSignal): Promise<Result<string> & TerminalBufferResult>
   ptyInterruptCommand?(sessionId: string): Promise<Result<void>>
   ptyKill?(sessionId: string): Promise<Result<void>>
   ptyList?(): Promise<Result<TerminalSessionInfo[]>>

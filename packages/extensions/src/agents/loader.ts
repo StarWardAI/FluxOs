@@ -1,6 +1,7 @@
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from 'fs'
 import { isAbsolute, join, relative, resolve, sep } from 'path'
 import type { SubAgentDefinition, SubAgentThinking } from '@fluxos/contracts/subAgentTypes'
+import { getActiveProfilePaths } from '@fluxos/platform/profilePaths'
 
 // ── Frontmatter 解析 ──────────────────────────────────────────────
 
@@ -103,14 +104,28 @@ function parseFrontmatter(content: string): { meta: AgentFrontmatter; body: stri
 // ── Agent 加载 ────────────────────────────────────────────────────
 
 export interface LoadedAgent extends SubAgentDefinition {
-  source: 'project' | 'builtin'
+  source: 'project' | 'user' | 'builtin'
   filePath?: string
+  rawContent?: string
   color?: string
   skills?: string[]
 }
 
+export interface AgentLoadDiagnostic {
+  filePath: string
+  error: string
+}
+
+export interface LoadAgentsOptions {
+  /** Optional user-global agents directory (defaults to `<activeProfile.configRoot>/agents`, e.g. `~/.fluxagent/agents`). Set `false` to skip global loading. */
+  userAgentsDir?: string | false
+  /** Optional diagnostic callback invoked when an individual `.md` file fails parsing/validation and is skipped. */
+  onDiagnostic?: (diagnostic: AgentLoadDiagnostic) => void
+}
+
 const VALID_THINKING: Set<SubAgentThinking> = new Set(['disabled', 'high', 'max'])
 
+export const DEFAULT_SUB_AGENT_MAX_TURNS = 16
 export const SUB_AGENT_MAX_TURNS = { min: 1, max: 50 }
 export const SUB_AGENT_MAX_PARALLEL = { min: 1, max: 16 }
 export const SUB_AGENT_MAX_OUTPUT_TOKENS = { min: 256, max: 128_000 }
@@ -125,8 +140,24 @@ export const DEFAULT_SUB_AGENT_TOOL_NAMES = new Set([
   'web_search',
   'web_fetch',
   'read_web_source',
-  'write_research_report',
 ])
+
+const BUILTIN_TOOL_IDENTIFIER_RE = /^[a-z][a-z0-9_]*$/
+const MCP_NAME_SEGMENT_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/
+
+export function isValidSubAgentToolName(toolName: string): boolean {
+  const trimmed = toolName.trim()
+  if (!trimmed || trimmed.length > 160) return false
+  if (trimmed.includes('__')) {
+    const sepIdx = trimmed.indexOf('__')
+    if (sepIdx <= 0) return false
+    const serverName = trimmed.slice(0, sepIdx)
+    const memberName = trimmed.slice(sepIdx + 2)
+    if (!memberName || serverName.includes('__') || memberName.includes('__')) return false
+    return MCP_NAME_SEGMENT_RE.test(serverName) && MCP_NAME_SEGMENT_RE.test(memberName)
+  }
+  return BUILTIN_TOOL_IDENTIFIER_RE.test(trimmed)
+}
 
 export interface SubAgentConfigInput {
   maxTurns?: number
@@ -154,7 +185,7 @@ function assertIntegerRange(value: unknown, range: { min: number; max: number },
 }
 
 export function normalizeSubAgentConfig(input: SubAgentConfigInput, label = 'Subagent'): NormalizedSubAgentConfig {
-  const maxTurns = assertIntegerRange(input.maxTurns ?? 5, SUB_AGENT_MAX_TURNS, label + ' maxTurns')
+  const maxTurns = assertIntegerRange(input.maxTurns ?? DEFAULT_SUB_AGENT_MAX_TURNS, SUB_AGENT_MAX_TURNS, label + ' maxTurns')
   const maxParallel = assertIntegerRange(input.maxParallel ?? 4, SUB_AGENT_MAX_PARALLEL, label + ' maxParallel')
   const maxOutputTokens = input.maxOutputTokens === undefined
     ? undefined
@@ -164,8 +195,10 @@ export function normalizeSubAgentConfig(input: SubAgentConfigInput, label = 'Sub
     : assertIntegerRange(input.requestTimeoutMs, SUB_AGENT_REQUEST_TIMEOUT_MS, label + ' requestTimeoutMs')
   const allowedTools = input.allowedTools === undefined ? undefined : [...new Set(input.allowedTools.map(tool => String(tool).trim()).filter(Boolean))]
   if (allowedTools) {
-    const unknownTools = allowedTools.filter(tool => DEFAULT_SUB_AGENT_TOOL_NAMES.has(tool) === false)
-    if (unknownTools.length > 0) throw new Error(label + ' allowedTools contains unknown tool(s): ' + unknownTools.join(', '))
+    const invalidTools = allowedTools.filter(tool => !isValidSubAgentToolName(tool))
+    if (invalidTools.length > 0) {
+      throw new Error(label + ' allowedTools contains invalid or unknown tool(s): ' + invalidTools.join(', '))
+    }
   }
   const requiredToolCalls: Record<string, number> = {}
   if (input.requiredToolCalls !== undefined) {
@@ -175,8 +208,8 @@ export function normalizeSubAgentConfig(input: SubAgentConfigInput, label = 'Sub
     }
     for (const [tool, count] of entries) {
       const normalizedTool = String(tool).trim()
-      if (normalizedTool.length === 0 || DEFAULT_SUB_AGENT_TOOL_NAMES.has(normalizedTool) === false) {
-        throw new Error(label + ' requiredToolCalls references an unknown tool: ' + normalizedTool)
+      if (normalizedTool.length === 0 || !isValidSubAgentToolName(normalizedTool)) {
+        throw new Error(label + ' requiredToolCalls references an invalid or unknown tool: ' + normalizedTool)
       }
       if (typeof count !== 'number' || Number.isInteger(count) === false || count < SUB_AGENT_REQUIRED_TOOL_CALLS.minCount || count > SUB_AGENT_REQUIRED_TOOL_CALLS.maxCount) {
         throw new Error(label + ' requiredToolCalls count for ' + normalizedTool + ' is invalid')
@@ -201,7 +234,7 @@ export function normalizeSubAgentConfig(input: SubAgentConfigInput, label = 'Sub
 function mapToDefinition(
   meta: AgentFrontmatter,
   body: string,
-  source: 'project' | 'builtin',
+  source: 'project' | 'user' | 'builtin',
   filePath?: string,
 ): LoadedAgent {
   const name = typeof meta.name === 'string' ? meta.name.trim() : ''
@@ -238,29 +271,39 @@ function mapToDefinition(
   }
 }
 
-function loadAgentFromFile(filePath: string, source: 'project' | 'builtin'): LoadedAgent {
+function loadAgentFromFile(filePath: string, source: 'project' | 'user' | 'builtin'): LoadedAgent {
   const raw = readFileSync(filePath, 'utf-8')
   const { meta, body } = parseFrontmatter(raw)
-  return mapToDefinition(meta, body, source, filePath)
+  return { ...mapToDefinition(meta, body, source, filePath), rawContent: raw }
 }
 
-/**
- * 从 .fluxagent/agents/ 目录加载所有自定义代理定义
- */
-export function loadAgentsFromDir(workspacePath: string): LoadedAgent[] {
-  const agentsDir = join(workspacePath, '.fluxagent', 'agents')
-  if (existsSync(agentsDir) === false) return []
+let lastAgentLoadDiagnostics: AgentLoadDiagnostic[] = []
 
-  let workspaceReal: string
+export function getLastAgentLoadDiagnostics(): AgentLoadDiagnostic[] {
+  return [...lastAgentLoadDiagnostics]
+}
+
+function scanAgentsDirectory(
+  agentsDir: string,
+  containmentRoot: string,
+  source: 'project' | 'user',
+  emitDiagnostic: (diagnostic: AgentLoadDiagnostic) => void,
+): LoadedAgent[] {
+  if (!agentsDir || existsSync(agentsDir) === false) return []
+
+  let rootReal: string
+  let agentsReal: string
   let entries: string[]
   try {
-    workspaceReal = realpathSync(resolve(workspacePath))
+    rootReal = realpathSync(resolve(containmentRoot))
     const dirStat = lstatSync(agentsDir)
     if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return []
-    const agentsReal = realpathSync(agentsDir)
-    const relDir = relative(workspaceReal, agentsReal)
-    if (relDir === '..' || relDir.startsWith(`..${sep}`) || isAbsolute(relDir)) return []
-    entries = readdirSync(agentsReal)
+    agentsReal = realpathSync(agentsDir)
+    const relDir = relative(rootReal, agentsReal)
+    if (relDir !== '' && (relDir === '..' || relDir.startsWith(`..${sep}`) || isAbsolute(relDir))) {
+      return []
+    }
+    entries = readdirSync(agentsReal).slice().sort()
   } catch {
     return []
   }
@@ -268,20 +311,77 @@ export function loadAgentsFromDir(workspacePath: string): LoadedAgent[] {
   const agents: LoadedAgent[] = []
   for (const entry of entries) {
     if (entry.endsWith('.md') === false) continue
-    const fullPath = join(agentsDir, entry)
+    const fullPath = join(agentsReal, entry)
     let realFile: string
     try {
       const st = lstatSync(fullPath)
       if (st.isSymbolicLink() || st.isFile() === false || st.size > 512 * 1024) continue
       realFile = realpathSync(fullPath)
-      const relFile = relative(workspaceReal, realFile)
+      const relFile = relative(rootReal, realFile)
       if (relFile === '..' || relFile.startsWith(`..${sep}`) || isAbsolute(relFile)) continue
     } catch {
       continue
     }
-    agents.push(loadAgentFromFile(realFile, 'project'))
+    try {
+      agents.push(loadAgentFromFile(realFile, source))
+    } catch (error) {
+      emitDiagnostic({
+        filePath: realFile,
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
   }
   return agents
+}
+
+/**
+ * 从全局 `~/.fluxagent/agents/` 与工作区 `.fluxagent/agents/` 目录加载自定义代理定义（工作区同名优先）。
+ * 单个 `.md` 解析或配置校验失败只记录诊断并跳过，绝不抛出未捕获异常阻塞引擎启动。
+ */
+export function loadAgentsFromDir(
+  workspacePath: string,
+  options?: LoadAgentsOptions | string,
+): LoadedAgent[] {
+  const resolvedOptions: LoadAgentsOptions = typeof options === 'string'
+    ? { userAgentsDir: options }
+    : options ?? {}
+  const diagnostics: AgentLoadDiagnostic[] = []
+  const emitDiagnostic = (diagnostic: AgentLoadDiagnostic) => {
+    diagnostics.push(diagnostic)
+    resolvedOptions.onDiagnostic?.(diagnostic)
+  }
+
+  const userAgentsDir = resolvedOptions.userAgentsDir === false
+    ? undefined
+    : typeof resolvedOptions.userAgentsDir === 'string'
+      ? resolvedOptions.userAgentsDir
+      : join(getActiveProfilePaths().configRoot, 'agents')
+
+  const projectAgentsDir = workspacePath ? join(workspacePath, '.fluxagent', 'agents') : ''
+
+  let samePhysicalDir = false
+  if (userAgentsDir && projectAgentsDir && existsSync(userAgentsDir) && existsSync(projectAgentsDir)) {
+    try {
+      samePhysicalDir = realpathSync(resolve(userAgentsDir)) === realpathSync(resolve(projectAgentsDir))
+    } catch {
+      samePhysicalDir = false
+    }
+  }
+
+  const byId = new Map<string, LoadedAgent>()
+  if (userAgentsDir && !samePhysicalDir) {
+    for (const userAgent of scanAgentsDirectory(userAgentsDir, userAgentsDir, 'user', emitDiagnostic)) {
+      byId.set(userAgent.id, userAgent)
+    }
+  }
+  if (workspacePath) {
+    for (const projectAgent of scanAgentsDirectory(projectAgentsDir, workspacePath, 'project', emitDiagnostic)) {
+      byId.set(projectAgent.id, projectAgent)
+    }
+  }
+
+  lastAgentLoadDiagnostics = diagnostics
+  return [...byId.values()]
 }
 
 /**

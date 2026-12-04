@@ -75,6 +75,45 @@ export function countTurnishTokens(value: unknown, options: CountOptions = {}): 
   return countValueTokens(value, options)
 }
 
+/**
+ * Fast O(N) character-class-calibrated token estimator for synchronous guardrails
+ * before provider usage arrives. Accounts for CJK ideographs (~0.68 tok/char),
+ * JSON/code punctuation density (~0.46 tok/char), and ASCII prose (~0.27 tok/char).
+ */
+export function estimateFastTextTokens(text: string): number {
+  if (!text) return 0
+  let cjkChars = 0
+  let structuralChars = 0
+  let asciiChars = 0
+  let otherChars = 0
+  const len = text.length
+  // Sample stride on massive >256KB blobs so synchronous checks stay < 0.5ms
+  const stride = len > 262_144 ? Math.ceil(len / 131_072) : 1
+  for (let i = 0; i < len; i += stride) {
+    const code = text.charCodeAt(i)
+    if (
+      (code >= 0x3400 && code <= 0x9fff)
+      || (code >= 0xf900 && code <= 0xfaff)
+      || (code >= 0x3000 && code <= 0x30ff)
+      || (code >= 0xac00 && code <= 0xd7af)
+    ) {
+      cjkChars += 1
+    } else if (
+      code === 0x7b || code === 0x7d || code === 0x5b || code === 0x5d
+      || code === 0x3a || code === 0x2c || code === 0x22 || code === 0x3b
+      || code === 0x3c || code === 0x3e || code === 0x2f || code === 0x5c
+    ) {
+      structuralChars += 1
+    } else if (code < 0x80) {
+      asciiChars += 1
+    } else {
+      otherChars += 1
+    }
+  }
+  const weighted = (cjkChars * 0.72 + structuralChars * 0.48 + asciiChars * 0.27 + otherChars * 0.55) * stride
+  return Math.max(1, Math.ceil(weighted))
+}
+
 export async function countAnthropicMessagesWithProvider(params: {
   baseUrl: string
   apiKey: string

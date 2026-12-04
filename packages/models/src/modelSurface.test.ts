@@ -146,4 +146,97 @@ describe('ModelSurface', () => {
     expect(restored.projectTurns()).toEqual(surface.projectTurns())
     expect(restored.firstDifference(surface.projectTurns())).toBeNull()
   })
+
+  it('marks snapshot turns with isSyntheticContext, preserves sent prefix before lastAssistantIndex by default, and deduplicates history when explicitly requested (SPEC-18 / SPEC-23)', () => {
+    const surface = new ModelSurface(undefined, [turn('user-1', 'user', 'implement feature', 1)])
+    surface.appendSnapshot('work_execution', '<work>rev 1</work>', 2)
+    surface.appendSnapshot('activated_skill:lint', '<skill>lint v1</skill>', 3)
+    surface.syncTurns([
+      turn('user-1', 'user', 'implement feature', 1),
+      turn('assistant-1', 'assistant', 'step 1 done', 4),
+    ])
+    surface.appendSnapshot('work_execution', '<work>rev 2</work>', 5)
+    surface.appendSnapshot('work_execution', '<work>rev 3</work>', 6)
+    surface.appendSnapshot('activated_skill:lint', '<skill>lint v2</skill>', 7)
+
+    // Hot-cache & durable V2 replay default: all recorded snapshots remain in-place with synthetic metadata
+    const projected = surface.projectTurns()
+    const snapshotTurns = projected.filter(item => item.id.startsWith('model-surface-snapshot:'))
+    expect(snapshotTurns).toHaveLength(5)
+    expect(snapshotTurns.every(item => item.metadata?.isSyntheticContext === true)).toBe(true)
+    expect(projected[3]?.id).toBe('assistant-1')
+    expect(snapshotTurns[3]?.content).toContain('<work>rev 3</work>')
+    expect(snapshotTurns[4]?.content).toContain('source="activated_skill:lint" revision="2"')
+
+    // Cold-cache / explicit historical deduplication drops superseded historical snapshots
+    const deduplicatedHistory = surface.projectTurns({ deduplicateHistoricalSnapshots: true })
+    const historicalSnapshots = deduplicatedHistory.filter(item => item.id.startsWith('model-surface-snapshot:'))
+    expect(historicalSnapshots).toHaveLength(2)
+    expect(historicalSnapshots[0]?.content).toContain('revision="3"')
+    expect(historicalSnapshots[0]?.content).toContain('<work>rev 3</work>')
+    expect(historicalSnapshots[1]?.content).toContain('source="activated_skill:lint" revision="2"')
+    expect(JSON.stringify(deduplicatedHistory)).not.toContain('<work>rev 1</work>')
+    expect(JSON.stringify(deduplicatedHistory)).not.toContain('<work>rev 2</work>')
+    expect(JSON.stringify(deduplicatedHistory)).not.toContain('<skill>lint v1</skill>')
+  })
+
+  it('keeps 0..lastAssistantIndex turn IDs and indices 100% invariant when appending new fact_ledger snapshots in the tail (SPEC-23)', () => {
+    const surface = new ModelSurface(undefined, [turn('user-1', 'user', 'audit engine', 1)])
+    surface.appendSnapshot('fact_ledger', '<ledger>v1</ledger>', 2)
+    const sentTurns: AgentTurn[] = [
+      turn('user-1', 'user', 'audit engine', 1),
+      {
+        id: 'assistant-read',
+        role: 'assistant',
+        content: '',
+        timestamp: 3,
+        toolCalls: [{ id: 'tc-big', name: 'read_file', arguments: { path: 'src/big.ts' } }],
+      },
+      {
+        id: 'result-big',
+        role: 'tool_result',
+        content: '',
+        timestamp: 4,
+        toolResults: [{ toolCallId: 'tc-big', name: 'read_file', output: 'line\n'.repeat(200), isError: false }],
+      },
+      turn('assistant-summary', 'assistant', 'Read big.ts.', 5),
+    ]
+    surface.syncTurns(sentTurns)
+
+    const beforeTailSnapshots = surface.projectTurns()
+    const lastAssistantIndex = beforeTailSnapshots.map(t => t.role).lastIndexOf('assistant')
+    expect(lastAssistantIndex).toBe(4)
+    const cachedPrefixIds = beforeTailSnapshots.slice(0, lastAssistantIndex + 1).map(t => t.id)
+    expect(cachedPrefixIds).toEqual([
+      'user-1',
+      expect.stringMatching(/^model-surface-snapshot:fact_ledger:1:/),
+      'assistant-read',
+      'result-big',
+      'assistant-summary',
+    ])
+
+    // Append newer fact_ledger snapshots after assistant-summary + user-2
+    surface.syncTurns([...sentTurns, turn('user-2', 'user', 'apply fix', 6)])
+    surface.appendSnapshot('fact_ledger', '<ledger>v2</ledger>', 7)
+    surface.appendSnapshot('fact_ledger', '<ledger>v3</ledger>', 8)
+
+    const afterTailSnapshots = surface.projectTurns()
+    // Every turn ID and index in 0..lastAssistantIndex is 100% unchanged (zero KV-cache shift!)
+    expect(afterTailSnapshots.slice(0, lastAssistantIndex + 1).map(t => t.id)).toEqual(cachedPrefixIds)
+    expect(afterTailSnapshots.slice(0, lastAssistantIndex + 1)).toEqual(beforeTailSnapshots.slice(0, lastAssistantIndex + 1))
+
+    // Durable snapshots remain intact in the tail prior to cold-cache pruning
+    const tailTurns = afterTailSnapshots.slice(lastAssistantIndex + 1)
+    expect(tailTurns).toHaveLength(3)
+    expect(tailTurns[0]?.id).toBe('user-2')
+    expect(tailTurns[2]?.id).toMatch(/^model-surface-snapshot:fact_ledger:3:/)
+    expect(tailTurns[2]?.content).toContain('<ledger>v3</ledger>')
+
+    // Cold-cache pruneStaleToolResults cleans up superseded historical snapshots
+    expect(surface.pruneStaleToolResults()).toBe(true)
+    const afterColdPrune = surface.projectTurns()
+    expect(JSON.stringify(afterColdPrune)).not.toContain('<ledger>v1</ledger>')
+    expect(JSON.stringify(afterColdPrune)).not.toContain('<ledger>v2</ledger>')
+    expect(afterColdPrune.filter(t => t.id.startsWith('model-surface-snapshot:fact_ledger:'))).toHaveLength(1)
+  })
 })

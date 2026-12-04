@@ -28,6 +28,15 @@ export type MemoryKind =
 
 export type MemoryConfidence = 'asserted' | 'observed' | 'inferred'
 
+export interface MemoryFileAnchor {
+  path: string
+  symbol?: string
+  sourceSha256?: string
+  line?: number
+}
+
+export type MemoryFreshness = 'fresh' | 'stale_modified' | 'stale_deleted'
+
 export interface MemoryEvidence {
   kind: 'file' | 'tool_result' | 'user_quote' | 'web' | 'conversation'
   path?: string
@@ -46,6 +55,9 @@ export interface Memory {
   text: string
   source: string
   evidence: MemoryEvidence[]
+  anchor?: MemoryFileAnchor
+  /** Populated dynamically on read/snapshot/query against live workspace files. */
+  freshness?: MemoryFreshness
   confidence: MemoryConfidence
   createdAt: number
   updatedAt: number
@@ -104,6 +116,7 @@ export interface MemoryWriteRequest {
   scope?: MemoryScope
   tags?: string[]
   evidence?: MemoryEvidence[]
+  anchor?: MemoryFileAnchor
   confidence?: MemoryConfidence
   conversationId?: string
   messageId?: string
@@ -135,6 +148,7 @@ export interface MemoryUpdateRequest {
   kind?: MemoryKind
   confidence?: MemoryConfidence
   tags?: string[]
+  anchor?: MemoryFileAnchor
   pinned?: boolean
   reviewState?: Memory['reviewState']
   status?: Memory['status']
@@ -196,4 +210,48 @@ export interface MemoryMaintenanceStatus {
   callsToday: number
   lastCompletedAt?: number
   lastError?: string
+}
+
+export interface SessionVerifiedCommand {
+  command: string
+  cwd?: string
+  runner?: string
+  turnId: string
+  timestamp: number
+}
+
+export interface SessionResolvedFailure {
+  failedTool: string
+  failedCommand?: string
+  failureSummary: string
+  fixingFiles: string[]
+  verifiedByCommand?: string
+  failedTurnId: string
+  resolvedTurnId: string
+}
+
+export type SessionActiveFileAction = 'read' | 'edited' | 'created' | 'deleted'
+
+export interface SessionActiveFile {
+  path: string
+  action: SessionActiveFileAction
+  sourceVersion?: string
+  touchCount: number
+  lastTurnId: string
+  lastTimestamp: number
+}
+
+export interface SessionPinnedDecision {
+  text: string
+  turnId: string
+  timestamp: number
+}
+
+export interface SessionWorkingMemorySnapshot {
+  verifiedCommands: SessionVerifiedCommand[]
+  resolvedFailures: SessionResolvedFailure[]
+  activeFiles: SessionActiveFile[]
+  pinnedDecisions: SessionPinnedDecision[]
+  turnCount: number
+  updatedAt: number
 }

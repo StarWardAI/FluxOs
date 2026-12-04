@@ -43,4 +43,13 @@ describe('request error presentation', () => {
     expect(extractProviderErrorDetail(raw)).toBe('Model "gpt-6-astra" is not supported by this account')
     expect(presentRequestError(raw)).toBe('当前模型暂不可用，请切换模型后重试。\n上游返回：Model "gpt-6-astra" is not supported by this account')
   })
+
+  it('explains safety refusals and silent 0-token gateway responses', () => {
+    expect(presentRequestError('Model refused or filtered the request (stop_reason: refusal)'))
+      .toContain('触发安全策略拦截')
+    expect(presentRequestError('All compatible model protocols failed:\n  1. OpenAI Chat Completions https://api.example.com/v1/chat/completions — stream error: Model refused or filtered the request (finish_reason: refusal)'))
+      .toContain('触发安全策略拦截')
+    expect(presentRequestError('Model "claude-opus-5-5" returned 0 output tokens across 2 attempts (empty 0-token response)'))
+      .toContain('连续返回空响应（0 output tokens）')
+  })
 })

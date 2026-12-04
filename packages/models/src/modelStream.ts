@@ -2,8 +2,37 @@ export const MAX_STREAM_TEXT_CHARS = 8 * 1024 * 1024
 export const MAX_STREAM_REASONING_CHARS = 8 * 1024 * 1024
 export const MAX_STREAM_TOOL_ARGUMENT_CHARS = 1 * 1024 * 1024
 
+export interface CompletedStreamToolCall {
+  index: number
+  id: string
+  name: string
+  argumentsJson: string
+}
+
+export function normalizeCompletedToolArgumentsJson(raw: string): string | null {
+  const trimmed = raw.trim()
+  const candidate = trimmed.length > 0 ? raw : '{}'
+  try {
+    const parsed: unknown = JSON.parse(candidate)
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return candidate
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+export function isValidToolArgumentsObjectJson(raw: string): boolean {
+  return normalizeCompletedToolArgumentsJson(raw) !== null
+}
+
 export function isOutputLimitFinishReason(value: unknown): boolean {
   return typeof value === 'string' && /^(?:length|max_tokens|max_output_tokens)$/i.test(value)
+}
+
+export function isRefusalFinishReason(value: unknown): boolean {
+  return typeof value === 'string' && /^(?:refusal|content_filter|content_filtered|safety|sensitive|moderation|blocked)$/i.test(value.trim())
 }
 
 export class BoundedStreamBuffer {

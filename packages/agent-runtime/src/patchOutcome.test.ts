@@ -28,23 +28,36 @@ describe('patch commit receipts', () => {
   const apply = (body: string, signal?: AbortSignal) => execute({ id: 'patch', name: 'apply_patch', arguments: { patch: `*** Begin Patch\n${body}\n*** End Patch` } }, signal)
   const effect = (path: string, action = 'write') => expect.objectContaining({ path: join(root, path), action })
 
-  it('records all successful effects without inventing a transaction', async () => {
+  it('records all successful effects without inventing a transaction or leaking host paths/hashes', async () => {
     const result = await apply(addThree)
     expect(result.isError).toBe(false)
     expect(result.data).toMatchObject({ kind: 'patch', status: 'completed', committed: [effect('first'), effect('second'), effect('third')], pending: [], unknown: [] })
-    expect(result.output).toContain('Patch status: completed')
+    expect(result.output).toBe('Applied patch across 3 file(s): A first, A second, A third. (File state is current in context — no need to re-read.)')
+    expect(result.output).not.toContain(root)
+    expect(result.output).not.toMatch(/[a-f0-9]{64}/i)
   })
 
-  it('retains the first commit and unattempted files when the second write is rejected', async () => {
+  it('atomically rolls back the first commit when the second write is rejected', async () => {
     const write = executor.writeFile.bind(executor)
     vi.spyOn(executor, 'writeFile').mockImplementation(async (path, text, metadata) => basename(path) === 'second'
       ? { success: false, mutation: 'not_committed', error: 'fixture rejection' } : write(path, text, metadata))
     const result = await apply(addThree)
-    expect(result).toMatchObject({ isError: true, data: { kind: 'patch', status: 'partial', committed: [effect('first')], pending: [effect('second'), effect('third')], unknown: [], failure: { stage: 'write', operationIndex: 1 } } })
-    expect(readFileSync(join(root, 'first'), 'utf8')).toBe('one\n')
+    expect(result).toMatchObject({
+      isError: true,
+      data: {
+        kind: 'patch',
+        status: 'failed',
+        rolledBack: true,
+        committed: [],
+        pending: [effect('first'), effect('second'), effect('third')],
+        unknown: [],
+        failure: { stage: 'write', operationIndex: 1 },
+      },
+    })
+    expect(existsSync(join(root, 'first'))).toBe(false)
     expect(existsSync(join(root, 'second'))).toBe(false)
     expect(existsSync(join(root, 'third'))).toBe(false)
-    expect(result.output).toContain('Patch status: partial')
+    expect(result.output).toContain('rolledBack=true')
   })
 
   it('does not guess or roll back a write whose acknowledgement was lost', async () => {
@@ -63,14 +76,22 @@ describe('patch commit receipts', () => {
     expect(result.output).toContain('Do not blindly retry or roll back')
   })
 
-  it('retains acknowledged publication when a later durability step fails', async () => {
+  it('rolls back acknowledged publications when a later durability step fails', async () => {
     const write = executor.writeFile.bind(executor)
     vi.spyOn(executor, 'writeFile').mockImplementation(async (path, text, metadata) => {
       const result = await write(path, text, metadata)
       return basename(path) === 'second' ? { success: false, mutation: 'committed', error: 'fixture sync failed' } : result
     })
     const result = await apply(addThree)
-    expect(result.data).toMatchObject({ status: 'partial', committed: [effect('first'), effect('second')], unknown: [], pending: [effect('third')] })
+    expect(result.data).toMatchObject({
+      status: 'failed',
+      rolledBack: true,
+      committed: [],
+      unknown: [],
+      pending: [effect('first'), effect('second'), effect('third')],
+    })
+    expect(existsSync(join(root, 'first'))).toBe(false)
+    expect(existsSync(join(root, 'second'))).toBe(false)
   })
 
   it('records target publication separately from a failed move source cleanup', async () => {
@@ -103,7 +124,7 @@ describe('patch commit receipts', () => {
     expect(readFileSync(join(root, 'target'), 'utf8')).toBe('concurrent user file')
   })
 
-  it('stops after cancellation while retaining the completed first write', async () => {
+  it('stops after cancellation and rolls back the completed first write', async () => {
     const abort = new AbortController()
     const write = executor.writeFile.bind(executor)
     vi.spyOn(executor, 'writeFile').mockImplementation(async (...args) => {
@@ -112,7 +133,15 @@ describe('patch commit receipts', () => {
       return result
     })
     const result = await apply(addThree, abort.signal)
-    expect(result.data).toMatchObject({ status: 'partial', committed: [effect('first')], pending: [effect('second'), effect('third')], unknown: [], failure: { stage: 'cancelled' } })
+    expect(result.data).toMatchObject({
+      status: 'failed',
+      rolledBack: true,
+      committed: [],
+      pending: [effect('first'), effect('second'), effect('third')],
+      unknown: [],
+      failure: { stage: 'cancelled' },
+    })
+    expect(existsSync(join(root, 'first'))).toBe(false)
     expect(existsSync(join(root, 'second'))).toBe(false)
   })
 
@@ -138,6 +167,8 @@ describe('patch commit receipts', () => {
     const stale = await change('stale')
     expect(stale.data).toMatchObject({ status: 'failed', committed: [], pending: [effect('first.ts'), effect('second.ts')],
       failure: { stage: 'preflight', message: expect.stringContaining('Source version changed for second.ts') } })
+    expect(stale.output).not.toContain(root)
+    expect(stale.output).not.toMatch(/[a-f0-9]{64}/i)
     expect(readFileSync(join(root, 'first.ts'), 'utf8')).toBe('\uFEFFconst first = "🙂"\r\n')
     expect((await change('missing', versions.slice(0, 1))).output).toContain('Missing source version: second.ts')
     expect((await change('duplicate', [versions[0], { ...versions[0], path: 'first.ts' }])).output).toContain('Duplicate source version')
@@ -145,6 +176,9 @@ describe('patch commit receipts', () => {
     const result = await change('current')
     const updated = '\uFEFFconst first = "新"\r\n'
     expect(readFileSync(join(root, 'first.ts'), 'utf8')).toBe(updated)
+    expect(result.output).toContain('M first.ts, M second.ts')
+    expect(result.output).not.toContain(root)
+    expect(result.output).not.toMatch(/[a-f0-9]{64}/i)
     expect(result.data).toMatchObject({ status: 'completed', committed: [{ displayPath: 'first.ts', beforeVersion: versions[0].source_version,
       afterVersion: hashText(updated) }, { displayPath: 'second.ts', beforeVersion: versions[1].source_version }] })
   })
@@ -193,7 +227,7 @@ describe('patch commit receipts', () => {
     expect(result.data).toMatchObject({ status: 'unknown', committed: [], unknown: [effect('first')], pending: [effect('second'), effect('third')] })
   })
 
-  it('does not delete a concurrently edited move source after writing the target', async () => {
+  it('does not delete a concurrently edited move source and rolls back the created move target', async () => {
     writeFileSync(join(root, 'source'), 'old\n')
     const write = executor.writeFile.bind(executor)
     vi.spyOn(executor, 'writeFile').mockImplementation(async (...args) => {
@@ -202,9 +236,53 @@ describe('patch commit receipts', () => {
       return result
     })
     const result = await apply('*** Update File: source\n*** Move to: target\n@@\n-old\n+new')
-    expect(result.data).toMatchObject({ status: 'partial', committed: [effect('target')], pending: [effect('source', 'delete')], unknown: [], failure: { stage: 'move_cleanup' } })
+    expect(result.data).toMatchObject({
+      status: 'failed',
+      rolledBack: true,
+      committed: [],
+      pending: [effect('target'), effect('source', 'delete')],
+      unknown: [],
+      failure: { stage: 'move_cleanup' },
+    })
     expect(readFileSync(join(root, 'source'), 'utf8')).toBe('concurrent source edit')
-    expect(readFileSync(join(root, 'target'), 'utf8')).toBe('new\n')
+    expect(existsSync(join(root, 'target'))).toBe(false)
+  })
+
+  it('restores updated and deleted pre-images and unlinks added files on mid-patch failure', async () => {
+    writeFileSync(join(root, 'existing.ts'), 'export const a = 1\n')
+    writeFileSync(join(root, 'doomed.ts'), 'export const doomed = true\n')
+    writeFileSync(join(root, 'third.ts'), 'export const c = 3\n')
+    const write = executor.writeFile.bind(executor)
+    vi.spyOn(executor, 'writeFile').mockImplementation(async (path, text, metadata) => {
+      if (basename(path) === 'third.ts' && metadata?.label !== 'AI apply_patch rollback update') {
+        return { success: false, mutation: 'not_committed', error: 'disk quota exceeded on third.ts' }
+      }
+      return write(path, text, metadata)
+    })
+    const result = await apply([
+      '*** Update File: existing.ts',
+      '@@',
+      '-export const a = 1',
+      '+export const a = 999',
+      '*** Delete File: doomed.ts',
+      '*** Add File: created.ts',
+      '+export const created = 1',
+      '*** Update File: third.ts',
+      '@@',
+      '-export const c = 3',
+      '+export const c = 300',
+    ].join('\n'))
+    expect(result.isError).toBe(true)
+    expect(result.data).toMatchObject({
+      status: 'failed',
+      rolledBack: true,
+      committed: [],
+      unknown: [],
+    })
+    expect(readFileSync(join(root, 'existing.ts'), 'utf8')).toBe('export const a = 1\n')
+    expect(readFileSync(join(root, 'doomed.ts'), 'utf8')).toBe('export const doomed = true\n')
+    expect(existsSync(join(root, 'created.ts'))).toBe(false)
+    expect(readFileSync(join(root, 'third.ts'), 'utf8')).toBe('export const c = 3\n')
   })
 
   it('preserves full typed receipts and complete status counts when model text is capped', async () => {

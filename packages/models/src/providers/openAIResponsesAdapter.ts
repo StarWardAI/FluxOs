@@ -1,13 +1,14 @@
 import { buildModelProtocolUrl, looksLikeResponsesPreferredModel, toResponsesInput, toResponsesTools } from '../modelProtocol'
 import { normalizeOpenAIToolMessages } from '../modelMessages'
 import { resolveNativeReasoningRequest } from '../modelRegistry'
-import { resolveRequestMaxTokens } from '../modelRequestBudget'
+import { combineMaxOutputTokens, estimateRequestInputTokens, getLearnedMaxOutputTokens, resolveRequestMaxTokens } from '../modelRequestBudget'
 import { setOpenAIPromptCacheLifetime, shouldOmitSamplingTemperature, supportsSamplingTemperature } from '../requestCompatibility'
 import { completeModelExchange } from './completion'
 import { prepareSummary, readSummary } from './summary'
 import { requestHeaders, openAITools, usesDefaultToolChoice, usesPromptCacheKey, reviseRejectedRequest } from './requestShared'
 import type { ModelProviderAdapter, ModelRequestInput, PreparedModelRequest } from './providerAdapter'
 import { OpenAIResponsesStreamParser } from './openAIResponsesStream'
+import { stripSystemStaticBoundary } from './systemPromptBoundary'
 
 function prepare(input: ModelRequestInput): PreparedModelRequest {
   const { config, model, settings, messages } = input
@@ -19,15 +20,28 @@ function prepare(input: ModelRequestInput): PreparedModelRequest {
     && chatTools.some(tool => (tool as { function?: { name?: string } }).function?.name === 'apply_patch')
     ? { apply_patch: 'patch' } : {}
   const responseTools = toResponsesTools(chatTools, customToolInputs)
-  const instructions = messages
-    .filter(message => message.role === 'system' || message.role === 'developer')
-    .map(message => typeof message.content === 'string' ? message.content : '')
-    .filter(Boolean)
-    .join('\n\n')
+  const instructions = stripSystemStaticBoundary(
+    messages
+      .filter(message => message.role === 'system' || message.role === 'developer')
+      .map(message => typeof message.content === 'string' ? message.content : '')
+      .filter(Boolean)
+      .join('\n\n'),
+  )
   const inputMessages = toResponsesInput(normalizeOpenAIToolMessages(messages), customToolInputs)
   const maxTokens = resolveRequestMaxTokens(
     settings.maxTokens || config.maxTokens,
-    model?.maxOutputTokens ?? config.maxOutputTokens,
+    combineMaxOutputTokens(
+      model?.maxOutputTokens ?? config.maxOutputTokens,
+      getLearnedMaxOutputTokens(url, config.defaultModel),
+    ),
+    {
+      contextWindow: model?.contextWindow ?? config.contextWindow,
+      estimatedInputTokens: estimateRequestInputTokens({
+        systemPrompt: instructions,
+        tools: responseTools,
+        messages: inputMessages,
+      }),
+    },
   )
   const body: Record<string, unknown> = {
     model: config.defaultModel,
@@ -44,8 +58,17 @@ function prepare(input: ModelRequestInput): PreparedModelRequest {
   }
   if (maxTokens > 0) body.max_output_tokens = maxTokens
   const reasoningRequest = resolveNativeReasoningRequest(config.defaultModel, config.reasoning, config.provider, config.modelCapabilities)
-  const reasoningEffort = reasoningRequest?.reasoningEffort ?? reasoningRequest?.outputConfig?.effort
-  if (reasoningEffort) body.reasoning = { effort: reasoningEffort, summary: 'detailed' }
+  const reasoningEffort = reasoningRequest?.enabled === false
+    ? 'none'
+    : (reasoningRequest?.reasoningEffort ?? reasoningRequest?.outputConfig?.effort)
+  if (reasoningEffort) {
+    body.reasoning = reasoningEffort === 'none'
+      ? { effort: 'none' }
+      : { effort: reasoningEffort, summary: 'detailed' }
+  }
+  if (body.store === false && ((reasoningEffort && reasoningEffort !== 'none') || reasoningRequest?.enabled || looksLikeResponsesPreferredModel(config.defaultModel))) {
+    body.include = ['reasoning.encrypted_content']
+  }
   if (reasoningRequest?.omitTemperature) delete body.temperature
   if (responseTools.length > 0) {
     body.tools = responseTools
@@ -57,7 +80,7 @@ function prepare(input: ModelRequestInput): PreparedModelRequest {
   }
   if (usesPromptCacheKey(config)) {
     body.prompt_cache_key = input.promptCacheKey(config.defaultModel, responseTools)
-    setOpenAIPromptCacheLifetime(body, config.defaultModel)
+    setOpenAIPromptCacheLifetime(body, config.defaultModel, config.modelCapabilities)
   }
 
   return { protocol, url, headers, body, reasoning: reasoningRequest, customToolInputs, prompt: { system: instructions, tools: responseTools, messages: inputMessages } }

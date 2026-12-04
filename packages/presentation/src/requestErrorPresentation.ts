@@ -80,14 +80,20 @@ export function requestErrorSummary(error: string): string {
   if (/\b(500|502|503|504)\b|service unavailable|temporarily unavailable|服务不可用/.test(normalized)) {
     return '模型服务暂时不可用，请稍后重试。'
   }
-  if (/stream[_ -]?(read[_ -]?)?error|econnreset|fetch failed|socket|network|connection|连接中断/.test(normalized)) {
-    return '与模型服务的连接中断了，请重试。'
+  if (/stop_reason:\s*refusal|finish_reason:\s*(?:refusal|content_filter|content_filtered|safety|sensitive|moderation|blocked)|model refused|content[_ -]?filter(?:ed)?|安全策略拦截/.test(normalized)) {
+    return '当前模型或上游网关触发安全策略拦截，拒绝了本次请求；请切换模型或服务连接后重试。'
+  }
+  if (/\b0\s+output\s+tokens\b|empty\s+0-token\s+response|returned\s+an\s+empty\s+response/.test(normalized)) {
+    return '当前模型连续返回空响应（0 output tokens），可能被上游网关静默拦截或参数不兼容；建议切换模型/连接或关闭推理后重试。'
   }
   if (/context.*(?:length|limit)|prompt.*too long|上下文.*超/.test(normalized)) {
     return '对话内容超过模型的处理范围，请精简内容或新建对话。'
   }
   if (/model.*(?:not found|not available|does not exist|not supported)|model_not_found/.test(normalized)) {
     return '当前模型暂不可用，请切换模型后重试。'
+  }
+  if (/stream[_ -]?(read[_ -]?)?error|econnreset|fetch failed|socket|network|connection|连接中断/.test(normalized)) {
+    return '与模型服务的连接中断了，请重试。'
   }
   return '模型服务未能完成这次请求，请重试。'
 }

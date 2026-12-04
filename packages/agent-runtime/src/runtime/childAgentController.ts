@@ -1,23 +1,40 @@
 import { toolInvocationKey, toolResultExecutionStatus } from '@fluxos/contracts/toolResultData'
 import { toolCallSignature } from '../toolExecutionLedger'
-import { mkdirSync, readFileSync, readdirSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs'
 import { createHash } from 'node:crypto'
-import { join } from 'node:path'
-import { writeFileAtomicSync } from '@fluxos/platform/fileIO'
+import { isAbsolute, join, relative, sep } from 'node:path'
+import { cleanupOrPreserveWorktree, writeFileAtomicSync } from '@fluxos/platform'
 import { redactComputerTurns, redactComputerContextSegments, redactComputerReservoir } from '@fluxos/contracts/computerPrivacy'
-import { AGENT_COLORS, normalizeChildName, type ChildAgentSnapshot, type ChildAgentDetail, type ChildTranscriptItem, type ChildCapabilityMode } from '@fluxos/contracts/childAgentTypes'
+import { AGENT_COLORS, normalizeChildName, type ChildAgentSnapshot, type ChildAgentDetail, type ChildTranscriptItem, type ChildCapabilityMode, type ChildWorkspaceIsolation } from '@fluxos/contracts/childAgentTypes'
 import type { AgentTurn, AgentConfig, CapabilityProfile, NativeReasoningConfig } from '@fluxos/contracts/agentTypes'
+import type { HookEventName } from '@fluxos/contracts/hookTypes'
 import type { APIConfig, ContextSegment, ContextReservoirEntry } from '@fluxos/contracts/stateTypes'
+import type { HookEngine } from '@fluxos/extensions/hooks/hookEngine'
 import type { AgentEventType, AgentEngine } from '../agentEngine'
-import type { SubAgentEvidence, SubAgentResult } from '@fluxos/contracts/subAgentTypes'
+import type { SubAgentEvidence, SubAgentHandoffReceipt, SubAgentResult } from '@fluxos/contracts/subAgentTypes'
+import { compileFactLedger } from '../factLedger'
 import { childMessageBatch, enqueueChildMessage, messageReceipt, reconcileChildMessages, type ChildMessageOptions, type StoredChildMessage } from './childAgentMailbox'
 import type { ChildAgentMessageReceipt } from '@fluxos/contracts/childAgentTypes'
 
+export const MAX_RESIDENT_IDLE_CHILDREN = 4
+
+export interface ChildWorktreeHandle {
+  parentWorkspacePath: string
+  repoRoot?: string
+  worktreePath: string
+  branchName: string
+  baseSha: string
+  sharedSymlinks?: string[]
+}
+
 export interface ChildRuntimeHandle {
   engine: AgentEngine
-  destroy(): Promise<void>
+  workspacePath?: string
+  destroy(options?: { evictOnly?: boolean }): Promise<void>
   configure?(launch: ChildLaunch): void
 }
+
+export type ChildAgentRuntimeHandle = ChildRuntimeHandle
 export interface ChildLaunch {
   agentId: string
   executionId: string
@@ -27,11 +44,17 @@ export interface ChildLaunch {
   roleLabel: string
   mode: ChildCapabilityMode
   capabilityProfile: CapabilityProfile
+  isolation?: ChildWorkspaceIsolation
+  worktree?: ChildWorktreeHandle
   objective: string
   instructions: string
   model: string
   reasoning?: NativeReasoningConfig
   parentConfig: AgentConfig
+  preserveToolSchemaPrefix?: boolean
+  parentWireDisabledTools?: string[]
+  parentPromotedTools?: string[]
+  forkedTurns?: AgentTurn[]
   limits?: { maxToolRounds: number; maxParallelTools: number; maxOutputTokens?: number; requestTimeoutMs?: number }
   requiredToolCalls?: Record<string, number>
   modelConfig: APIConfig
@@ -46,8 +69,66 @@ interface ChildRecord {
   items: ChildTranscriptItem[]
   messages: StoredChildMessage[]
   instructions: string
+  directiveInjected?: boolean
 }
-interface LiveChild { runtime: ChildRuntimeHandle; unsubscribe: () => void }
+interface LiveChild {
+  runtime: ChildRuntimeHandle
+  workspacePath?: string
+  unsubscribe: () => void
+}
+
+export interface ChildAgentControllerOptions {
+  maxResidentIdleChildren?: number
+  hookEngine?: HookEngine | null
+}
+
+function formatSubagentDirective(launch: ChildLaunch, instructions: string): string {
+  const safeName = launch.name.replace(/["<>]/g, '').trim()
+  const safeRole = launch.roleId.replace(/["<>]/g, '').trim()
+  const body = [
+    `You are the named child agent ${launch.name} (role: ${launch.roleLabel || launch.roleId}).`,
+    launch.worktree
+      ? `You are running in an isolated Git worktree (${launch.worktree.worktreePath}${launch.worktree.branchName ? ` on branch ${launch.worktree.branchName}` : ''}). Your edits will not collide with the parent workspace.`
+      : '',
+    instructions.trim(),
+  ].filter(Boolean).join('\n\n')
+  return `<subagent_directive name="${safeName}" role="${safeRole}">\n${body}\n</subagent_directive>\n\n`
+}
+
+function normalizeWorkspaceRelativePath(rawPath: string, workspaceRoot?: string): string {
+  const trimmed = rawPath.trim()
+  if (!trimmed || !workspaceRoot || !isAbsolute(trimmed)) return trimmed.replace(/\\/g, '/')
+  const rel = relative(workspaceRoot, trimmed)
+  if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    return trimmed.replace(/\\/g, '/')
+  }
+  return rel.replace(/\\/g, '/')
+}
+
+function escapeReceiptAttr(value: string): string {
+  return value.replace(/["<>\r\n]/g, ' ').trim()
+}
+
+function formatSubAgentReceiptFooter(
+  status: NonNullable<ChildAgentSnapshot['lastOutcome']>,
+  receipt: SubAgentHandoffReceipt,
+): string {
+  const changedAttr = escapeReceiptAttr(receipt.changedFiles.slice(0, 20).join(','))
+  const lines = [
+    `<subagent_receipt status="${status}" verified="${receipt.verificationStatus}" changed_files="${changedAttr}" count="${receipt.changedFiles.length}" dead_ends="${receipt.deadEndsCount}">`,
+  ]
+  if (receipt.changedFiles.length > 0) {
+    lines.push(`  files: ${receipt.changedFiles.slice(0, 40).join(', ')}`)
+  }
+  if (receipt.verificationSummary) {
+    lines.push(`  verification: ${receipt.verificationSummary.replace(/[\r\n]+/g, ' ').trim()}`)
+  }
+  if (receipt.worktree) {
+    lines.push(`  worktree: branch=${receipt.worktree.branchName} head=${receipt.worktree.headSha} clean=${receipt.worktree.clean}`)
+  }
+  lines.push('</subagent_receipt>')
+  return lines.join('\n')
+}
 
 /** Owns reusable child identities and durable transcripts. Each execution still
  * uses the existing SubAgentTaskManager for run ownership, budgets and delivery.
@@ -55,7 +136,11 @@ interface LiveChild { runtime: ChildRuntimeHandle; unsubscribe: () => void }
 export class ChildAgentController {
   private readonly records = new Map<string, ChildRecord>()
   private readonly live = new Map<string, LiveChild>()
+  private readonly lastActiveAt = new Map<string, number>()
   private readonly leases = new Set<string>()
+  private readonly maxResidentIdleChildren: number
+  private hookEngine: HookEngine | null
+  private readonly emittedWorktreePaths = new Set<string>()
   private destroyed = false
   private destroyPromise: Promise<void> | null = null
   private readonly closing = new Map<string, Promise<void>>()
@@ -63,7 +148,33 @@ export class ChildAgentController {
     private readonly storageRoot: string,
     private readonly createRuntime: (launch: ChildLaunch) => ChildRuntimeHandle,
     private readonly changed: (snapshot: ChildAgentSnapshot) => void,
-  ) { mkdirSync(storageRoot, { recursive: true }); this.restore() }
+    options: ChildAgentControllerOptions = {},
+  ) {
+    this.maxResidentIdleChildren = Math.max(1, Math.floor(options.maxResidentIdleChildren ?? MAX_RESIDENT_IDLE_CHILDREN))
+    this.hookEngine = options.hookEngine ?? null
+    mkdirSync(storageRoot, { recursive: true })
+    this.restore()
+  }
+
+  setHookEngine(hookEngine: HookEngine | null): void {
+    this.hookEngine = hookEngine
+  }
+
+  private hasHookFor(event: HookEventName): boolean {
+    return Boolean(
+      this.hookEngine
+      && (this.hookEngine.listConfiguredHooks().some(h => h.event === event)
+        || this.hookEngine.getRules().some(r => r.event === event)),
+    )
+  }
+
+  getResidentChildCount(): number {
+    return this.live.size
+  }
+
+  isResident(agentId: string): boolean {
+    return this.live.has(agentId)
+  }
 
   list(ownerSessionId: string): ChildAgentSnapshot[] {
     return [...this.records.values()].filter(record => record.snapshot.ownerSessionId === ownerSessionId).map(record => structuredClone(record.snapshot))
@@ -106,34 +217,95 @@ export class ChildAgentController {
       }
     } else {
       this.assertNameAvailable(launch.name, launch.ownerSessionId)
+      const seededTurns = launch.forkedTurns?.length ? redactComputerTurns(structuredClone(launch.forkedTurns)) : []
       record = { schemaVersion: 2, snapshot: {
         agentId: launch.agentId, ownerSessionId: launch.ownerSessionId, name: normalizeChildName(launch.name),
         roleId: launch.roleId, roleLabel: launch.roleLabel,
         color: AGENT_COLORS[this.list(launch.ownerSessionId).length % AGENT_COLORS.length],
         mode: launch.mode, effectiveCapabilityProfile: launch.capabilityProfile,
+        ...(launch.isolation ? { isolation: launch.isolation } : {}),
+        ...(launch.worktree ? { worktreePath: launch.worktree.worktreePath, worktreeBranch: launch.worktree.branchName } : {}),
         state: 'idle', createdAt: Date.now(), updatedAt: Date.now(), revision: 0,
         model: launch.model, reasoning: launch.reasoning, pendingRequests: [],
-      }, turns: [], items: [], messages: [], instructions: launch.instructions }
+      }, turns: seededTurns, items: [], messages: [], instructions: launch.instructions, directiveInjected: false }
       this.save(record)
       this.records.set(launch.agentId, record)
     }
+    let effectiveWorktree = launch.worktree
+    if (effectiveWorktree && !this.emittedWorktreePaths.has(effectiveWorktree.worktreePath)) {
+      this.emittedWorktreePaths.add(effectiveWorktree.worktreePath)
+      if (this.hasHookFor('WorktreeCreate')) {
+        try {
+          const wtHook = await this.hookEngine!.evaluate({
+            event: 'WorktreeCreate',
+            timestamp: Date.now(),
+            sessionId: launch.ownerSessionId || launch.agentId,
+            conversationId: launch.ownerSessionId || undefined,
+            subagentId: launch.agentId,
+            subagentType: launch.roleId,
+            workspacePath: launch.parentConfig.workspacePath,
+            worktreePath: effectiveWorktree.worktreePath,
+            branchName: effectiveWorktree.branchName,
+            metadata: {
+              agentName: launch.name,
+              baseSha: effectiveWorktree.baseSha,
+            },
+          }, { signal })
+          const overridePath = wtHook.worktreePathOverride ?? wtHook.worktreePath
+          if (typeof overridePath === 'string' && overridePath.trim() && existsSync(overridePath.trim())) {
+            effectiveWorktree = { ...effectiveWorktree, worktreePath: overridePath.trim() }
+          }
+        } catch {
+          // Non-fatal WorktreeCreate hook
+        }
+      }
+    }
+    if (effectiveWorktree !== launch.worktree) {
+      launch = { ...launch, worktree: effectiveWorktree }
+    }
+    if (launch.worktree) {
+      record.snapshot.worktreePath = launch.worktree.worktreePath
+      record.snapshot.worktreeBranch = launch.worktree.branchName
+    }
+    const targetWorkspacePath = launch.worktree?.worktreePath || launch.parentConfig.workspacePath
     this.leases.add(launch.agentId)
+    this.lastActiveAt.set(launch.agentId, Date.now())
     try {
     let handle = this.live.get(launch.agentId)
+    const existingWorkspacePath = handle?.runtime.workspacePath ?? handle?.workspacePath
+    if (
+      handle
+      && (
+        existingWorkspacePath !== targetWorkspacePath
+        || (targetWorkspacePath ? !existsSync(targetWorkspacePath) : false)
+      )
+    ) {
+      this.live.delete(launch.agentId)
+      handle.unsubscribe()
+      await handle.runtime.destroy({ evictOnly: true }).catch(() => {})
+      handle = undefined
+    }
     if (!handle) {
       let runtime: ChildRuntimeHandle
       try { runtime = this.createRuntime({ ...launch, instructions: record.instructions }) }
       catch (error) { this.leases.delete(launch.agentId); record.snapshot.lastOutcome = 'failed'; record.snapshot.error = String(error); this.save(record); throw error }
+      if (runtime.workspacePath === undefined && targetWorkspacePath) {
+        runtime.workspacePath = targetWorkspacePath
+      }
       if (record.turns.length) runtime.engine.restoreFromTurns(record.turns, { emitRunState: false, emitRuntimeEvents: false })
       runtime.engine.setContextSegments(record.segments || [])
       runtime.engine.setContextReservoir(record.reservoir || [])
-      handle = { runtime, unsubscribe: () => {} }
+      handle = {
+        runtime,
+        workspacePath: runtime.workspacePath ?? targetWorkspacePath,
+        unsubscribe: () => {},
+      }
       this.live.set(launch.agentId, handle)
     }
     handle.runtime.configure?.(launch)
     const child = handle.runtime.engine
     record.snapshot = { ...record.snapshot, state: 'running', effectiveCapabilityProfile: launch.capabilityProfile, executionId: launch.executionId, model: launch.model, reasoning: launch.reasoning,
-      error: undefined, finalText: undefined, pendingRequests: [] }
+      error: undefined, finalText: undefined, receipt: undefined, pendingRequests: [] }
     this.save(record)
     const startedAt = Date.now()
     let modelTurns = 0
@@ -206,8 +378,52 @@ export class ChildAgentController {
     signal.addEventListener('abort', abort, { once: true })
     try {
       signal.throwIfAborted()
+      let effectiveObjective = launch.objective
+      if (this.hasHookFor('SubagentStart')) {
+        try {
+          const subStartHook = await this.hookEngine!.evaluate({
+            event: 'SubagentStart',
+            timestamp: Date.now(),
+            sessionId: launch.ownerSessionId || launch.agentId,
+            conversationId: launch.ownerSessionId || undefined,
+            subagentId: launch.agentId,
+            subagentType: launch.roleId,
+            workspacePath: targetWorkspacePath,
+            prompt: launch.objective,
+            metadata: {
+              agentName: launch.name,
+              mode: launch.mode,
+            },
+          }, { signal })
+          if (subStartHook.decision === 'deny' || subStartHook.decision === 'block' || subStartHook.stopped) {
+            const blockReason = subStartHook.reason || 'Blocked by SubagentStart hook'
+            record.snapshot.lastOutcome = 'failed'
+            record.snapshot.error = blockReason
+            return {
+              ok: false,
+              finalText: '',
+              turns: 0,
+              elapsedMs: Date.now() - startedAt,
+              truncated: true,
+              error: blockReason,
+              evidence: [],
+              receipt: { changedFiles: [], verificationStatus: 'none', deadEndsCount: 0 },
+            }
+          }
+          if (subStartHook.additionalContext?.trim()) {
+            effectiveObjective = `<hook_context>\n${subStartHook.additionalContext.trim()}\n</hook_context>\n\n${effectiveObjective}`
+          }
+        } catch {
+          // Non-fatal SubagentStart hook
+        }
+      }
       const queuedMessages = childMessageBatch(record.messages)
-      const run = child.run(launch.objective, { userTurnId: launch.executionId })
+      const needsDirective = record.directiveInjected !== true
+      const promptWithDirective = needsDirective
+        ? `${formatSubagentDirective(launch, record.instructions)}${effectiveObjective}`
+        : effectiveObjective
+      record.directiveInjected = true
+      const run = child.run(promptWithDirective, { userTurnId: launch.executionId })
       // run() registers ownership synchronously. Each queued message becomes its own
       // identified user turn at the existing steering boundary, with an atomic receipt.
       try {
@@ -217,17 +433,135 @@ export class ChildAgentController {
         try { child.abort() } finally { await run.catch(() => {}) }
         throw error
       }
-      const turns = await run
+      let turns = await run
+      let subStopContinuations = 0
+      let subStopExtraContext: string | undefined
+      const MAX_SUBAGENT_STOP_CONTINUATIONS = 1
+      while (!signal.aborted && !requestDeadlineError && this.hasHookFor('SubagentStop')) {
+        const candidateAssistantText = [...turns].reverse().find(turn => turn.role === 'assistant' && !turn.metadata?.internal)?.content || ''
+        const stopHookActive = subStopContinuations > 0
+        let subStopOutcome: Awaited<ReturnType<HookEngine['evaluate']>> | undefined
+        try {
+          subStopOutcome = await this.hookEngine!.evaluate({
+            event: 'SubagentStop',
+            timestamp: Date.now(),
+            sessionId: launch.ownerSessionId || launch.agentId,
+            conversationId: launch.ownerSessionId || undefined,
+            subagentId: launch.agentId,
+            subagentType: launch.roleId,
+            workspacePath: targetWorkspacePath,
+            stopHookActive,
+            lastAssistantMessage: candidateAssistantText,
+            reason: candidateAssistantText,
+            metadata: {
+              agentName: launch.name,
+              stop_hook_active: stopHookActive,
+              last_assistant_message: candidateAssistantText,
+              continuation_count: subStopContinuations,
+            },
+          }, { signal })
+        } catch {
+          break
+        }
+        if (!subStopOutcome) break
+        if (
+          (subStopOutcome.decision === 'block' || subStopOutcome.decision === 'deny')
+          && subStopContinuations < MAX_SUBAGENT_STOP_CONTINUATIONS
+          && !signal.aborted
+        ) {
+          subStopContinuations += 1
+          const contPrompt = `[SubagentStop hook blocked completion]: ${subStopOutcome.reason || 'Verification required before finishing.'}${subStopOutcome.additionalContext ? `\n${subStopOutcome.additionalContext}` : ''}`
+          const contTurns = await child.run(contPrompt)
+          turns = [...turns, ...contTurns]
+          continue
+        }
+        if (subStopOutcome.additionalContext?.trim()) {
+          subStopExtraContext = subStopOutcome.additionalContext.trim()
+        } else if ((subStopOutcome.decision === 'block' || subStopOutcome.decision === 'deny') && subStopOutcome.reason) {
+          subStopExtraContext = `[SubagentStop feedback]: ${subStopOutcome.reason}`
+        }
+        break
+      }
+      const sessionLedger = typeof child.getFactLedgerSnapshot === 'function'
+        ? child.getFactLedgerSnapshot()
+        : undefined
+      const runLedger = compileFactLedger(turns, undefined, launch.executionId)
+      const ledger = sessionLedger ?? runLedger
       const evidence = collectChildRunEvidence(turns)
-      const text = [...turns].reverse().find(turn => turn.role === 'assistant' && !turn.metadata?.internal)?.content || ''
-      const outcome = child.getWorkExecutionSnapshot().runs.find(run => run.id === launch.executionId)?.status
+      const assistantText = [...turns].reverse().find(turn => turn.role === 'assistant' && !turn.metadata?.internal)?.content || ''
+      let text = assistantText
+      if (subStopExtraContext) {
+        text = [text, `<hook_context>\n${subStopExtraContext}\n</hook_context>`].filter(Boolean).join('\n\n')
+      }
+      let wt: Awaited<ReturnType<typeof cleanupOrPreserveWorktree>> | null = null
+      if (launch.worktree) {
+        wt = await cleanupOrPreserveWorktree({
+          worktreePath: launch.worktree.worktreePath,
+          baseSha: launch.worktree.baseSha,
+          branchName: launch.worktree.branchName,
+          repoRoot: launch.worktree.repoRoot,
+          sharedSymlinks: launch.worktree.sharedSymlinks,
+        }).catch(() => null)
+        if (wt && !wt.clean) {
+          const wtLines = [
+            `<worktree_isolation branch="${launch.worktree.branchName}" path="${wt.worktreePath}" base_commit="${wt.baseSha}" head_commit="${wt.headSha}" changed_files="${wt.changedFiles.length}">`,
+            ...wt.changedFiles.slice(0, 40).map(f => `  - ${f}`),
+            ...(wt.diffStat ? [wt.diffStat] : []),
+            '</worktree_isolation>',
+          ]
+          text = [text, wtLines.join('\n')].filter(Boolean).join('\n\n')
+        } else if (wt?.clean) {
+          record.snapshot.worktreePath = undefined
+          record.snapshot.worktreeBranch = undefined
+        }
+      }
+      const workspaceRoot = launch.worktree?.worktreePath || launch.parentConfig.workspacePath
+      const changedSet = new Set<string>()
+      for (const candidatePath of [
+        ...(ledger.mutatedCodeFilesInRun ?? []),
+        ...runLedger.mutatedCodeFilesInRun,
+        ...runLedger.files.filter(f => f.operations.some(op => op !== 'read')).map(f => f.path),
+        ...(wt && !wt.clean ? wt.changedFiles : []),
+      ]) {
+        const normalized = normalizeWorkspaceRelativePath(candidatePath, workspaceRoot)
+        if (normalized) changedSet.add(normalized)
+      }
+      const verification = ledger.verification ?? runLedger.verification
+      const verificationSummary = verification.status === 'failed' && verification.failureSummary
+        ? (verification.lastCommand ? `${verification.lastCommand}: ${verification.failureSummary}` : verification.failureSummary)
+        : verification.lastCommand
+      const receipt: SubAgentHandoffReceipt = {
+        changedFiles: [...changedSet],
+        verificationStatus: verification.status,
+        ...(verificationSummary ? { verificationSummary } : {}),
+        deadEndsCount: ledger.deadEnds?.length ?? runLedger.deadEnds.length,
+        ...(launch.worktree && wt
+          ? {
+              worktree: {
+                branchName: launch.worktree.branchName,
+                worktreePath: wt.worktreePath,
+                baseSha: wt.baseSha,
+                headSha: wt.headSha,
+                clean: wt.clean,
+              },
+            }
+          : {}),
+      }
+      const workRuns = child.getWorkExecutionSnapshot().runs
+      const outcome = (subStopContinuations > 0 ? workRuns.at(-1) : workRuns.find(run => run.id === launch.executionId))?.status
       const missing = Object.entries(launch.requiredToolCalls || {}).filter(([name, count]) => (successfulCalls.get(name)?.size || 0) < count)
       const acceptanceError = missing.length ? 'Required successful tool calls missing: ' + missing.map(([name, count]) => name + ' (' + (successfulCalls.get(name)?.size || 0) + '/' + count + ')').join(', ') : undefined
-      const ok = outcome === 'completed' && Boolean(text) && !acceptanceError && !requestDeadlineError
-      record.snapshot.lastOutcome = requestDeadlineError ? 'failed' : ok ? 'completed' : signal.aborted ? 'interrupted' : 'partial'
+      const ok = outcome === 'completed' && Boolean(assistantText) && !acceptanceError && !requestDeadlineError
+      const finalOutcome = requestDeadlineError ? 'failed' : ok ? 'completed' : signal.aborted ? 'interrupted' : 'partial'
+      if (receipt.changedFiles.length > 0 || (wt !== null && !wt.clean)) {
+        const receiptTag = formatSubAgentReceiptFooter(finalOutcome, receipt)
+        text = [text, receiptTag].filter(Boolean).join('\n\n')
+      }
+      record.snapshot.lastOutcome = finalOutcome
       record.snapshot.finalText = text
+      record.snapshot.receipt = receipt
       record.snapshot.error = ok ? undefined : requestDeadlineError?.message || acceptanceError || 'Child work did not complete fully'
-      return { ok, finalText: text, turns: modelTurns, elapsedMs: Date.now() - startedAt, truncated: !ok, error: record.snapshot.error, evidence }
+      return { ok, finalText: text, turns: modelTurns, elapsedMs: Date.now() - startedAt, truncated: !ok, error: record.snapshot.error, evidence, receipt }
     } catch (error) {
       record.snapshot.lastOutcome = requestDeadlineError ? 'failed' : signal.aborted || (error as { aborted?: boolean })?.aborted === true ? 'interrupted' : 'failed'
       record.snapshot.error = requestDeadlineError?.message || (error instanceof Error ? error.message : String(error))
@@ -243,9 +577,38 @@ export class ChildAgentController {
       record.snapshot.streamingText = undefined
       if (!this.closing.has(launch.agentId)) record.snapshot.state = 'idle'
       record.snapshot.pendingRequests = []
+      this.lastActiveAt.set(launch.agentId, Date.now())
       this.save(record)
     }
-    } finally { this.leases.delete(launch.agentId) }
+    } finally {
+      this.leases.delete(launch.agentId)
+      await this.evictOverflowIdleChildren()
+    }
+  }
+
+  private async evictOverflowIdleChildren(): Promise<void> {
+    if (this.destroyed) return
+    const idleCandidates: Array<{ agentId: string; lastActive: number; child: LiveChild }> = []
+    for (const [agentId, child] of this.live.entries()) {
+      if (this.leases.has(agentId) || this.closing.has(agentId)) continue
+      const record = this.records.get(agentId)
+      if (!record || record.snapshot.state !== 'idle') continue
+      if (record.snapshot.pendingRequests.length > 0) continue
+      idleCandidates.push({
+        agentId,
+        lastActive: this.lastActiveAt.get(agentId) ?? record.snapshot.updatedAt ?? 0,
+        child,
+      })
+    }
+    if (idleCandidates.length <= this.maxResidentIdleChildren) return
+    idleCandidates.sort((a, b) => a.lastActive - b.lastActive)
+    const toEvict = idleCandidates.slice(0, idleCandidates.length - this.maxResidentIdleChildren)
+    for (const entry of toEvict) {
+      if (this.leases.has(entry.agentId) || this.closing.has(entry.agentId)) continue
+      this.live.delete(entry.agentId)
+      entry.child.unsubscribe()
+      await entry.child.runtime.destroy({ evictOnly: true }).catch(() => {})
+    }
   }
 
   message(agentId: string, ownerSessionId: string, message: string, options: ChildMessageOptions = {}): ChildAgentMessageReceipt {

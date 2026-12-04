@@ -1,33 +1,155 @@
 import type { ReasoningEffort } from '@fluxos/contracts/agentTypes'
+import type { ModelCapabilities } from '@fluxos/contracts/modelConfigTypes'
 import type { APIConfig } from '@fluxos/contracts/stateTypes'
+import { isDefaultReasoningFamily, isModernOpenAIResponsesModel, looksLikeKimiModel, resolveOpenAICacheLifetimeMode } from './modelFamily'
 import { resolveNativeReasoningRequest } from './modelRegistry'
+import { MIN_CLAMPED_OUTPUT_TOKENS, fitThinkingBudget } from './modelRequestBudget'
+import { inferProviderFromBaseUrl } from './normalizeBaseUrl'
+export { looksLikeKimiModel }
 
-export function shouldOmitSamplingTemperature(config: APIConfig): boolean {
-  return resolveNativeReasoningRequest(
+export function isReasoningSamplingActive(config: APIConfig): boolean {
+  const effectiveProvider = config.provider === 'custom'
+    ? inferProviderFromBaseUrl(config.baseUrl, 'custom')
+    : config.provider
+  const request = resolveNativeReasoningRequest(
     config.defaultModel,
     config.reasoning,
-    config.provider,
+    effectiveProvider,
     config.modelCapabilities,
-  )?.omitTemperature === true
+  )
+  if (request?.omitTemperature === true) return true
+  if (request?.enabled && (request.thinking || request.reasoningEffort || request.outputConfig)) return true
+  if (config.reasoning?.enabled === true && config.reasoning.effort !== 'none') return true
+  if (
+    config.reasoning?.enabled !== false
+    && config.modelCapabilities?.reasoning !== false
+    && isDefaultReasoningFamily(config.defaultModel)
+  ) {
+    return true
+  }
+  return false
+}
+
+export function shouldOmitSamplingTemperature(config: APIConfig): boolean {
+  if (!isReasoningSamplingActive(config)) return false
+  // Thinking-capable upstreams reject default hardcoded temperature/top_p while
+  // reasoning is active unless explicitly configured on APIConfig.
+  return typeof config.temperature !== 'number' || !Number.isFinite(config.temperature)
 }
 
 /** Return false only when the active model metadata explicitly excludes it. */
 export function supportsSamplingTemperature(config: APIConfig): boolean {
+  if (config.modelCapabilities?.temperatureSupported === false) return false
   const parameters = config.modelCapabilities?.supportedParameters
   if (!parameters?.length) return true
-  return parameters.some(parameter => parameter.toLowerCase() === 'temperature' || parameter.toLowerCase() === 'top_p')
+  return parameters.some(parameter => parameter.trim().toLowerCase() === 'temperature')
 }
 
-export function looksLikeKimiModel(model?: string): boolean {
-  return /(?:^|[/_.:-])(?:kimi|moonshot)(?:$|[/_.:-])/i.test(String(model || '').trim())
-}
-
-export function setOpenAIPromptCacheLifetime(body: Record<string, unknown>, model?: string): void {
-  if (/gpt-5\.6/i.test(String(model || ''))) {
+export function setOpenAIPromptCacheLifetime(
+  body: Record<string, unknown>,
+  model?: string,
+  capabilities?: ModelCapabilities,
+): void {
+  const mode = resolveOpenAICacheLifetimeMode(model, capabilities)
+  if (mode === 'options_30m') {
     body.prompt_cache_options = { ttl: '30m' }
     return
   }
-  if (/gpt-5\.5/i.test(String(model || ''))) body.prompt_cache_retention = '24h'
+  if (mode === 'retention_24h') {
+    body.prompt_cache_retention = '24h'
+  }
+}
+
+function parseTokenNumber(raw: string | undefined): number | undefined {
+  if (!raw) return undefined
+  const parsed = Number(raw.replace(/_/g, ''))
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined
+}
+
+export type ClampedMaxTokensKind = 'model_limit' | 'context_overflow'
+
+export function clampRejectedMaxTokens(
+  body: Record<string, unknown>,
+  error?: string,
+): { field: string; from: number; to: number; kind: ClampedMaxTokensKind } | null {
+  if (!error) return null
+  const fields = ['max_output_tokens', 'max_completion_tokens', 'max_tokens'] as const
+  const field = fields.find(candidate => {
+    const value = body[candidate]
+    return typeof value === 'number' && Number.isFinite(value) && value > 0
+  })
+  if (!field) return null
+
+  const current = Math.floor(body[field] as number)
+  if (current <= MIN_CLAMPED_OUTPUT_TOKENS) return null
+
+  let parsedTarget: number | undefined
+  let kind: ClampedMaxTokensKind = 'model_limit'
+
+  const rangeMatch = error.match(/valid range[^[\n]*\[\d[\d_]*\s*,\s*(\d[\d_]*)\]/i)
+  const gtMatch = error.match(/(?:max_tokens|max_completion_tokens|max_output_tokens)\s*[:=]?\s*\d[\d_]*\s*>\s*(\d[\d_]*)/i)
+  const forwardLimitMatch = error.match(
+    /(?:max_tokens|max_completion_tokens|max_output_tokens|completion tokens|output tokens)[^.\n]{0,100}?(?:at most|less than or equal to|<=|maximum(?: allowed)?(?: value)?(?: is| of)?|cannot exceed|not exceed|must not exceed|up to)\s*(\d[\d_]*)/i,
+  )
+  const reverseLimitMatch = error.match(
+    /(?:at most|less than or equal to|<=|maximum(?: allowed)?(?: value)?(?: is| of)?|cannot exceed|not exceed|must not exceed)\s*(\d[\d_]*)\s*(?:completion|output)\s*tokens/i,
+  )
+
+  if (rangeMatch?.[1]) {
+    parsedTarget = parseTokenNumber(rangeMatch[1])
+  } else if (gtMatch?.[1]) {
+    parsedTarget = parseTokenNumber(gtMatch[1])
+  } else if (forwardLimitMatch?.[1]) {
+    parsedTarget = parseTokenNumber(forwardLimitMatch[1])
+  } else if (reverseLimitMatch?.[1]) {
+    parsedTarget = parseTokenNumber(reverseLimitMatch[1])
+  } else {
+    const contextOverflowMatch = error.match(
+      /(?:maximum context length is|context_length_exceeded|context window[^\d]{0,30})\s*(\d[\d_]*)[^\n]{0,160}?\((\d[\d_]*)\s+in (?:the )?(?:messages|prompt)/i,
+    )
+    const anthropicContextSumMatch = error.match(
+      /input length and [`'"]?(?:max_tokens|max_completion_tokens|max_output_tokens)[`'"]? exceed context limit:\s*(\d[\d_]*)\s*\+\s*\d[\d_]*\s*>\s*(\d[\d_]*)/i,
+    )
+    if (contextOverflowMatch?.[1] && contextOverflowMatch[2]) {
+      const maxContext = parseTokenNumber(contextOverflowMatch[1])
+      const promptTokens = parseTokenNumber(contextOverflowMatch[2])
+      if (maxContext !== undefined && promptTokens !== undefined) {
+        const room = maxContext - promptTokens - 512
+        if (room < MIN_CLAMPED_OUTPUT_TOKENS) return null
+        parsedTarget = room
+        kind = 'context_overflow'
+      }
+    } else if (anthropicContextSumMatch?.[1] && anthropicContextSumMatch[2]) {
+      const promptTokens = parseTokenNumber(anthropicContextSumMatch[1])
+      const maxContext = parseTokenNumber(anthropicContextSumMatch[2])
+      if (maxContext !== undefined && promptTokens !== undefined) {
+        const room = maxContext - promptTokens - 512
+        if (room < MIN_CLAMPED_OUTPUT_TOKENS) return null
+        parsedTarget = room
+        kind = 'context_overflow'
+      }
+    } else if (
+      /(?:max_tokens|max_completion_tokens|max_output_tokens)[^.\n]{0,80}?(?:out of range|too (?:large|high)|exceed)/i.test(error)
+    ) {
+      parsedTarget = Math.floor(current / 2)
+      if (/(?:context|prompt|input\s+(?:length|tokens)|messages)/i.test(error)) {
+        kind = 'context_overflow'
+      }
+    }
+  }
+
+  if (parsedTarget === undefined || parsedTarget < 1) return null
+  const to = Math.max(MIN_CLAMPED_OUTPUT_TOKENS, Math.min(current - 1, Math.floor(parsedTarget)))
+  if (to >= current) return null
+
+  body[field] = to
+  if (body.thinking && typeof body.thinking === 'object' && !Array.isArray(body.thinking)) {
+    const thinking = body.thinking as Record<string, unknown>
+    if (typeof thinking.budget_tokens === 'number' && Number.isFinite(thinking.budget_tokens) && thinking.budget_tokens > 0) {
+      thinking.budget_tokens = fitThinkingBudget(thinking.budget_tokens, to)
+    }
+  }
+  return { field, from: current, to, kind }
 }
 
 export function setOpenAIChatMaxTokens(
@@ -37,7 +159,7 @@ export function setOpenAIChatMaxTokens(
   model?: string,
 ): 'max_tokens' | 'max_completion_tokens' | null {
   if (!Number.isFinite(maxTokens) || maxTokens <= 0) return null
-  const key = provider === 'kimi' || looksLikeKimiModel(model)
+  const key = provider === 'kimi' || looksLikeKimiModel(model) || isModernOpenAIResponsesModel(model)
     ? 'max_completion_tokens'
     : 'max_tokens'
   delete body.max_tokens
@@ -54,10 +176,24 @@ export function extractUnsupportedRequestParam(error?: string): string | null {
   if (named?.[1]) return named[1]
   const deprecated = error.match(/["'`]?([A-Za-z0-9_.-]+)["'`]?\s+is\s+deprecated\b/i)
   if (deprecated?.[1]) return deprecated[1]
-  if (!/(?:extra inputs?|extra fields?|not permitted|not allowed|unsupported|unrecognized|deprecated)/i.test(error)) return null
+  // `temperature may only be set to 1 when thinking is enabled`: the field is
+  // the offender even though the wording does not use "unsupported".
+  if (/temperature[^.]*?\b(?:thinking|reasoning)\b/i.test(error)) return 'temperature'
+  if (/top_p[^.]*?\b(?:thinking|reasoning)\b/i.test(error)) return 'top_p'
+  if (/invalid\s+signature\s+in\s+thinking\s+block|\bsignature\b[^.]*?\bthinking\b|\bthinking[.\s:'"`[\]0-9]*signature\b/i.test(error)) {
+    return 'thinking.signature'
+  }
+  if (
+    /(?:\bcache_control[.\s:'"`[\]0-9]*ttl\b|\bttl\b[^.]*?\b(?:1h|ephemeral|cache_control)\b|\b(?:1h|extended)[_ -]*cache[_ -]*ttl\b)/i.test(error)
+    && /(?:extra inputs?|extra fields?|not permitted|not allowed|not supported|unsupported|unrecognized|unknown|invalid|not enabled|rejected)/i.test(error)
+  ) {
+    return 'cache_control.ttl'
+  }
+  if (!/(?:extra inputs?|extra fields?|not permitted|not allowed|not supported|unsupported|unrecognized|deprecated)/i.test(error)) return null
   const knownOptionalParams = [
-    'cache_control', 'anthropic-beta', 'output_config', 'thinking', 'reasoning_effort',
-    'reasoning', 'summary', 'temperature', 'stream_options', 'parallel_tool_calls', 'tool_choice',
+    'cache_control.ttl', 'cache_control', 'eager_input_streaming', 'anthropic-beta', 'output_config', 'thinking', 'reasoning_effort',
+    'reasoning.encrypted_content', 'include',
+    'reasoning', 'summary', 'temperature', 'top_p', 'stream_options', 'parallel_tool_calls', 'tool_choice',
     'tools', 'prompt_cache_key', 'prompt_cache_options.ttl', 'prompt_cache_options', 'prompt_cache_retention', 'store', 'text.verbosity', 'verbosity', 'text',
     'max_completion_tokens', 'max_output_tokens', 'max_tokens',
   ]
@@ -102,10 +238,20 @@ export function removeOpenAICompatibleRequestParam(body: Record<string, unknown>
       return true
     }
   }
+  if (param === 'reasoning.encrypted_content') {
+    if (Array.isArray(body.include)) {
+      const next = body.include.filter(item => item !== 'reasoning.encrypted_content')
+      if (next.length !== body.include.length) {
+        if (next.length > 0) body.include = next
+        else delete body.include
+        return true
+      }
+    }
+  }
   const removable = new Set([
-    'temperature', 'max_output_tokens', 'max_completion_tokens', 'max_tokens',
+    'temperature', 'top_p', 'max_output_tokens', 'max_completion_tokens', 'max_tokens',
     'stream_options', 'tools', 'tool_choice', 'parallel_tool_calls',
-    'thinking', 'reasoning', 'reasoning_effort', 'output_config',
+    'thinking', 'reasoning', 'reasoning_effort', 'output_config', 'include',
     'prompt_cache_key', 'prompt_cache_options', 'prompt_cache_retention', 'store', 'text',
   ])
   if (!removable.has(rootParam)) return false
@@ -161,7 +307,42 @@ export function downgradeReasoningEffort(body: Record<string, unknown>): { from:
 
 export function isReasoningEffortValueError(error?: string): boolean {
   if (!error || !/(?:reasoning[_ .-]?effort|output_config.*effort|effort)/i.test(error)) return false
-  return /(?:invalid|unsupported value|not supported|allowed values|one of|must be)/i.test(error)
+  return /(?:invalid|unsupported value|not supported|allowed values|one of|must be|input should be)/i.test(error)
+}
+
+export function stripAnthropicThinkingBlocksFromMessage(
+  message: Record<string, unknown>,
+): { message: Record<string, unknown>; stripped: boolean } {
+  if (message.role !== 'assistant' || !Array.isArray(message.content)) {
+    return { message, stripped: false }
+  }
+  const blocks = message.content
+  let hasThinkingBlock = false
+  const fallbackTexts: string[] = []
+  const kept: unknown[] = []
+  for (const block of blocks) {
+    if (block && typeof block === 'object') {
+      const record = block as Record<string, unknown>
+      if (record.type === 'thinking' || record.type === 'redacted_thinking') {
+        hasThinkingBlock = true
+        if (record.type === 'thinking' && typeof record.thinking === 'string' && record.thinking.trim()) {
+          fallbackTexts.push(record.thinking.trim())
+        }
+        continue
+      }
+    }
+    kept.push(block)
+  }
+  if (!hasThinkingBlock) {
+    return { message, stripped: false }
+  }
+  const nextContent = kept.length > 0
+    ? kept
+    : [{ type: 'text', text: fallbackTexts.join('\n\n') || '...' }]
+  return {
+    message: { ...message, content: nextContent },
+    stripped: true,
+  }
 }
 
 export function removeAnthropicCompatibleRequestParam(
@@ -172,6 +353,55 @@ export function removeAnthropicCompatibleRequestParam(
   const pathParts = param.split('.')
   const rootParam = pathParts[0]
   const nestedParam = pathParts[pathParts.length - 1]
+  if (param === 'thinking.signature') {
+    if (!Array.isArray(body.messages)) return false
+    let strippedAny = false
+    body.messages = body.messages.map(entry => {
+      if (!entry || typeof entry !== 'object') return entry
+      const res = stripAnthropicThinkingBlocksFromMessage(entry as Record<string, unknown>)
+      if (res.stripped) strippedAny = true
+      return res.message
+    })
+    return strippedAny
+  }
+  if (param === 'eager_input_streaming' || rootParam === 'eager_input_streaming' || nestedParam === 'eager_input_streaming') {
+    if (!Array.isArray(body.tools)) return false
+    let removed = false
+    body.tools = body.tools.map(tool => {
+      if (!tool || typeof tool !== 'object' || Array.isArray(tool)) return tool
+      const record = tool as Record<string, unknown>
+      if (!Object.prototype.hasOwnProperty.call(record, 'eager_input_streaming')) return tool
+      const { eager_input_streaming: _omitted, ...rest } = record
+      removed = true
+      return rest
+    })
+    return removed
+  }
+  if (param === 'cache_control.ttl' || rootParam === 'ttl' || nestedParam === 'ttl') {
+    let strippedTtl = false
+    const downgradeCacheControl = (value: unknown): unknown => {
+      if (Array.isArray(value)) return value.map(downgradeCacheControl)
+      if (!value || typeof value !== 'object') return value
+      const output: Record<string, unknown> = {}
+      for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+        if (key === 'cache_control' && child && typeof child === 'object' && !Array.isArray(child)) {
+          const cc = child as Record<string, unknown>
+          if (Object.prototype.hasOwnProperty.call(cc, 'ttl')) {
+            const { ttl: _ttl, ...rest } = cc
+            output[key] = Object.keys(rest).length > 0 ? rest : { type: 'ephemeral' }
+            strippedTtl = true
+            continue
+          }
+        }
+        output[key] = downgradeCacheControl(child)
+      }
+      return output
+    }
+    for (const key of ['system', 'messages', 'tools']) {
+      if (body[key] !== undefined) body[key] = downgradeCacheControl(body[key])
+    }
+    if (strippedTtl) return true
+  }
   if (rootParam === 'cache_control' || nestedParam === 'cache_control') {
     let removed = false
     const strip = (value: unknown): unknown => {
@@ -197,7 +427,7 @@ export function removeAnthropicCompatibleRequestParam(
     delete headers['anthropic-beta']
     return true
   }
-  const removable = new Set(['temperature', 'thinking', 'output_config', 'tool_choice'])
+  const removable = new Set(['temperature', 'top_p', 'thinking', 'output_config', 'tool_choice'])
   if (!removable.has(rootParam) || !Object.prototype.hasOwnProperty.call(body, rootParam)) return false
   delete body[rootParam]
   return true

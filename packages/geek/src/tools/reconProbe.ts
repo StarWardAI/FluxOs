@@ -1,9 +1,13 @@
 import { promises as dns } from 'node:dns'
-import { createConnection } from 'node:net'
+import { createConnection, isIP } from 'node:net'
 import { connect as tlsConnect } from 'node:tls'
-import { resolveAndValidateTargetHost, validateTargetHost } from '../scopeGuard'
+import { validateTargetHost } from '../scopeGuard'
 
 const DEFAULT_COMMON_PORTS = [21, 22, 53, 80, 443, 3000, 3306, 5432, 6379, 8000, 8080, 8443] as const
+
+export type ReconDnsResolver = (
+  hostname: string,
+) => Promise<ReadonlyArray<{ address: string; family: number }>>
 
 export interface PortProbeResult {
   port: number
@@ -26,12 +30,48 @@ export interface TlsCertificateInfo {
   warnings: string[]
 }
 
-async function probeSinglePort(host: string, port: number, timeoutMs: number): Promise<PortProbeResult> {
+async function resolveAndPinReconHost(
+  rawHost: string,
+  resolver: ReconDnsResolver,
+): Promise<{ host: string; pinnedIp: string }> {
+  const check = validateTargetHost(rawHost)
+  if (!check.allowed || !check.normalizedHost) {
+    throw new Error(check.reason ?? 'Target host failed scope validation')
+  }
+  const host = check.normalizedHost
+  const ipKind = isIP(host)
+  if (ipKind === 4 || ipKind === 6) {
+    return { host, pinnedIp: host }
+  }
+
+  let records: ReadonlyArray<{ address: string; family: number }>
+  try {
+    records = await resolver(host)
+  } catch (err) {
+    throw new Error(
+      `DNS resolution failed for "${host}": ${err instanceof Error ? err.message : String(err)}`,
+    )
+  }
+  if (!records || records.length === 0) {
+    throw new Error(`DNS resolution returned no addresses for "${host}"`)
+  }
+  for (const entry of records) {
+    const ipCheck = validateTargetHost(entry.address)
+    if (!ipCheck.allowed) {
+      throw new Error(
+        ipCheck.reason ?? `Hostname "${host}" resolves to blocked address (${entry.address})`,
+      )
+    }
+  }
+  return { host, pinnedIp: records[0]!.address }
+}
+
+async function probeSinglePort(pinnedIp: string, port: number, timeoutMs: number): Promise<PortProbeResult> {
   const started = Date.now()
   return new Promise(resolve => {
     let settled = false
     let banner = ''
-    const socket = createConnection({ host, port })
+    const socket = createConnection({ host: pinnedIp, port })
     const finish = (state: PortProbeResult['state']) => {
       if (settled) return
       settled = true
@@ -60,7 +100,12 @@ async function probeSinglePort(host: string, port: number, timeoutMs: number): P
   })
 }
 
-async function inspectTls(host: string, port: number, timeoutMs: number): Promise<TlsCertificateInfo | null> {
+async function inspectTls(
+  pinnedIp: string,
+  host: string,
+  port: number,
+  timeoutMs: number,
+): Promise<TlsCertificateInfo | null> {
   return new Promise(resolve => {
     let settled = false
     const done = (value: TlsCertificateInfo | null) => {
@@ -70,9 +115,9 @@ async function inspectTls(host: string, port: number, timeoutMs: number): Promis
       resolve(value)
     }
     const socket = tlsConnect({
-      host,
+      host: pinnedIp,
       port,
-      servername: host,
+      servername: isIP(host) ? undefined : host,
       rejectUnauthorized: false,
       timeout: timeoutMs,
     }, () => {
@@ -118,6 +163,7 @@ export async function runReconProbe(options: {
   includeTls?: boolean
   tlsPort?: number
   timeoutMs?: number
+  resolver?: ReconDnsResolver
 }): Promise<{
   host: string
   dns?: Record<string, unknown>
@@ -125,11 +171,9 @@ export async function runReconProbe(options: {
   scannedPortCount: number
   tls?: TlsCertificateInfo | null
 }> {
-  const check = await resolveAndValidateTargetHost(options.host)
-  if (!check.allowed || !check.normalizedHost) {
-    throw new Error(check.reason ?? 'Target host failed scope validation')
-  }
-  const host = check.normalizedHost
+  const resolver: ReconDnsResolver =
+    options.resolver ?? (hostname => dns.lookup(hostname, { all: true, verbatim: true }))
+  const { host, pinnedIp } = await resolveAndPinReconHost(options.host, resolver)
   const timeoutMs = Math.max(250, Math.min(5_000, options.timeoutMs ?? 1_200))
   const ports = (options.ports?.length ? options.ports : DEFAULT_COMMON_PORTS)
     .filter(p => Number.isInteger(p) && p >= 1 && p <= 65535)
@@ -170,18 +214,18 @@ export async function runReconProbe(options: {
     }
   }
 
-  // Probe ports in bounded batches of 8 for polite, deterministic diagnostics.
+  // Probe ports in bounded batches of 8 against the DNS-pinned IP to prevent TOCTOU rebinding.
   const results: PortProbeResult[] = []
   for (let i = 0; i < ports.length; i += 8) {
     const batch = ports.slice(i, i + 8)
-    const batchOut = await Promise.all(batch.map(port => probeSinglePort(host, port, timeoutMs)))
+    const batchOut = await Promise.all(batch.map(port => probeSinglePort(pinnedIp, port, timeoutMs)))
     results.push(...batchOut)
   }
 
   const openPorts = results.filter(item => item.state === 'open')
   const tlsCandidatePort = options.tlsPort ?? (openPorts.some(p => p.port === 443) ? 443 : openPorts.find(p => p.port === 8443)?.port)
   const tls = options.includeTls !== false && tlsCandidatePort
-    ? await inspectTls(host, tlsCandidatePort, Math.max(timeoutMs, 2_000))
+    ? await inspectTls(pinnedIp, host, tlsCandidatePort, Math.max(timeoutMs, 2_000))
     : undefined
 
   return {

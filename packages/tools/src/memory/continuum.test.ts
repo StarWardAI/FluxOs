@@ -293,6 +293,52 @@ describe('continuum recall routing', () => {
     expect(rollup?.text).not.toContain('已被篡改的细节')
     expect(rollup?.refs.some(ref => ref.digest === digestFor('gone'))).toBe(false)
   })
+
+  it('ranks daily rollups and entity dossiers with BM25F across camelCase, snake_case, file paths, and multi-term CJK queries', async () => {
+    const { store } = setup()
+    store.appendDaily('2026-10-20', [{
+      conversationId: 'c-generic',
+      title: 'General auth notes',
+      workspaceId: 'a',
+      summary: 'Discussed token expiry',
+      keyDetails: [{ text: 'Updated token timeout comments', refs: [] }],
+    }])
+    store.appendDaily('2026-10-22', [{
+      conversationId: 'c-exact',
+      title: 'Refactor verify_jwt_token in src/auth/jwtVerifier.ts',
+      workspaceId: 'a',
+      summary: 'Hardened signature checks in src/auth/jwtVerifier.ts',
+      keyDetails: [
+        { text: 'verify_jwt_token now rejects alg=none in src/auth/jwtVerifier.ts', refs: [] },
+        { text: '与阿澄确认安全审计预算上限 5000 元', refs: [] },
+      ],
+    }])
+    store.upsertEntity({
+      name: 'AuthService',
+      kind: 'project',
+      aliases: ['auth_service'],
+      summary: 'Core JWT verification in src/auth/jwtVerifier.ts',
+      events: [
+        { date: '2026-10-22', at: Date.parse('2026-10-22T00:00:00Z'), text: 'Hardened verify_jwt_token signature validation', refs: [] },
+      ],
+    })
+
+    // camelCase query matches snake_case + path in rollup and ranks exact match first
+    const bySymbol = await routeRecall(
+      { depth: 'topic', query: 'verifyJwtToken src/auth/jwtVerifier.ts' },
+      { store, now: () => Date.parse('2026-10-24T12:00:00Z') },
+    )
+    expect(bySymbol.sections.some(s => s.kind === 'entity' && s.title.includes('AuthService'))).toBe(true)
+    const rollupSections = bySymbol.sections.filter(s => s.kind === 'rollup')
+    expect(rollupSections[0]?.title).toContain('2026-10-22')
+
+    // Multi-term non-adjacent CJK query ("阿澄 预算") matches rollup that naive .includes() missed
+    const byCjkTerms = await routeRecall(
+      { depth: 'deep', query: '阿澄 预算' },
+      { store, now: () => Date.parse('2026-10-24T12:00:00Z') },
+    )
+    expect(byCjkTerms.sections.some(s => s.kind === 'rollup' && s.text.includes('5000'))).toBe(true)
+  })
 })
 
 describe('recall tool surface', () => {

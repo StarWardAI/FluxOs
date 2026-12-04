@@ -23,4 +23,9 @@ export interface HostToolPolicy {
 
 export interface ToolPermissionContext {
   trustedHostTool?: boolean
+  isReadOnly?: boolean
+  capabilityProfile?: import('./agentTypes').CapabilityProfile
+  sandbox?: import('./sandboxTypes').SandboxConfig
+  sandboxAvailable?: boolean
+  workspacePath?: string
 }

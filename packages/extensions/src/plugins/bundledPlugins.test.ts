@@ -2,11 +2,11 @@ import { describe, expect, it } from 'vitest'
 import { BUNDLED_PLUGINS } from './bundledPlugins'
 
 describe('bundled plugins', () => {
-  it('ships the local office suite as a declarative bundled plugin', () => {
+  it('ships the local office suite as a declarative bundled plugin disabled by default', () => {
     expect(BUNDLED_PLUGINS).toHaveLength(2)
     const office = BUNDLED_PLUGINS.find(entry => entry.manifest.id === 'fluxagent.office-workagent')
     expect(office).toMatchObject({
-      enabledByDefault: true,
+      enabledByDefault: false,
       manifest: {
         id: 'fluxagent.office-workagent',
         name: '全能办公工作代理',

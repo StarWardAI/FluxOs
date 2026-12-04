@@ -63,6 +63,10 @@
       "types": "./dist/gitTypes.d.ts",
       "import": "./dist/gitTypes.js"
     },
+    "./hookTypes": {
+      "types": "./dist/hookTypes.d.ts",
+      "import": "./dist/hookTypes.js"
+    },
     "./memoryTypes": {
       "types": "./dist/memoryTypes.d.ts",
       "import": "./dist/memoryTypes.js"
@@ -87,9 +91,17 @@
       "types": "./dist/runtimeTaskTypes.d.ts",
       "import": "./dist/runtimeTaskTypes.js"
     },
+    "./sandboxTypes": {
+      "types": "./dist/sandboxTypes.d.ts",
+      "import": "./dist/sandboxTypes.js"
+    },
     "./skillTypes": {
       "types": "./dist/skillTypes.d.ts",
       "import": "./dist/skillTypes.js"
+    },
+    "./swarmTypes": {
+      "types": "./dist/swarmTypes.d.ts",
+      "import": "./dist/swarmTypes.js"
     },
     "./stateTypes": {
       "types": "./dist/stateTypes.d.ts",

@@ -82,6 +82,16 @@ async function loadStorage() {
   }
 }
 
+async function tryFsync(handle) {
+  try {
+    await handle.sync()
+  } catch (error) {
+    // Node 24+ Permission Model disables fsync with ERR_ACCESS_DENIED;
+    // atomic temp-file write + close + rename still preserves snapshot integrity.
+    if (error?.code !== 'ERR_ACCESS_DENIED') throw error
+  }
+}
+
 async function saveStorage(value) {
   requirePermission('storage')
   const temporaryPath = join(storagePath, `.storage-${randomUUID()}.tmp`)
@@ -89,11 +99,11 @@ async function saveStorage(value) {
     const file = await open(temporaryPath, 'wx', 0o600)
     try {
       await file.writeFile(`${JSON.stringify(value, null, 2)}\n`)
-      await file.sync()
+      await tryFsync(file)
     } finally { await file.close() }
     await rename(temporaryPath, join(storagePath, 'storage.json'))
     const directory = await open(storagePath, 'r')
-    try { await directory.sync() } finally { await directory.close() }
+    try { await tryFsync(directory) } finally { await directory.close() }
   } finally { await rm(temporaryPath, { force: true }) }
 }
 

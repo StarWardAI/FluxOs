@@ -254,26 +254,85 @@ describe('RuntimeTaskManager', () => {
     }
   })
 
-  it('recovers a live process as observable and read-only', async () => {
+  it('recovers a live process with fallback stop control and rejects reused PIDs on signature mismatch', async () => {
     const root = mkdtempSync(join(tmpdir(), 'fluxagent-runtime-live-recovery-'))
     const journalPath = join(root, 'journal.jsonl')
     try {
-      const first = new RuntimeTaskManager({ journalPath, now: () => 100 })
+      const stopSpy = vi.fn(async () => {})
+      const first = new RuntimeTaskManager({
+        journalPath,
+        now: () => 100,
+        getProcessStartSignature: pid => (pid === 42 ? 'Mon Dec 2 10:00:00 2026' : 'other'),
+      })
       const task = first.createTask({ kind: 'terminal', status: 'running', pid: 42 })
+      const reusedTask = first.createTask({ kind: 'shell', status: 'running', pid: 99 })
+
       const recovered = new RuntimeTaskManager({
         journalPath,
         now: () => 200,
-        isProcessAlive: pid => pid === 42,
+        isProcessAlive: pid => pid === 42 || pid === 99,
+        getProcessStartSignature: pid => (pid === 42 ? 'Mon Dec 2 10:00:00 2026' : 'REUSED_DIFFERENT_LSTART'),
+        createRecoveredStopControl: () => stopSpy,
       })
 
       expect(recovered.getTask(task.id)).toMatchObject({
         status: 'running',
         pid: 42,
         endedAt: undefined,
-        metadata: { recovered: true, controlAvailable: false },
+        metadata: {
+          recovered: true,
+          controlAvailable: true,
+          processStartSignature: 'Mon Dec 2 10:00:00 2026',
+        },
       })
-      await expect(recovered.stopTask(task.id)).rejects.toThrow('cannot be stopped')
+      expect(recovered.getTask(reusedTask.id)).toMatchObject({
+        status: 'orphaned',
+        error: 'Recovered process PID was reused by a different process',
+        metadata: { recovered: true, controlAvailable: false, pidReused: true },
+      })
+
+      // Stdin pipe remains unavailable after crash, but stopTask cleanly reaps recovered orphan
+      await expect(recovered.writeTask(task.id, 'input\n')).rejects.toThrow('does not accept input')
+      const stopped = await recovered.stopTask(task.id)
+      expect(stopSpy).toHaveBeenCalledOnce()
+      expect(stopped).toMatchObject({ status: 'stopped', endedAt: 200 })
     } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it.skipIf(process.platform === 'win32')('terminates a real crash-recovered orphan subprocess via createProcessTerminator', async () => {
+    const { spawn } = await import('node:child_process')
+    const root = mkdtempSync(join(tmpdir(), 'fluxagent-runtime-real-orphan-'))
+    const journalPath = join(root, 'journal.jsonl')
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+      detached: true,
+      stdio: 'ignore',
+    })
+    child.unref()
+    const pid = child.pid!
+    const isAlive = (targetPid: number) => {
+      try {
+        process.kill(targetPid, 0)
+        return true
+      } catch {
+        return false
+      }
+    }
+    try {
+      expect(isAlive(pid)).toBe(true)
+      const first = new RuntimeTaskManager({ journalPath })
+      const task = first.createTask({ kind: 'terminal', status: 'running', pid })
+      await new Promise(resolve => setTimeout(resolve, 60))
+
+      const recovered = new RuntimeTaskManager({ journalPath })
+      expect(recovered.getTask(task.id)?.status).toBe('running')
+      const stopped = await recovered.stopTask(task.id)
+      expect(stopped.status).toBe('stopped')
+      expect(isAlive(pid)).toBe(false)
+    } finally {
+      try { process.kill(-pid, 'SIGKILL') } catch {}
+      try { process.kill(pid, 'SIGKILL') } catch {}
       rmSync(root, { recursive: true, force: true })
     }
   })

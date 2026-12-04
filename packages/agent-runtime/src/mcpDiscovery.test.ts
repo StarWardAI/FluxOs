@@ -59,35 +59,65 @@ function harness(protocol = 'chat/completions', mode: 'plan' | 'vibe' = 'vibe') 
 }
 
 describe('cache-stable built-in and MCP discovery', () => {
-  it.each(['chat/completions', 'responses', 'messages'])('keeps the same small tools prefix after discovery on %s', async protocol => {
+  it.each(['chat/completions', 'responses', 'messages'])('keeps 100%% identical tools[] array length and order after discovery on %s (SPEC-21 zero-cache-break)', async protocol => {
     const h = harness(protocol)
     const before = await h.wire()
     const names = before.tools.map(tool => tool.function?.name ?? tool.name!)
-    expect(names.length).toBeLessThanOrEqual(14)
+    expect(names.length).toBeLessThanOrEqual(16)
     expect(names).toEqual(expect.arrayContaining(['tool_search', 'call_tool', 'read_file']))
     expect(names).not.toContain('git_commit')
     expect(h.mcp(before)).toEqual([])
     const result = await h.search('unique7')
     expect(result.isError).toBe(false)
     expect(result.output).toContain('catalog__tool07')
+    expect(result.output).toContain('arguments: { query: string }')
+    // Verbose 1,500-token raw schema documentation is NOT dumped into context
+    expect(result.output.length).toBeLessThan(450)
     expect(result.output).not.toContain('unselected__secret')
+    const stripCacheControl = (tools: WireTool[]) => tools.map(tool => {
+      const clone = { ...(tool as unknown as Record<string, unknown>) }
+      delete clone.cache_control
+      return clone
+    })
+    const toolNames = (request: WireRequest) => request.tools.map(tool => tool.function?.name ?? tool.name!)
     const after = await h.wire()
-    expect(after.tools).toEqual(before.tools)
+    // Zero-cache-break invariant: top-level tools[] array length & order remain 100% unchanged!
+    expect(stripCacheControl(after.tools)).toEqual(stripCacheControl(before.tools))
+    expect(toolNames(after)).toEqual(names)
     expect(after.prompt_cache_key).toBe(before.prompt_cache_key)
-    expect((await h.wire()).tools).toEqual(before.tools)
+    const repeatAfter = await h.wire()
+    expect(stripCacheControl(repeatAfter.tools)).toEqual(stripCacheControl(before.tools))
     const git = await h.search('git_commit')
     expect(git.output).toContain('git_commit')
-    expect(git.output).toContain('inputSchema')
-    expect((await h.wire()).tools).toEqual(before.tools)
+    expect(git.output).toContain('arguments:')
+    const afterGit = await h.wire()
+    expect(stripCacheControl(afterGit.tools)).toEqual(stripCacheControl(before.tools))
+    expect(afterGit.prompt_cache_key).toBe(before.prompt_cache_key)
     const metricsDirectory = process.env.FLUXAGENT_DISCOVERY_METRICS_DIR
     if (metricsDirectory) {
       writeFileSync(join(metricsDirectory, `discovery-${protocol.replace('/', '-')}.json`), JSON.stringify({
         protocol, residentCount: names.length, utf8Bytes: Buffer.byteLength(JSON.stringify(before.tools)),
-        prefixHash: createHash('sha256').update(JSON.stringify(before.tools)).digest('hex'),
-        unchangedAfterDiscovery: JSON.stringify(before.tools) === JSON.stringify(after.tools),
+        prefixHash: createHash('sha256').update(JSON.stringify(stripCacheControl(before.tools))).digest('hex'),
+        unchangedAfterDiscovery: JSON.stringify(stripCacheControl(before.tools)) === JSON.stringify(stripCacheControl(after.tools)),
         limitation: 'Serialized wire fixture only; real-model token usage and provider cache hits were not measured.',
       }, null, 2))
     }
+  })
+
+  it.each(['chat/completions', 'responses', 'messages'])('supports native JSON object call_tool({ name, arguments }) as well as arguments_json on %s', async protocol => {
+    const h = harness(protocol)
+    const nativeCall = { id: 'native-invoke', name: 'call_tool', arguments: { name: 'catalog__tool07', arguments: { query: 'native-object-fixture' } } }
+    h.setNextCall(nativeCall)
+    const assistant = await h.internal.callModel()
+    expect(assistant.toolCalls).toEqual([expect.objectContaining({
+      id: nativeCall.id,
+      name: 'catalog__tool07',
+      arguments: { query: 'native-object-fixture' },
+      modelInvocation: { name: 'call_tool', arguments: nativeCall.arguments },
+    })])
+    const results = await h.internal.executeToolCalls(assistant.toolCalls!)
+    expect(results[0]).toMatchObject({ name: 'catalog__tool07', isError: false })
+    expect(h.handler).toHaveBeenCalledTimes(1)
   })
 
   it.each(['chat/completions', 'responses', 'messages'])('decodes %s calls before lifecycle and replays the exact wire arguments', async protocol => {

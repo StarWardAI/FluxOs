@@ -85,6 +85,20 @@ export interface SubAgentInvocation {
   onEvent?: (event: SubAgentEvent) => void
 }
 
+export interface SubAgentHandoffReceipt {
+  changedFiles: string[]
+  verificationStatus: 'verified' | 'stale_after_edit' | 'failed' | 'none'
+  verificationSummary?: string
+  deadEndsCount: number
+  worktree?: {
+    branchName: string
+    worktreePath: string
+    baseSha: string
+    headSha: string
+    clean: boolean
+  }
+}
+
 export interface SubAgentResult {
   ok: boolean
   finalText?: string
@@ -93,4 +107,5 @@ export interface SubAgentResult {
   elapsedMs: number
   truncated?: boolean
   error?: string
+  receipt?: SubAgentHandoffReceipt
 }

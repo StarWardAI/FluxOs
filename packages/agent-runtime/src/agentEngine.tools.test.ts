@@ -107,7 +107,7 @@ describe('AgentEngine tool lifecycle integration', () => {
     }
   }, 10_000)
 
-  it('verifies an ordinary npm test through its background session and preserves the command log', async () => {
+  it('keeps ordinary npm test and pytest commands unmutated without verification_paths while supporting explicit verification_paths and command logs', async () => {
     const root = mkdtempSync(join(tmpdir(), 'fluxagent-npm-verification-'))
     const conversationId = 'test-verification-fixture'
     const executor = new NodeToolExecutor(root, { ownerSessionId: conversationId, capabilityProfile: 'danger-full-access', runtimeLogsRoot: join(root, 'logs') })
@@ -118,7 +118,31 @@ describe('AgentEngine tool lifecycle integration', () => {
       writeFileSync(join(root, 'package.json'), JSON.stringify({ scripts: { test: 'node --test' } }))
       const testFile = join(root, 'arithmetic.test.mjs')
       writeFileSync(testFile, "import test from 'node:test'; test('fails', () => { throw Error('expected failure') })")
-      const launch = await internal.executeSingleTool({ id: 'launch', name: 'run_command', arguments: { command: 'npm test' } })
+
+      // Ordinary `npm test` without `verification_paths` must NOT rewrite the command or attach synthetic verification
+      const foregroundByDefault = await internal.executeSingleTool({ id: 'fg-default', name: 'run_command', arguments: { command: 'npm test' } })
+      expect(foregroundByDefault).toMatchObject({
+        isError: false,
+        output: expect.stringContaining('Process exited with code 1'),
+        data: {
+          command: 'npm test',
+          process: { state: 'exited', exitCode: 1 },
+        },
+      })
+      if (foregroundByDefault.data?.kind === 'command') {
+        expect(foregroundByDefault.data.verification).toBeUndefined()
+      }
+
+      // Ordinary background `npm test` must NOT rewrite to `--test-reporter=tap`
+      const plainBg = await internal.executeSingleTool({ id: 'plain-bg', name: 'run_command', arguments: { command: 'npm test', run_in_background: true } })
+      expect(plainBg).toMatchObject({ isError: false, data: { command: 'npm test', process: { state: 'running' } } })
+      const plainBgId = plainBg.data?.kind === 'command' ? plainBg.data.sessionId! : ''
+      await vi.waitFor(async () => {
+        expect((await executor.ptyGetBuffer(plainBgId)).session?.exitCode).toBe(1)
+      }, { timeout: 4_000 })
+
+      // Explicit TAP command in background session still parses TAP report and preserves command log isolation
+      const launch = await internal.executeSingleTool({ id: 'launch', name: 'run_command', arguments: { command: 'npm test -- --test-reporter=tap', run_in_background: true } })
       expect(launch, launch.output).toMatchObject({ isError: false, data: { process: { state: 'running' } } })
       const sessionId = launch.data?.kind === 'command' ? launch.data.sessionId! : ''
       await vi.waitFor(async () => {
@@ -145,12 +169,28 @@ describe('AgentEngine tool lifecycle integration', () => {
       expect(log).toMatchObject({ isError: false, output: expect.stringContaining('expected failure') })
       expect(executor.readCommandLog(logSource!.slice('command-log/'.length), 'another-conversation', 0, 4096, () => {}))
         .toMatchObject({ success: false })
+
       writeFileSync(testFile, "import test from 'node:test'; test('passes', () => {})")
       const passing = await internal.executeSingleTool({ id: 'pass', name: 'run_command', arguments: { command: 'npm run test', run_in_background: false } })
       expect(passing).toMatchObject({ isError: false, data: {
+        command: 'npm run test',
         process: { state: 'exited', exitCode: 0 },
-        verification: { runner: 'node-test', status: 'passed', counts: { passed: 1 } },
       } })
+      if (passing.data?.kind === 'command') {
+        expect(passing.data.verification).toBeUndefined()
+      }
+
+      // Ordinary pytest command without verification_paths must NOT inject auto-pytest PYTHONPATH/PYTEST_PLUGINS
+      const runSpy = vi.spyOn(executor, 'runCommand')
+      const ordinaryPytest = await internal.executeSingleTool({
+        id: 'ordinary-pytest',
+        name: 'run_command',
+        arguments: { command: 'node -e "process.exit(0)" && echo pytest' },
+      })
+      expect(ordinaryPytest.isError).toBe(false)
+      expect(runSpy.mock.calls.at(-1)?.[8]).toBeUndefined()
+      runSpy.mockRestore()
+
       const explicit = await internal.executeSingleTool({ id: 'explicit', name: 'run_command', arguments: {
         command: 'npm test', verification: 'node-test', verification_paths: ['arithmetic.test.mjs'],
       } })
@@ -165,7 +205,7 @@ describe('AgentEngine tool lifecycle integration', () => {
         rmSync(root, { recursive: true, force: true })
       }
     }
-  }, 12_000)
+  }, 15_000)
 
   it.each(['edit_file', 'multi_edit'].flatMap(name => [[name, 'direct'], [name, 'deferred']]))('%s via %s writes literal dollar markers and reports the exact resulting file', async (name, transport) => {
     const workspacePath = mkdtempSync(join(tmpdir(), 'fluxagent-literal-edit-'))

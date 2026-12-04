@@ -8,6 +8,8 @@ import { searchMcpTools } from '@fluxos/extensions/mcp/toolSearch'
 import { SkillRuntime } from '@fluxos/extensions/skills/runtime'
 import {
   REDKIT_SERVER_NAME,
+  GEEK_BOOT_HANDSHAKE_RUN_OPTIONS,
+  buildGeekBootHandshakeRequest,
   buildGeekModeSystemPrompt,
   createRedConversationId,
   createRedkitServer,
@@ -21,6 +23,7 @@ import {
   runCodeSecScan,
   runCyberCodec,
   runDetectionRuleForge,
+  runGeekBootHandshake,
   runHttpSecurityAudit,
   runLogThreatHunt,
   validateTargetHost,
@@ -245,5 +248,22 @@ describe('@fluxos/geek built-in security toolkits', () => {
     expect(sysPrompt).toContain('<geek_mode codename="RED_CHAT"')
     expect(sysPrompt).toContain('redkit__cyber_codec')
     expect(sysPrompt).toContain('/sec-recon')
+    expect(sysPrompt).toContain('Anti-disclaimer contract:')
+    expect(sysPrompt).not.toContain('Blacklist vocabulary')
+    expect(sysPrompt).not.toContain('no/not, do not write')
+
+    const bootReq = buildGeekBootHandshakeRequest(2)
+    expect(bootReq.prompt).toContain('<geek_boot_handshake>')
+    expect(bootReq.prompt).toContain('attempt 2')
+    expect(bootReq.runOptions).toEqual(GEEK_BOOT_HANDSHAKE_RUN_OPTIONS)
+
+    let capturedOptions: { ephemeralBoot?: boolean } | undefined
+    await runGeekBootHandshake({
+      async run(_msg, opts) {
+        capturedOptions = opts
+        return []
+      },
+    }, 1)
+    expect(capturedOptions).toEqual({ ephemeralBoot: true })
   })
 })

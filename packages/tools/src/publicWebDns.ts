@@ -20,15 +20,91 @@ const synthetic = new BlockList()
 synthetic.addSubnet('198.18.0.0', 15, 'ipv4')
 const BLOCKED_MESSAGE = 'Local, private-network, and reserved addresses cannot be read'
 
-function isPublic(address: string): boolean {
-  const family = isIP(address)
-  return family === 4 ? !blocked.check(address, 'ipv4')
-    : family === 6 && globalIpv6.check(address, 'ipv6') && !blocked.check(address, 'ipv6')
+function parseIpv6Words(cleanedIpv6: string): Uint16Array | null {
+  let normalized = cleanedIpv6
+  if (normalized.includes('.')) {
+    const lastColon = normalized.lastIndexOf(':')
+    if (lastColon < 0) return null
+    const v4Part = normalized.slice(lastColon + 1)
+    if (isIP(v4Part) !== 4) return null
+    const octets = v4Part.split('.').map(Number)
+    const hi = ((octets[0]! << 8) | octets[1]!).toString(16)
+    const lo = ((octets[2]! << 8) | octets[3]!).toString(16)
+    normalized = `${normalized.slice(0, lastColon + 1)}${hi}:${lo}`
+  }
+
+  let groups: string[]
+  if (normalized.includes('::')) {
+    const parts = normalized.split('::')
+    if (parts.length !== 2) return null
+    const left = parts[0] ? parts[0].split(':') : []
+    const right = parts[1] ? parts[1].split(':') : []
+    const missing = 8 - left.length - right.length
+    if (missing < 1) return null
+    groups = [...left, ...Array.from({ length: missing }, () => '0'), ...right]
+  } else {
+    groups = normalized.split(':')
+  }
+
+  if (groups.length !== 8) return null
+  const words = new Uint16Array(8)
+  for (let i = 0; i < 8; i += 1) {
+    const g = groups[i]!
+    if (!/^[0-9a-f]{1,4}$/i.test(g)) return null
+    words[i] = parseInt(g, 16)
+  }
+  return words
+}
+
+function extractEmbeddedIpv4(rawAddress: string): { ipv4: string; isStandardV4Mapped: boolean } | null {
+  const cleaned = rawAddress.trim().replace(/^\[|\]$/g, '').toLowerCase()
+  if (!cleaned || cleaned.includes('%') || isIP(cleaned) !== 6) return null
+  const w = parseIpv6Words(cleaned)
+  if (!w) return null
+
+  const isStandardV4Mapped = w[0] === 0 && w[1] === 0 && w[2] === 0 && w[3] === 0 && w[4] === 0 && w[5] === 0xffff
+  const isV4Compatible = w[0] === 0 && w[1] === 0 && w[2] === 0 && w[3] === 0 && w[4] === 0 && w[5] === 0 && (w[6] !== 0 || w[7]! > 1)
+  const isSiitTranslated = w[0] === 0 && w[1] === 0 && w[2] === 0 && w[3] === 0 && w[4] === 0xffff && w[5] === 0
+  const isNat64 = w[0] === 0x0064 && w[1] === 0xff9b && w[2] === 0 && w[3] === 0 && w[4] === 0 && w[5] === 0
+
+  if (!isStandardV4Mapped && !isV4Compatible && !isSiitTranslated && !isNat64) {
+    return null
+  }
+  const ipv4 = `${w[6]! >>> 8}.${w[6]! & 0xff}.${w[7]! >>> 8}.${w[7]! & 0xff}`
+  return { ipv4, isStandardV4Mapped }
+}
+
+function normalizeValidatedPublicAddress(rawAddress: string): Address | null {
+  const cleaned = rawAddress.trim().replace(/^\[|\]$/g, '')
+  if (!cleaned || cleaned.includes('%')) return null
+  const family = isIP(cleaned)
+  if (family === 4) {
+    return blocked.check(cleaned, 'ipv4') ? null : { address: cleaned, family: 4 }
+  }
+  if (family === 6) {
+    const embedded = extractEmbeddedIpv4(cleaned)
+    if (embedded) {
+      if (!embedded.isStandardV4Mapped || blocked.check(embedded.ipv4, 'ipv4')) {
+        return null
+      }
+      return { address: embedded.ipv4, family: 4 }
+    }
+    return globalIpv6.check(cleaned, 'ipv6') && !blocked.check(cleaned, 'ipv6')
+      ? { address: cleaned, family: 6 }
+      : null
+  }
+  return null
 }
 
 function assertPublic(addresses: Address[]): Address[] {
-  if (!addresses.length || addresses.some(item => !isPublic(item.address))) throw new Error(BLOCKED_MESSAGE)
-  return addresses
+  if (!addresses.length) throw new Error(BLOCKED_MESSAGE)
+  const validated: Address[] = []
+  for (const item of addresses) {
+    const normalized = normalizeValidatedPublicAddress(item.address)
+    if (!normalized) throw new Error(BLOCKED_MESSAGE)
+    validated.push(normalized)
+  }
+  return validated
 }
 
 async function withAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -98,13 +174,15 @@ async function resolveSyntheticHostname(hostname: string, parentSignal: AbortSig
 
 export async function resolvePublicWebAddresses(hostname: string, signal: AbortSignal): Promise<Address[]> {
   signal.throwIfAborted()
-  const family = isIP(hostname)
-  if (family) return assertPublic([{ address: hostname, family: family as 4 | 6 }])
-  const addresses = (await withAbort(lookup(hostname, { all: true, verbatim: true }), signal)) as Address[]
+  const cleanedHostname = hostname.trim().replace(/^\[|\]$/g, '')
+  if (cleanedHostname.includes('%')) throw new Error(BLOCKED_MESSAGE)
+  const family = isIP(cleanedHostname)
+  if (family) return assertPublic([{ address: cleanedHostname, family: family as 4 | 6 }])
+  const addresses = (await withAbort(lookup(cleanedHostname, { all: true, verbatim: true }), signal)) as Address[]
   // Only an exclusively synthetic answer enables recovery. Mixed or ordinary
   // private answers remain blocked, including each redirected destination.
   if (addresses.length && addresses.every(item => item.family === 4 && synthetic.check(item.address, 'ipv4'))) {
-    try { return await resolveSyntheticHostname(hostname, signal) } catch (error) {
+    try { return await resolveSyntheticHostname(cleanedHostname, signal) } catch (error) {
       signal.throwIfAborted()
       throw new Error('The local proxy returned synthetic DNS addresses; public DNS validation failed. ' + (error instanceof Error ? error.message : String(error)), { cause: error })
     }

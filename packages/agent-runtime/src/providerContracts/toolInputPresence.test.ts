@@ -35,7 +35,10 @@ const validCases: Array<[string, Record<string, unknown>]> = [
   ['run_command', { command: 'fixture', env: [{ name: 'EMPTY', value: '' }] }],
   ['web_search', { query: 'fixture', domains: [], exclude_domains: [] }],
   ['search_content', { pattern: 'fixture' }],
+  ['search_content', { pattern: 'needle', glob: '*.ts' }],
   ['list_directory', { path: '.' }],
+  ['list_directory', {}],
+  ['list_directory', { path: '' }],
 ]
 const invalidCases: Array<[string, Record<string, unknown>]> = [
   ['write_file', { path: 'a.txt' }],
@@ -50,12 +53,14 @@ const invalidCases: Array<[string, Record<string, unknown>]> = [
   ['multi_edit', { path: 'a.txt', edits: [{ old_string: 'x' }] }],
   ['multi_edit', { path: 'a.txt', edits: [{ old_string: 'x', new_string: null }] }],
   ['multi_edit', { path: 'a.txt', edits: [{ old_string: '', new_string: 'x' }] }],
-  ['list_directory', { path: '' }],
-  ['list_directory', { path: null }],
-  ['list_directory', {}],
+  ['read_file', {}],
+  ['read_file', { path: '' }],
+  ['read_file', { path: null }],
   ['search_files', { pattern: '*.ts', path: '' }],
+  ['search_content', {}],
+  ['search_content', { pattern: '' }],
   ['search_content', { pattern: 'needle', path: '' }],
-  ['search_content', { pattern: 'needle', glob: '*.ts' }],
+  ['search_content', { pattern: 'needle', glob: '' }],
   ['run_command', { command: '' }],
   ['run_command', { command: null }],
   ['run_command', { command: 'fixture', cwd: '' }],
@@ -91,7 +96,18 @@ describe('field presence and explicit constraints', () => {
     expect(validateToolArgs('write_file', Object.assign(Object.create({ content: 'inherited' }), { path: 'a' }))).toEqual({ valid: false, error: 'Missing required parameter: content' })
     expect(validateToolArgs('edit_file', { path: 'a', old_content: 'x', new_content: '', replace_all: null })).toEqual({ valid: true })
   })
-  it.each(invalidCases.filter(([name]) => ['search_content', 'list_directory'].includes(name)))('does not normalize invalid %s arguments into valid ones: %j', (name, args) => {
+  it('normalizes RL-native list_directory and search_content defaults cleanly', () => {
+    for (const args of [{}, { path: '' }, { path: null }]) {
+      expect(normalizeBuiltInToolArguments('list_directory', args)).toMatchObject({ path: '.' })
+      expect(validateToolArgs('list_directory', args)).toEqual({ valid: true })
+    }
+    expect(normalizeBuiltInToolArguments('search_content', { pattern: 'needle', include: '*.ts' })).toMatchObject({
+      pattern: 'needle',
+      path: '.',
+      glob: '*.ts',
+    })
+  })
+  it.each(invalidCases.filter(([name]) => ['search_content', 'read_file'].includes(name)))('does not normalize invalid %s arguments into valid ones: %j', (name, args) => {
     const normalized = normalizeBuiltInToolArguments(name, args)
     expect(validateToolArgs(name, normalized).valid).toBe(false)
   })

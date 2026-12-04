@@ -262,4 +262,20 @@ describe('ToolCallLifecycle', () => {
     await Promise.all([newRead, joinedRead])
     expect(execute).toHaveBeenCalledTimes(2)
   })
+
+  it('runs beforeValidate before schema validation so hooks can supply missing arguments', async () => {
+    const { lifecycle, options } = harness({
+      beforeValidate: vi.fn(async tc => {
+        tc.arguments = { ...tc.arguments, limit: 50 }
+        return undefined
+      }),
+      validate: vi.fn(tc => (typeof tc.arguments.limit === 'number'
+        ? undefined
+        : { ...result(tc), isError: true, errorKind: 'validation' })),
+    })
+    const tc: ToolCall = { id: 'hook-rewrite', name: 'read_file', arguments: { path: 'file.txt' } }
+    await expect(lifecycle.execute(tc)).resolves.toMatchObject({ isError: false })
+    expect(tc.arguments).toEqual({ path: 'file.txt', limit: 50 })
+    expect(options.execute).toHaveBeenCalledOnce()
+  })
 })

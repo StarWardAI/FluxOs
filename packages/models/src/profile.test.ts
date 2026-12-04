@@ -79,5 +79,6 @@ describe('FluxOs profile', () => {
 
     expect(section).toContain('capable execution partner')
     expect(section).not.toContain('local workbench')
+    expect(section).not.toContain('Engineering baseline:')
   })
 })

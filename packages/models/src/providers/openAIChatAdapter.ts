@@ -1,7 +1,8 @@
-import { buildModelProtocolUrl } from '../modelProtocol'
+import { buildModelProtocolUrl, looksLikeDeepSeekModel } from '../modelProtocol'
 import { resolveNativeReasoningRequest } from '../modelRegistry'
-import { resolveRequestMaxTokens } from '../modelRequestBudget'
-import { setOpenAIChatMaxTokens, setOpenAIPromptCacheLifetime, shouldOmitSamplingTemperature, supportsSamplingTemperature } from '../requestCompatibility'
+import { combineMaxOutputTokens, estimateRequestInputTokens, getLearnedMaxOutputTokens, resolveRequestMaxTokens } from '../modelRequestBudget'
+import { inferProviderFromBaseUrl } from '../normalizeBaseUrl'
+import { isReasoningSamplingActive, setOpenAIChatMaxTokens, setOpenAIPromptCacheLifetime, shouldOmitSamplingTemperature, supportsSamplingTemperature } from '../requestCompatibility'
 import { completeModelExchange } from './completion'
 import { prepareSummary, readSummary } from './summary'
 import { requestHeaders, openAITools, usesDefaultToolChoice, usesPromptCacheKey, reviseRejectedRequest } from './requestShared'
@@ -9,36 +10,91 @@ import type { ModelProviderAdapter, ModelRequestInput, PreparedModelRequest } fr
 import { normalizeOpenAIToolMessages } from '../modelMessages'
 import { withOpenRouterCacheControl, extractStructuredReasoningDelta } from './messageTransforms'
 import { OpenAIChatStreamParser } from './openAIChatStream'
+import { stripSystemStaticBoundary } from './systemPromptBoundary'
 
 function prepare(input: ModelRequestInput): PreparedModelRequest {
   const { config, model, settings, messages } = input
-  const url = buildModelProtocolUrl(config.baseUrl, 'openai_chat', config.provider)
+  const effectiveProvider = config.provider === 'custom'
+    ? inferProviderFromBaseUrl(config.baseUrl, 'custom')
+    : config.provider
+  const url = buildModelProtocolUrl(config.baseUrl, 'openai_chat', effectiveProvider)
   const headers = requestHeaders(config, 'openai_chat', input.traceHeaders)
   const openaiTools = openAITools(input)
+  // Resolve reasoning first: when thinking is active the gateway rejects any
+  // sampling temperature other than 1, and DeepSeek active tool-call loops
+  // require reasoning_content preservation on assistant turns after last user.
+  const reasoningRequest = resolveNativeReasoningRequest(config.defaultModel, config.reasoning, effectiveProvider, config.modelCapabilities)
+  const isDeepSeek = effectiveProvider === 'deepseek' || looksLikeDeepSeekModel(config.defaultModel)
+  const reasoningDisabled = config.reasoning?.enabled === false
+    || config.modelCapabilities?.reasoning === false
+    || reasoningRequest?.enabled === false
 
-  const pairedMessages = normalizeOpenAIToolMessages(messages)
+  const sanitizedMessages = messages.map(message => {
+    if ((message.role === 'system' || message.role === 'developer') && typeof message.content === 'string') {
+      const cleaned = stripSystemStaticBoundary(message.content)
+      if (cleaned !== message.content) return { ...message, content: cleaned }
+    }
+    return message
+  })
+
+  const pairedMessages = normalizeOpenAIToolMessages(sanitizedMessages, {
+    provider: isDeepSeek ? 'deepseek' : effectiveProvider,
+    model: config.defaultModel,
+    reasoningEnabled: !reasoningDisabled,
+    interleavedReasoningField: config.modelCapabilities?.interleavedReasoningField,
+  }).map(message => {
+    if (
+      !Object.prototype.hasOwnProperty.call(message, 'responses_reasoning_items')
+      && !Object.prototype.hasOwnProperty.call(message, 'isCompactedStub')
+    ) {
+      return message
+    }
+    const { responses_reasoning_items: _omitted, isCompactedStub: _compacted, ...clean } = message
+    return clean
+  })
   const requestMessages = config.provider === 'openrouter'
     ? withOpenRouterCacheControl(pairedMessages)
     : pairedMessages
 
+  const promptSystem = (sanitizedMessages.find(m => m.role === 'system')?.content as string)
+    || stripSystemStaticBoundary(input.systemPrompt || '')
   const maxTokens = resolveRequestMaxTokens(
     settings.maxTokens || config.maxTokens,
-    model?.maxOutputTokens ?? config.maxOutputTokens,
+    combineMaxOutputTokens(
+      model?.maxOutputTokens ?? config.maxOutputTokens,
+      getLearnedMaxOutputTokens(url, config.defaultModel),
+    ),
+    {
+      contextWindow: model?.contextWindow ?? config.contextWindow,
+      estimatedInputTokens: estimateRequestInputTokens({
+        systemPrompt: requestMessages.some(m => m.role === 'system') ? undefined : promptSystem,
+        tools: openaiTools,
+        messages: requestMessages,
+      }),
+    },
   )
   const body: Record<string, unknown> = {
     model: config.defaultModel,
     messages: requestMessages,
     stream: true,
   }
-  if (!shouldOmitSamplingTemperature(config) && supportsSamplingTemperature(config)) {
-    body.temperature = settings.temperature ?? config.temperature ?? 0.7
+  const reasoningActive = isReasoningSamplingActive(config)
+  const candidateTemperature = reasoningActive
+    ? config.temperature
+    : (config.temperature ?? settings.temperature)
+  if (
+    !shouldOmitSamplingTemperature(config)
+    && supportsSamplingTemperature(config)
+    && typeof candidateTemperature === 'number'
+    && Number.isFinite(candidateTemperature)
+  ) {
+    body.temperature = candidateTemperature
   }
-  if (maxTokens > 0) setOpenAIChatMaxTokens(body, maxTokens, config.provider, config.defaultModel)
-  const reasoningRequest = resolveNativeReasoningRequest(config.defaultModel, config.reasoning, config.provider, config.modelCapabilities)
+  if (maxTokens > 0) setOpenAIChatMaxTokens(body, maxTokens, effectiveProvider, config.defaultModel)
   if (reasoningRequest?.thinking) body.thinking = reasoningRequest.thinking
   if (reasoningRequest?.reasoningEffort) body.reasoning_effort = reasoningRequest.reasoningEffort
   if (reasoningRequest?.outputConfig) body.output_config = reasoningRequest.outputConfig
-  if (reasoningRequest?.omitTemperature) delete body.temperature
+
   // OpenAI streaming spec: usage is NOT sent unless we opt in via
   // stream_options.include_usage. Without this, mimo / Kimi / DeepSeek
   // / OpenRouter / Qwen all return zero token counts, the per-call
@@ -63,9 +119,9 @@ function prepare(input: ModelRequestInput): PreparedModelRequest {
   }
   if (usesPromptCacheKey(config)) {
     body.prompt_cache_key = input.promptCacheKey(config.defaultModel, openaiTools)
-    setOpenAIPromptCacheLifetime(body, config.defaultModel)
+    setOpenAIPromptCacheLifetime(body, config.defaultModel, config.modelCapabilities)
   }
-  return { protocol: 'openai_chat', url, headers, body, reasoning: reasoningRequest, prompt: { system: (messages.find(m => m.role === 'system')?.content as string) || '', tools: openaiTools, messages: requestMessages } }
+  return { protocol: 'openai_chat', url, headers, body, reasoning: reasoningRequest, prompt: { system: promptSystem, tools: openaiTools, messages: requestMessages } }
 }
 
 export const openAIChatAdapter: ModelProviderAdapter = {

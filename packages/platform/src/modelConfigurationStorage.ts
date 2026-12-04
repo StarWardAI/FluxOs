@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { writeFileAtomicSync, withFileLockSync } from './fileIO'
 
 type Document = Record<string, any>
-const currentKeys = ['provider', 'apiKey', 'baseUrl', 'model', 'contextWindow', 'maxTokens', 'reasoning']
+const currentKeys = ['provider', 'apiKey', 'baseUrl', 'model', 'contextWindow', 'maxTokens', 'reasoning', 'subAgentModels']
 const pick = (value: Document, keys: string[]): Document => Object.fromEntries(keys.filter(key => value[key] !== undefined).map(key => [key, value[key]]))
 const read = (path: string): Document => {
   const value = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''))
@@ -47,7 +47,7 @@ function readConfiguration(root: string): Document {
     if (typeof id !== 'string' || !id) throw new Error('Invalid connection identity')
     profiles.push(id === active?.id ? { ...active, ...current } : read(join(root, 'connections', connectionFile(id))))
   }
-  return { ...pick(state, ['approvalPolicy', 'capabilityProfile', 'gitEnabled']), ...active, ...current,
+  return { ...pick(state, ['approvalPolicy', 'capabilityProfile', 'sandbox', 'gitEnabled']), ...active, ...current,
     activeApiConfigId: active?.id, apiConfigs: profiles }
 }
 
@@ -59,7 +59,7 @@ function writeConfiguration(root: string, config: Document): void {
   const metadata = active ? Object.fromEntries(Object.entries(active).filter(([key]) => !currentKeys.includes(key))) : undefined
   const transaction = {
     current: pick(config, currentKeys),
-    state: { ...pick(config, ['approvalPolicy', 'capabilityProfile', 'gitEnabled']), activeConnection: metadata, connectionOrder: profiles.map(profile => profile.id) },
+    state: { ...pick(config, ['approvalPolicy', 'capabilityProfile', 'sandbox', 'gitEnabled']), activeConnection: metadata, connectionOrder: profiles.map(profile => profile.id) },
     connections: profiles.filter(profile => profile.id !== config.activeApiConfigId),
   }
   writeFileAtomicSync(join(root, '.connection-transaction.json'), JSON.stringify(transaction), 0o600)

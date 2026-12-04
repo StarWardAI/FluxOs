@@ -50,7 +50,12 @@ export function splitTurnsForCompaction(
   keepRecent: number,
 ): { oldTurns: AgentTurn[]; recentTurns: AgentTurn[] } {
   let splitIndex = Math.max(0, turns.length - Math.max(1, keepRecent))
-  while (splitIndex > 0 && turns[splitIndex]?.role === 'tool_result') splitIndex -= 1
+  while (
+    splitIndex > 0
+    && (turns[splitIndex]?.role === 'tool_result' || turns[splitIndex]?.metadata?.internalKind === 'world_state_delta')
+  ) {
+    splitIndex -= 1
+  }
   return {
     oldTurns: turns.slice(0, splitIndex),
     recentTurns: turns.slice(splitIndex),
@@ -66,8 +71,12 @@ export function planContextCompaction(
   const { oldTurns, recentTurns } = splitTurnsForCompaction(nonSystemTurns, options.keepRecent)
   if (oldTurns.length === 0) return null
 
-  const firstVisible = oldTurns.find(turn => turn.role === 'user' || turn.role === 'assistant')
-  const lastVisible = [...oldTurns].reverse().find(turn => turn.role === 'user' || turn.role === 'assistant')
+  const isAnchorableTurn = (turn: AgentTurn) =>
+    (turn.role === 'user' || turn.role === 'assistant')
+    && turn.metadata?.internalKind !== 'world_state_delta'
+    && turn.metadata?.internalKind !== 'subagent_completion'
+  const firstVisible = oldTurns.find(isAnchorableTurn)
+  const lastVisible = [...oldTurns].reverse().find(isAnchorableTurn)
   if (!firstVisible || !lastVisible) return null
 
   const existingSegment = options.segments.find(segment =>

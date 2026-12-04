@@ -1,7 +1,32 @@
 import { existsSync, readFileSync } from 'node:fs'
-import type { AgentAttachment, AgentTurn } from '@fluxos/contracts/agentTypes'
+import type { AgentAttachment, AgentTurn, ToolResult } from '@fluxos/contracts/agentTypes'
 import { toolResultExecutionStatus } from '@fluxos/contracts/toolResultData'
-import { formatToolResultForModel, type QuoteToolOutput } from './modelMessages'
+import { TOOL_VISUAL_EVIDENCE_PREFIX, formatToolResultForModel, isSyntheticContextText, type QuoteToolOutput } from './modelMessages'
+
+const THINKING_BLOCK_SOURCE_MODEL = new WeakMap<Record<string, unknown>, string>()
+
+export function getThinkingBlockSourceModel(block: Record<string, unknown>): string | undefined {
+  return THINKING_BLOCK_SOURCE_MODEL.get(block)
+}
+
+function recordThinkingBlockModel(block: Record<string, unknown>, model?: string): Record<string, unknown> {
+  if (typeof model === 'string' && model.trim()) {
+    THINKING_BLOCK_SOURCE_MODEL.set(block, model.trim())
+  }
+  return block
+}
+
+function isSyntheticUserTurn(turn: AgentTurn): boolean {
+  if (turn.role !== 'user') return false
+  if ((turn.metadata as (NonNullable<AgentTurn['metadata']> & { isSyntheticContext?: boolean }) | undefined)?.isSyntheticContext === true) {
+    return true
+  }
+  if (turn.metadata?.internal === true) return true
+  if (typeof turn.metadata?.internalKind === 'string' && turn.metadata.internalKind.length > 0) return true
+  if (turn.id.startsWith('model-surface-snapshot:')) return true
+  const combined = [turn.content, turn.metadata?.runtimeContext].filter(Boolean).join('\n\n')
+  return isSyntheticContextText(combined)
+}
 
 const VISION_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
 const MAX_DIRECT_IMAGE_BYTES = 2 * 1024 * 1024
@@ -135,13 +160,16 @@ export function turnToModelMessages(
 
   if (turn.role === 'tool_result' && turn.toolResults) {
     const openAiVisualAttachments: AgentAttachment[] = []
+    const turnCompacted = (turn.metadata as { isCompactedStub?: boolean } | undefined)?.isCompactedStub === true
     for (const tr of turn.toolResults) {
       const modelOutput = formatToolResultForModel(tr, quoteToolOutput)
       const callId = tr.operationIdentity?.callId ?? tr.toolCallId
+      const isCompactedStub = turnCompacted || (tr as ToolResult & { isCompactedStub?: boolean }).isCompactedStub === true
       if (provider === 'anthropic') {
         const attachments = tr.attachments?.filter(attachment => attachment.type === 'image') ?? []
         messages.push({
           role: 'user',
+          ...(isCompactedStub ? { isCompactedStub: true } : {}),
           content: [{
             type: 'tool_result',
             tool_use_id: callId,
@@ -156,6 +184,7 @@ export function turnToModelMessages(
           role: 'tool',
           tool_call_id: callId,
           content: modelOutput,
+          ...(isCompactedStub ? { isCompactedStub: true } : {}),
         })
         openAiVisualAttachments.push(...(tr.attachments ?? []).filter(attachment => attachment.type === 'image'))
       }
@@ -163,9 +192,10 @@ export function turnToModelMessages(
     if (provider === 'openai' && openAiVisualAttachments.length > 0) {
       messages.push({
         role: 'user',
+        isSyntheticContext: true,
         content: buildToolAttachmentContent(
           [
-            'Visual evidence returned by a tool is attached below.',
+            TOOL_VISUAL_EVIDENCE_PREFIX,
             'Inspect the captured frame before choosing the next action. Coordinates and element references are frame-relative and may become stale after any page, window, or screen change.',
             attachmentManifestText(openAiVisualAttachments),
           ].join('\n'),
@@ -179,17 +209,23 @@ export function turnToModelMessages(
   }
 
   if (turn.role === 'user') {
+    const synthetic = isSyntheticUserTurn(turn)
+    const compactedStub = (turn.metadata as { isCompactedStub?: boolean } | undefined)?.isCompactedStub === true
     const attachmentContent = buildUserContentWithAttachments(turn, provider, selectedVisionAttachmentIds)
     if (attachmentContent) {
       messages.push({
         role: 'user',
         content: attachmentContent,
+        ...(synthetic ? { isSyntheticContext: true } : {}),
+        ...(compactedStub ? { isCompactedStub: true } : {}),
       })
       return messages
     }
     messages.push({
       role: 'user',
       content: [turn.content, turn.metadata?.runtimeContext].filter(Boolean).join('\n\n'),
+      ...(synthetic ? { isSyntheticContext: true } : {}),
+      ...(compactedStub ? { isCompactedStub: true } : {}),
     })
     return messages
   }
@@ -205,14 +241,14 @@ export function turnToModelMessages(
       const rawReasoning = turn.metadata?.rawReasoningPayload
       if (rawReasoning?.provider === 'anthropic' && Array.isArray(rawReasoning.blocks)) {
         for (const block of rawReasoning.blocks) {
-          if (block.type === 'thinking' && (block.thinking || block.signature)) {
-            content.push({
+          if (block.type === 'thinking' && block.signature) {
+            content.push(recordThinkingBlockModel({
               type: 'thinking',
               thinking: block.thinking ?? '',
-              ...(block.signature ? { signature: block.signature } : {}),
-            })
+              signature: block.signature,
+            }, turn.metadata?.model))
           } else if (block.type === 'redacted_thinking' && block.data) {
-            content.push({ type: 'redacted_thinking', data: block.data })
+            content.push(recordThinkingBlockModel({ type: 'redacted_thinking', data: block.data }, turn.metadata?.model))
           }
         }
       }
@@ -248,11 +284,20 @@ export function turnToModelMessages(
         tool_calls: openaiToolCalls,
       }
       // Echo back reasoning_content for OpenAI-compatible providers that
-      // require it (e.g. mimo, DeepSeek-R1). Without this the API returns
+      // require it (e.g. mimo, DeepSeek-R1/V4). Without this the API returns
       // 400 "The reasoning_content in the thinking mode must be passed back".
       const openaiReasoning = turn.metadata?.rawReasoningPayload
-      if (openaiReasoning?.provider === 'openai-compatible' && openaiReasoning.reasoningContent) {
-        openaiMsg.reasoning_content = openaiReasoning.reasoningContent
+      const providerThinking = turn.metadata?.thinking?.source === 'provider'
+        ? turn.metadata.thinking.content
+        : undefined
+      const reasoningText = (openaiReasoning?.provider === 'openai-compatible' || openaiReasoning?.provider === 'openai-responses')
+        ? (openaiReasoning.reasoningContent ?? providerThinking)
+        : providerThinking
+      if (typeof reasoningText === 'string' && (reasoningText.length > 0 || openaiReasoning?.provider === 'openai-compatible')) {
+        openaiMsg.reasoning_content = reasoningText
+      }
+      if (openaiReasoning?.provider === 'openai-responses' && openaiReasoning.responsesReasoningItems?.length) {
+        openaiMsg.responses_reasoning_items = openaiReasoning.responsesReasoningItems
       }
       messages.push(openaiMsg)
     }
@@ -268,21 +313,23 @@ export function turnToModelMessages(
     if (rawReasoning?.provider === 'anthropic' && Array.isArray(rawReasoning.blocks) && rawReasoning.blocks.length > 0) {
       const content: Array<Record<string, unknown>> = []
       for (const block of rawReasoning.blocks) {
-        if (block.type === 'thinking' && (block.thinking || block.signature)) {
-          content.push({
+        if (block.type === 'thinking' && block.signature) {
+          content.push(recordThinkingBlockModel({
             type: 'thinking',
             thinking: block.thinking ?? '',
-            ...(block.signature ? { signature: block.signature } : {}),
-          })
+            signature: block.signature,
+          }, turn.metadata?.model))
         } else if (block.type === 'redacted_thinking' && block.data) {
-          content.push({ type: 'redacted_thinking', data: block.data })
+          content.push(recordThinkingBlockModel({ type: 'redacted_thinking', data: block.data }, turn.metadata?.model))
         }
       }
       if (turn.content) {
         content.push({ type: 'text', text: turn.content })
       }
-      messages.push({ role: 'assistant', content })
-      return messages
+      if (content.length > 0) {
+        messages.push({ role: 'assistant', content })
+        return messages
+      }
     }
   }
 
@@ -292,6 +339,15 @@ export function turnToModelMessages(
   // reasoning that must be passed back in the next request.
   if (provider === 'openai' && turn.role === 'assistant') {
     const openaiReasoning = turn.metadata?.rawReasoningPayload
+    if (openaiReasoning?.provider === 'openai-responses' && openaiReasoning.responsesReasoningItems?.length) {
+      messages.push({
+        role: 'assistant',
+        content: turn.content,
+        ...(openaiReasoning.reasoningContent ? { reasoning_content: openaiReasoning.reasoningContent } : {}),
+        responses_reasoning_items: openaiReasoning.responsesReasoningItems,
+      })
+      return messages
+    }
     if (openaiReasoning?.provider === 'openai-compatible' && openaiReasoning.reasoningContent) {
       messages.push({
         role: 'assistant',

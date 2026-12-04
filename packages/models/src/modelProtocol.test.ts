@@ -47,9 +47,23 @@ describe('model protocol planning', () => {
       .toBe('https://api.deepseek.com/anthropic/v1/messages')
     expect(buildModelProtocolUrl('https://api.deepseek.com/v1', 'anthropic_messages', 'deepseek'))
       .toBe('https://api.deepseek.com/anthropic/v1/messages')
+    expect(buildModelProtocolUrl('https://api.deepseek.com/anthropic', 'anthropic_messages', 'deepseek'))
+      .toBe('https://api.deepseek.com/anthropic/v1/messages')
+    expect(buildModelProtocolUrl('https://api.deepseek.com/anthropic/', 'anthropic_messages', 'custom'))
+      .toBe('https://api.deepseek.com/anthropic/v1/messages')
+    expect(buildModelProtocolUrl('https://api.deepseek.com/anthropic/v1', 'anthropic_messages', 'custom'))
+      .toBe('https://api.deepseek.com/anthropic/v1/messages')
     expect(planModelProtocols('deepseek', 'deepseek-v4-pro')).toEqual([
       'openai_chat',
       'anthropic_messages',
+    ])
+    expect(planModelProtocols('deepseek', 'deepseek-v4-pro', undefined, 'https://api.deepseek.com/anthropic')).toEqual([
+      'anthropic_messages',
+      'openai_chat',
+    ])
+    expect(planModelProtocols('custom', 'deepseek-reasoner', undefined, 'https://api.deepseek.com/anthropic')).toEqual([
+      'anthropic_messages',
+      'openai_chat',
     ])
     expect(planModelProtocols('deepseek', 'deepseek-v4-flash')).toEqual([
       'openai_chat',

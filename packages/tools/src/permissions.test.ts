@@ -409,5 +409,42 @@ describe('PermissionPipeline', () => {
         command: 'rm -fr build-cache',
       }).verdict).toBe('ask')
     })
+
+    it('keeps protected metadata and credential paths immune to blanket file-write session grants', () => {
+      const pipeline = new PermissionPipeline('ask')
+      pipeline.grantSession('write_file', { path: 'src/index.ts', content: 'export {}' })
+
+      expect(pipeline.check('write_file', { path: 'src/other.ts', content: 'ok' }).verdict).toBe('allow')
+      expect(pipeline.check('write_file', { path: '.git/hooks/pre-commit', content: '#!/bin/sh' }).verdict).toBe('ask')
+      expect(pipeline.check('write_file', { path: '.fluxagent/settings.json', content: '{}' }).verdict).toBe('ask')
+      expect(pipeline.check('write_file', { path: '.fluxagent/hooks.json', content: '{}' }).verdict).toBe('ask')
+      expect(pipeline.check('write_file', { path: '.fluxagent/rules/execpolicy.json', content: '{}' }).verdict).toBe('ask')
+      expect(pipeline.check('write_file', { path: '.zshrc', content: 'evil' }).verdict).toBe('ask')
+      expect(pipeline.check('write_file', { path: '.zshenv', content: 'evil' }).verdict).toBe('ask')
+      expect(pipeline.check('write_file', { path: '.npmrc', content: '_authToken=x' }).verdict).toBe('ask')
+      expect(pipeline.check('write_file', { path: '.husky/pre-commit', content: 'evil' }).verdict).toBe('ask')
+      expect(pipeline.check('write_file', { path: '.githooks/pre-commit', content: 'evil' }).verdict).toBe('ask')
+      expect(pipeline.check('read_file', { path: '/Users/test/.ssh/id_ed25519' }).verdict).toBe('deny')
+      expect(pipeline.check('read_file', { path: '/Users/test/.fluxagent/connections.secrets.json' }).verdict).toBe('deny')
+    })
+
+    it('requires confirmation for unsandboxed commands in agent mode while auto-allowing sandboxed workspace commands', () => {
+      const pipeline = new PermissionPipeline('agent')
+
+      expect(pipeline.check('run_command', { command: 'npm test' }, {
+        capabilityProfile: 'workspace-write',
+        sandboxAvailable: true,
+      }).verdict).toBe('allow')
+
+      expect(pipeline.check('run_command', { command: 'npm test' }, {
+        capabilityProfile: 'danger-full-access',
+        sandboxAvailable: true,
+      }).verdict).toBe('ask')
+
+      expect(pipeline.check('run_command', { command: 'ls -la' }, {
+        capabilityProfile: 'danger-full-access',
+        sandboxAvailable: true,
+      }).verdict).toBe('allow')
+    })
   })
 })

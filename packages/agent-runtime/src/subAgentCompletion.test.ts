@@ -228,4 +228,118 @@ describe('subagent completion delivery', () => {
     }
   })
 
+  it('preserves structured SubAgentHandoffReceipt losslessly in <subagent_completions> even when 10,000-char finalText is truncated or byte-shrunk (SPEC-18)', async () => {
+    const workspacePath = createWorkspace()
+    const runtimeTaskManager = new RuntimeTaskManager({ defaultOwnerSessionId: 'conversation-receipt' })
+    const manager = new SubAgentTaskManager({ workspacePath, runtimeTaskManager, ownerSessionId: 'conversation-receipt' })
+    try {
+      const longFinalText = 'Detailed analysis paragraph. '.repeat(400).slice(0, 10_000)
+      expect(longFinalText).toHaveLength(10_000)
+      const handoffReceipt = {
+        changedFiles: Array.from({ length: 40 }, (_, idx) => `packages/runtime/src/module-${idx}.ts`),
+        verificationStatus: 'verified' as const,
+        verificationSummary: `npx vitest run passed all assertions (${'ok-'.repeat(100)})`,
+        deadEndsCount: 2,
+        worktree: {
+          branchName: 'worktree/worker-alpha',
+          worktreePath: '/tmp/flux-wt-alpha',
+          baseSha: '1111111111111111111111111111111111111111',
+          headSha: '2222222222222222222222222222222222222222',
+          clean: false,
+        },
+      }
+
+      const started = manager.startTask({
+        kind: 'agent',
+        agentType: 'worker',
+        label: 'Worker',
+        objective: 'Implement feature and return structured receipt',
+        workspacePath,
+        ownerSessionId: 'conversation-receipt',
+        workRunId: 'run-receipt',
+        joinPolicy: 'required',
+        run: async () => ({
+          ok: true,
+          finalText: `${longFinalText}\n\n<subagent_receipt status="completed" verified="verified">footer cut off by 4000-char slice</subagent_receipt>`,
+          turns: 3,
+          elapsedMs: 42,
+          evidence: [],
+          receipt: handoffReceipt,
+        }),
+        isSuccess: value => value.ok,
+      })
+      await started.promise
+
+      const pending = manager.listPendingCompletions('conversation-receipt', 'run-receipt')
+      expect(pending).toHaveLength(1)
+      expect(pending[0]?.finalText?.length).toBe(4_000)
+      expect(pending[0]?.receipt).toEqual(handoffReceipt)
+
+      const delivery = createSubAgentDelivery(pending, 'conversation-receipt', 'run-receipt')!
+      expect(delivery).not.toBeNull()
+      const runtimeContext = String(delivery.turn.metadata?.runtimeContext || '')
+      expect(runtimeContext).toContain('<subagent_completions>')
+      const jsonLine = runtimeContext
+        .split('\n')
+        .find(line => line.trim().startsWith('['))!
+      const deliveredPayload = JSON.parse(jsonLine) as Array<{ finalText?: string; receipt?: typeof handoffReceipt }>
+      expect(deliveredPayload).toHaveLength(1)
+      expect(deliveredPayload[0]?.finalText?.length).toBeLessThanOrEqual(4_000)
+      // Receipt arrives intact (bounded cleanly to max 32 changedFiles and 240-char verificationSummary)
+      expect(deliveredPayload[0]?.receipt).toEqual({
+        changedFiles: handoffReceipt.changedFiles.slice(0, 32),
+        verificationStatus: 'verified',
+        verificationSummary: handoffReceipt.verificationSummary.slice(0, 240),
+        deadEndsCount: 2,
+        worktree: handoffReceipt.worktree,
+      })
+      manager.commitCompletionDelivery(delivery)
+
+      // Also verify multibyte 10,000-char CJK finalText triggering the byte-shrinking loop NEVER drops receipt
+      const cjkStarted = manager.startTask({
+        kind: 'agent',
+        agentType: 'worker',
+        label: 'CJKWorker',
+        objective: '验证多字节超长输出下的结构化收据无损保留',
+        workspacePath,
+        ownerSessionId: 'conversation-receipt',
+        workRunId: 'run-receipt-cjk',
+        joinPolicy: 'required',
+        run: async () => ({
+          ok: true,
+          finalText: '中'.repeat(10_000),
+          turns: 2,
+          elapsedMs: 18,
+          evidence: [{ path: 'src/cjk.ts', startLine: 1, endLine: 10, preview: '中'.repeat(400), reason: '多字节预览' }],
+          receipt: {
+            changedFiles: ['src/cjk.ts', 'src/index.ts'],
+            verificationStatus: 'verified' as const,
+            verificationSummary: 'vitest run passed (2 files)',
+            deadEndsCount: 0,
+          },
+        }),
+        isSuccess: value => value.ok,
+      })
+      await cjkStarted.promise
+
+      const cjkPending = manager.listPendingCompletions('conversation-receipt', 'run-receipt-cjk')
+      const cjkDelivery = createSubAgentDelivery(cjkPending, 'conversation-receipt', 'run-receipt-cjk')!
+      expect(cjkDelivery).not.toBeNull()
+      const cjkContext = String(cjkDelivery.turn.metadata?.runtimeContext || '')
+      expect(Buffer.byteLength(cjkContext)).toBeLessThanOrEqual(12_000)
+      const cjkJsonLine = cjkContext.split('\n').find(line => line.trim().startsWith('['))!
+      const cjkDelivered = JSON.parse(cjkJsonLine) as Array<{ finalText?: string; receipt?: unknown }>
+      expect(cjkDelivered[0]?.finalText!.length).toBeLessThan(4_000)
+      expect(cjkDelivered[0]?.receipt).toEqual({
+        changedFiles: ['src/cjk.ts', 'src/index.ts'],
+        verificationStatus: 'verified',
+        verificationSummary: 'vitest run passed (2 files)',
+        deadEndsCount: 0,
+      })
+    } finally {
+      manager.destroy()
+      rmSync(workspacePath, { recursive: true, force: true })
+    }
+  })
+
 })

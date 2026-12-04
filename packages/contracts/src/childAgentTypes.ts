@@ -1,6 +1,8 @@
 import type { AgentTurn, CapabilityProfile, NativeReasoningConfig, ToolCall, ToolResult } from './agentTypes'
+import type { SubAgentHandoffReceipt } from './subAgentTypes'
 
 export type ChildCapabilityMode = 'full' | 'read_only'
+export type ChildWorkspaceIsolation = 'shared' | 'worktree'
 export const AGENT_COLORS = ['blue', 'teal', 'violet', 'amber', 'rose', 'cyan', 'lime', 'orange'] as const
 export type AgentColor = typeof AGENT_COLORS[number]
 
@@ -14,6 +16,9 @@ export interface ChildAgentIdentity {
   color: AgentColor
   mode: ChildCapabilityMode
   effectiveCapabilityProfile: CapabilityProfile
+  isolation?: ChildWorkspaceIsolation
+  worktreePath?: string
+  worktreeBranch?: string
   createdAt: number
 }
 
@@ -29,6 +34,7 @@ export interface ChildAgentSnapshot extends ChildAgentIdentity {
   streamingText?: string
   error?: string
   finalText?: string
+  receipt?: SubAgentHandoffReceipt
   pendingRequests: Array<{ id: string; question: string; options?: string[]; kind: 'permission' | 'question' }>
 }
 

@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync } from 'fs'
 import { join } from 'path'
 import { normalizeNativeReasoningConfig } from './modelRegistry'
+import { inferProviderFromBaseUrl } from './normalizeBaseUrl'
 import {
   normalizeApprovalPolicy,
   normalizeCapabilityProfile,
@@ -9,6 +10,11 @@ import {
   type CapabilityProfile,
   type NativeReasoningConfig,
 } from '@fluxos/contracts/agentTypes'
+import {
+  DEFAULT_SANDBOX_CONFIG,
+  normalizeSandboxConfig,
+  normalizeSandboxNetworkMode,
+} from '@fluxos/contracts/sandboxTypes'
 import {
   quarantineCorruptFileSync,
   withFileLockSync,
@@ -44,7 +50,8 @@ function writeConfigDocument(config: FluxAgentConfig): void {
 
 export const DEFAULT_FREE_MODEL = ''
 export const DEFAULT_CONTEXT_WINDOW = 200_000
-export const DEFAULT_MAX_TOKENS = 16_384
+export const DEFAULT_MAX_TOKENS = 65_536
+export { MAX_MODEL_OUTPUT_TOKENS, defaultMaxTokensForModel } from './modelRequestBudget'
 export const FLUXAGENT_PROVIDERS: FluxAgentProvider[] = ['openai', 'anthropic', 'deepseek', 'kimi', 'glm', 'openrouter', 'custom']
 
 const DEFAULT_CONFIG: FluxAgentConfig = {
@@ -56,6 +63,7 @@ const DEFAULT_CONFIG: FluxAgentConfig = {
   maxTokens: DEFAULT_MAX_TOKENS,
   approvalPolicy: 'ask',
   capabilityProfile: 'workspace-write',
+  sandbox: normalizeSandboxConfig(DEFAULT_SANDBOX_CONFIG),
   gitEnabled: true,
   reasoning: undefined,
   apiConfigs: [],
@@ -73,6 +81,18 @@ function normalizeProvider(value: unknown, fallback: FluxAgentProvider): FluxAge
     : fallback
 }
 
+function normalizeSubAgentModels(value: unknown): Record<string, string> | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const entries = Object.entries(value as Record<string, unknown>)
+    .flatMap(([key, modelValue]) => {
+      const slot = key.trim()
+      const target = typeof modelValue === 'string' ? modelValue.trim() : ''
+      if (!slot || !target || target.toLowerCase() === 'inherit') return []
+      return [[slot, target] as const]
+    })
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined
+}
+
 function normalizeConfig(raw: Partial<FluxAgentConfig>): FluxAgentConfig {
   const provider = normalizeProvider(raw.provider, DEFAULT_CONFIG.provider)
   const model = typeof raw.model === 'string' ? raw.model.trim() : DEFAULT_CONFIG.model
@@ -86,6 +106,8 @@ function normalizeConfig(raw: Partial<FluxAgentConfig>): FluxAgentConfig {
     raw.capabilityProfile,
     DEFAULT_CONFIG.capabilityProfile,
   )
+  const sandbox = normalizeSandboxConfig(raw.sandbox)
+  const subAgentModels = normalizeSubAgentModels(raw.subAgentModels)
   const profiles = normalizeApiConfigProfiles((raw as any).apiConfigs)
   let activeApiConfigId = typeof raw.activeApiConfigId === 'string' ? raw.activeApiConfigId : undefined
   const activeProfile = profiles.find(profile => profile.id === activeApiConfigId)
@@ -106,6 +128,7 @@ function normalizeConfig(raw: Partial<FluxAgentConfig>): FluxAgentConfig {
       modelCapabilities: raw.modelCapabilities,
       modelMetadataSources: raw.modelMetadataSources,
       reasoning: normalizeNativeReasoningConfig(model, raw.reasoning, provider, raw.modelCapabilities),
+      subAgentModels,
       createdAt: now,
       updatedAt: now,
     })
@@ -128,8 +151,10 @@ function normalizeConfig(raw: Partial<FluxAgentConfig>): FluxAgentConfig {
     modelMetadataSources: selected?.modelMetadataSources,
     approvalPolicy,
     capabilityProfile,
+    sandbox,
     gitEnabled: raw.gitEnabled !== false,
     reasoning: selected?.reasoning ?? normalizeNativeReasoningConfig(model, raw.reasoning, provider, raw.modelCapabilities),
+    subAgentModels: selected?.subAgentModels ?? subAgentModels,
     apiConfigs: nextProfiles,
     activeApiConfigId,
   }
@@ -144,7 +169,9 @@ function buildApiConfigProfile(raw: Partial<FluxAgentApiConfigProfile> & Partial
   const contextWindow = positiveInteger(raw.contextWindow, DEFAULT_CONFIG.contextWindow)
   const maxTokens = positiveInteger(raw.maxTokens, DEFAULT_CONFIG.maxTokens)
   const maxOutputTokens = raw.maxOutputTokens === undefined ? undefined : positiveInteger(raw.maxOutputTokens, maxTokens)
-  const reasoning = normalizeNativeReasoningConfig(model, raw.reasoning, provider, raw.modelCapabilities)
+  const effectiveProvider = provider === 'custom' ? inferProviderFromBaseUrl(baseUrl, 'custom') : provider
+  const reasoning = normalizeNativeReasoningConfig(model, raw.reasoning, effectiveProvider, raw.modelCapabilities)
+  const subAgentModels = normalizeSubAgentModels(raw.subAgentModels)
   const id = typeof raw.id === 'string' && raw.id.trim()
     ? raw.id.trim()
     : `api_${now.toString(36)}_${Math.random().toString(36).slice(2, 8)}`
@@ -161,6 +188,7 @@ function buildApiConfigProfile(raw: Partial<FluxAgentApiConfigProfile> & Partial
     modelCapabilities: raw.modelCapabilities,
     modelMetadataSources: raw.modelMetadataSources,
     reasoning,
+    ...(subAgentModels ? { subAgentModels } : {}),
     createdAt: positiveInteger(raw.createdAt, now),
     updatedAt: positiveInteger(raw.updatedAt, now),
   }
@@ -221,6 +249,7 @@ function activeFieldsFromProfile(config: FluxAgentConfig, profile?: FluxAgentApi
     modelCapabilities: profile.modelCapabilities,
     modelMetadataSources: profile.modelMetadataSources,
     reasoning: profile.reasoning,
+    subAgentModels: profile.subAgentModels,
     activeApiConfigId: profile.id,
   }
 }
@@ -254,6 +283,7 @@ function syncActiveProfile(config: FluxAgentConfig, touchUpdatedAt = true): Flux
     || existing.maxOutputTokens !== config.maxOutputTokens
     || JSON.stringify(existing.modelCapabilities) !== JSON.stringify(config.modelCapabilities)
     || JSON.stringify(existing.modelMetadataSources) !== JSON.stringify(config.modelMetadataSources)
+    || JSON.stringify(existing.subAgentModels) !== JSON.stringify(normalizeSubAgentModels(config.subAgentModels))
     || JSON.stringify(existing.reasoning) !== JSON.stringify(normalizeNativeReasoningConfig(config.model, config.reasoning, config.provider, config.modelCapabilities))
   const activeProfile = buildApiConfigProfile({
     ...(existing ?? {}),
@@ -269,6 +299,7 @@ function syncActiveProfile(config: FluxAgentConfig, touchUpdatedAt = true): Flux
     modelCapabilities: config.modelCapabilities,
     modelMetadataSources: config.modelMetadataSources,
     reasoning: config.reasoning,
+    subAgentModels: config.subAgentModels,
     createdAt: existing?.createdAt || now,
     updatedAt: touchUpdatedAt && activeFieldsChanged ? now : existing?.updatedAt || now,
   })
@@ -340,36 +371,75 @@ export function setConfigValue(config: FluxAgentConfig, key: string, value: stri
       }
       return { ...config, gitEnabled: ['true', 'on', 'enabled'].includes(normalized) }
     }
+    case 'sandboxEnabled': {
+      const normalized = value.toLowerCase()
+      if (!['true', 'false', 'on', 'off', 'enabled', 'disabled'].includes(normalized)) {
+        throw new Error('sandboxEnabled must be on or off')
+      }
+      const current = normalizeSandboxConfig(config.sandbox)
+      return { ...config, sandbox: { ...current, enabled: ['true', 'on', 'enabled'].includes(normalized) } }
+    }
+    case 'sandboxNetworkMode': {
+      const normalized = value.toLowerCase()
+      if (!['isolated', 'allowlist', 'open'].includes(normalized)) {
+        throw new Error('sandboxNetworkMode must be isolated, allowlist, or open')
+      }
+      const current = normalizeSandboxConfig(config.sandbox)
+      return {
+        ...config,
+        sandbox: {
+          ...current,
+          network: { ...current.network, mode: normalizeSandboxNetworkMode(normalized) },
+        },
+      }
+    }
     case 'reasoningEnabled': {
       const normalized = value.toLowerCase()
       if (!['true', 'false', 'on', 'off', 'enabled', 'disabled'].includes(normalized)) {
         throw new Error('reasoningEnabled must be on or off')
       }
+      const enabled = ['true', 'on', 'enabled'].includes(normalized)
+      const modelCapabilities = enabled && config.modelCapabilities?.reasoning === undefined
+        ? { ...config.modelCapabilities, reasoning: true }
+        : config.modelCapabilities
       return updateActive({
         ...config,
+        modelCapabilities,
         reasoning: normalizeNativeReasoningConfig(config.model, {
           ...config.reasoning,
-          enabled: ['true', 'on', 'enabled'].includes(normalized),
-        }, config.provider, config.modelCapabilities),
+          enabled,
+        }, config.provider, modelCapabilities),
       })
     }
-    case 'reasoningEffort':
+    case 'reasoningEffort': {
+      const nextEffort = value.toLowerCase() as NativeReasoningConfig['effort']
+      const modelCapabilities = nextEffort !== 'none' && config.modelCapabilities?.reasoning === undefined
+        ? { ...config.modelCapabilities, reasoning: true }
+        : config.modelCapabilities
       return updateActive({
         ...config,
+        modelCapabilities,
         reasoning: normalizeNativeReasoningConfig(config.model, {
           ...config.reasoning,
-          effort: value.toLowerCase() as NativeReasoningConfig['effort'],
-        }, config.provider, config.modelCapabilities),
+          enabled: nextEffort !== 'none',
+          effort: nextEffort,
+        }, config.provider, modelCapabilities),
       })
+    }
     case 'reasoningBudgetTokens': {
       const parsed = Number(value)
       if (!Number.isInteger(parsed) || parsed < 1024) throw new Error('reasoningBudgetTokens must be at least 1024')
+      const modelCapabilities = config.modelCapabilities?.reasoning === undefined
+        ? { ...config.modelCapabilities, reasoning: true, reasoningSupportsMaxTokens: true }
+        : config.modelCapabilities
       return updateActive({
         ...config,
+        modelCapabilities,
         reasoning: normalizeNativeReasoningConfig(config.model, {
           ...config.reasoning,
+          enabled: true,
           budgetTokens: parsed,
-        }, config.provider, config.modelCapabilities),
+        }, config.provider, modelCapabilities),
       })
     }
     case 'contextWindow':
@@ -383,8 +453,21 @@ export function setConfigValue(config: FluxAgentConfig, key: string, value: stri
       }
       return updateActive({ ...config, [key]: parsed } as FluxAgentConfig)
     }
-    default:
-      throw new Error(`Unknown config key "${key}". Valid keys: provider, apiKey, baseUrl, model, contextWindow, maxTokens, approvalPolicy, capabilityProfile, gitEnabled, reasoningEnabled, reasoningEffort, reasoningBudgetTokens`)
+    default: {
+      const subAgentMatch = /^subAgentModel[.:]([A-Za-z0-9_-]+)$/.exec(key)
+      if (subAgentMatch) {
+        const slot = subAgentMatch[1]!.trim()
+        const trimmed = value.trim()
+        const nextMap = { ...(config.subAgentModels ?? {}) }
+        if (!trimmed || ['inherit', 'off', 'default', 'none'].includes(trimmed.toLowerCase())) {
+          delete nextMap[slot]
+        } else {
+          nextMap[slot] = trimmed
+        }
+        return updateActive({ ...config, subAgentModels: normalizeSubAgentModels(nextMap) })
+      }
+      throw new Error(`Unknown config key "${key}". Valid keys: provider, apiKey, baseUrl, model, contextWindow, maxTokens, approvalPolicy, capabilityProfile, gitEnabled, reasoningEnabled, reasoningEffort, reasoningBudgetTokens, subAgentModel.<role|tier>`)
+    }
   }
 }
 
@@ -427,11 +510,9 @@ export async function loadConfig(): Promise<FluxAgentConfig> {
       return normalizeConfig(applyApiKeyOverride(initial))
     }
 
-    let userConfig: Partial<FluxAgentConfig>
     try {
       const parsed = JSON.parse(readFileSync(configFile(), 'utf8').replace(/^\uFEFF/, ''))
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Configuration must be a JSON object')
-      userConfig = {}
     } catch (error) {
       const backupPath = quarantineCorruptFileSync(configFile())
       console.warn(`FluxOs preserved an invalid configuration file at ${backupPath}: ${error instanceof Error ? error.message : String(error)}`)

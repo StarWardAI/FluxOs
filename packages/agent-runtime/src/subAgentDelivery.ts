@@ -1,10 +1,13 @@
 import { createHash } from 'node:crypto'
 import type { AgentTurn } from '@fluxos/contracts/agentTypes'
+import type { SubAgentHandoffReceipt } from '@fluxos/contracts/subAgentTypes'
 import type { SubAgentCompletionDelivery, SubAgentCompletionResult } from './subAgentCompletionCoordinator'
 import type { SubAgentTaskManager } from './runtime/subAgentTaskManager'
 
 const MAX_DELIVERY_BYTES = 12_000
 const MAX_DELIVERY_RESULTS = 4
+const MAX_RECEIPT_CHANGED_FILES = 32
+const MAX_RECEIPT_VERIFICATION_SUMMARY_CHARS = 240
 
 function formatContext(results: SubAgentCompletionResult[]): string {
   return [
@@ -18,7 +21,31 @@ function formatContext(results: SubAgentCompletionResult[]): string {
   ].join('\n')
 }
 
+function boundedReceipt(receipt: SubAgentHandoffReceipt | undefined): SubAgentHandoffReceipt | undefined {
+  if (!receipt) return undefined
+  return {
+    changedFiles: receipt.changedFiles.slice(0, MAX_RECEIPT_CHANGED_FILES).map(filePath => filePath.slice(0, 500)),
+    verificationStatus: receipt.verificationStatus,
+    ...(receipt.verificationSummary !== undefined
+      ? { verificationSummary: receipt.verificationSummary.slice(0, MAX_RECEIPT_VERIFICATION_SUMMARY_CHARS) }
+      : {}),
+    deadEndsCount: receipt.deadEndsCount,
+    ...(receipt.worktree
+      ? {
+          worktree: {
+            branchName: receipt.worktree.branchName.slice(0, 240),
+            worktreePath: receipt.worktree.worktreePath.slice(0, 500),
+            baseSha: receipt.worktree.baseSha.slice(0, 64),
+            headSha: receipt.worktree.headSha.slice(0, 64),
+            clean: receipt.worktree.clean,
+          },
+        }
+      : {}),
+  }
+}
+
 function boundedResult(result: SubAgentCompletionResult): SubAgentCompletionResult {
+  const receipt = boundedReceipt(result.receipt)
   return {
     ...result,
     objective: result.objective.slice(0, 500),
@@ -28,6 +55,7 @@ function boundedResult(result: SubAgentCompletionResult): SubAgentCompletionResu
       path: evidence.path.slice(0, 500), startLine: evidence.startLine, endLine: evidence.endLine,
       reason: evidence.reason.slice(0, 240), preview: evidence.preview.slice(0, 400),
     })),
+    ...(receipt ? { receipt } : {}),
   }
 }
 
@@ -38,13 +66,30 @@ export function createSubAgentDelivery(
   for (const pendingResult of pending.slice(0, MAX_DELIVERY_RESULTS)) {
     const result = boundedResult(pendingResult)
     if (selected.length === 0) {
-      // Preserve identity/status even when a single multilingual result exceeds
-      // the batch byte budget. Full text remains in the child transcript.
+      // Preserve identity/status AND structured handoff receipt even when a single
+      // multilingual result exceeds the batch byte budget. Full text remains in the child transcript.
       while (Buffer.byteLength(formatContext([result])) > MAX_DELIVERY_BYTES && (result.finalText || result.evidence.length || result.error || result.objective)) {
         result.finalText = result.finalText?.slice(0, Math.floor(result.finalText.length / 2))
         result.error = result.error?.slice(0, Math.floor(result.error.length / 2))
         result.objective = result.objective.slice(0, Math.floor(result.objective.length / 2))
         result.evidence = result.evidence.slice(0, Math.floor(result.evidence.length / 2))
+      }
+      // If oversized receipt paths alone still exceed budget after all text fields are empty,
+      // bound receipt path entries without ever dropping `result.receipt` itself.
+      while (
+        Buffer.byteLength(formatContext([result])) > MAX_DELIVERY_BYTES
+        && result.receipt
+        && (result.receipt.changedFiles.length > 0 || (result.receipt.verificationSummary?.length ?? 0) > 0)
+      ) {
+        result.receipt = {
+          ...result.receipt,
+          changedFiles: result.receipt.changedFiles
+            .slice(0, Math.floor(result.receipt.changedFiles.length / 2))
+            .map(filePath => filePath.slice(0, 200)),
+          ...(result.receipt.verificationSummary !== undefined
+            ? { verificationSummary: result.receipt.verificationSummary.slice(0, Math.floor(result.receipt.verificationSummary.length / 2)) }
+            : {}),
+        }
       }
     }
     if (Buffer.byteLength(formatContext([...selected, result])) > MAX_DELIVERY_BYTES) break

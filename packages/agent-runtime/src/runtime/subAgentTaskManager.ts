@@ -10,6 +10,8 @@ import {
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { RuntimeTask, RuntimeTaskKind, RuntimeTaskStatus } from '@fluxos/contracts/runtimeTaskTypes'
+import type { SubAgentHandoffReceipt } from '@fluxos/contracts/subAgentTypes'
+import type { HookEngine } from '@fluxos/extensions/hooks/hookEngine'
 import type { RuntimeTaskManager } from '@fluxos/tools/runtimeTaskManager'
 
 import {
@@ -56,6 +58,7 @@ export interface StartSubAgentTaskContext {
   taskId: string
   signal: AbortSignal
   recordEvent: (event: unknown) => void
+  subagentHookContext?: string
 }
 
 export interface StartSubAgentTaskInput<TResult> {
@@ -68,6 +71,7 @@ export interface StartSubAgentTaskInput<TResult> {
   retryOf?: string
   agentSessionId?: string
   namedAgent?: boolean
+  delegatedToChildController?: boolean
   joinPolicy?: SubAgentJoinPolicy
   controller?: AbortController
   timeoutMs?: number
@@ -122,6 +126,7 @@ export interface WaitSubAgentSnapshot {
   evidenceCount: number
   turns: number
   stats?: SubAgentCompletionStats
+  receipt?: SubAgentHandoffReceipt
 }
 
 export interface WaitSubAgentsResult {
@@ -134,6 +139,7 @@ export interface WaitSubAgentsResult {
 export interface SubAgentTaskManagerOptions {
   workspacePath: string
   runtimeTaskManager: RuntimeTaskManager
+  hookEngine?: HookEngine | null
   ownerSessionId?: string
   storageDir?: string | false
   now?: () => number
@@ -146,6 +152,49 @@ export interface SubAgentTaskManagerOptions {
 const TERMINAL_STATUSES = new Set<RuntimeTaskStatus>(['completed', 'failed', 'stopped', 'interrupted', 'orphaned'])
 const DEFAULT_MAX_TRANSCRIPT_EVENT_BYTES = 512 * 1024
 const DEFAULT_MAX_RETAINED_TASKS = 128
+const VALID_RECEIPT_VERIFICATION_STATUSES = new Set<SubAgentHandoffReceipt['verificationStatus']>([
+  'verified',
+  'stale_after_edit',
+  'failed',
+  'none',
+])
+
+function normalizeHandoffReceipt(raw: unknown): SubAgentHandoffReceipt | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const value = raw as Record<string, unknown>
+  const changedFiles = Array.isArray(value.changedFiles)
+    ? value.changedFiles.filter((file): file is string => typeof file === 'string')
+    : []
+  const rawStatus = value.verificationStatus
+  const verificationStatus: SubAgentHandoffReceipt['verificationStatus'] =
+    typeof rawStatus === 'string' && VALID_RECEIPT_VERIFICATION_STATUSES.has(rawStatus as SubAgentHandoffReceipt['verificationStatus'])
+      ? (rawStatus as SubAgentHandoffReceipt['verificationStatus'])
+      : 'none'
+  const verificationSummary = typeof value.verificationSummary === 'string' && value.verificationSummary.length > 0
+    ? value.verificationSummary
+    : undefined
+  const deadEndsCount = Number.isFinite(Number(value.deadEndsCount))
+    ? Math.max(0, Math.floor(Number(value.deadEndsCount)))
+    : 0
+  let worktree: SubAgentHandoffReceipt['worktree']
+  if (value.worktree && typeof value.worktree === 'object') {
+    const wt = value.worktree as Record<string, unknown>
+    worktree = {
+      branchName: typeof wt.branchName === 'string' ? wt.branchName : '',
+      worktreePath: typeof wt.worktreePath === 'string' ? wt.worktreePath : '',
+      baseSha: typeof wt.baseSha === 'string' ? wt.baseSha : '',
+      headSha: typeof wt.headSha === 'string' ? wt.headSha : '',
+      clean: Boolean(wt.clean),
+    }
+  }
+  return {
+    changedFiles,
+    verificationStatus,
+    ...(verificationSummary !== undefined ? { verificationSummary } : {}),
+    deadEndsCount,
+    ...(worktree ? { worktree } : {}),
+  }
+}
 
 function sanitizeTranscriptValue(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(item => sanitizeTranscriptValue(item))
@@ -184,6 +233,7 @@ function parseTranscript(content: string): SubAgentTranscriptRecord[] {
 
 export class SubAgentTaskManager {
   private readonly runtimeTaskManager: RuntimeTaskManager
+  private hookEngine: HookEngine | null
   private ownerSessionId?: string
   private storageDir: string | null
   private readonly now: () => number
@@ -204,6 +254,7 @@ export class SubAgentTaskManager {
 
   constructor(private readonly options: SubAgentTaskManagerOptions) {
     this.runtimeTaskManager = options.runtimeTaskManager
+    this.hookEngine = options.hookEngine ?? null
     this.ownerSessionId = options.ownerSessionId
     this.storageDir = options.storageDir === false
       ? null
@@ -239,6 +290,10 @@ export class SubAgentTaskManager {
       this.captureCompletion(event.task.id)
       this.pruneTerminalTasks()
     })
+  }
+
+  setHookEngine(hookEngine: HookEngine | null): void {
+    this.hookEngine = hookEngine
   }
 
   setOwnerSessionId(ownerSessionId: string): void {
@@ -336,16 +391,82 @@ export class SubAgentTaskManager {
       outputOffset: this.outputBytes.get(id) || 0,
     })
 
-    const runPromise = Promise.resolve().then(() => input.run({
-      taskId: id,
-      signal: controller.signal,
-      recordEvent: event => this.appendRecord(id, {
-        version: 1,
-        type: 'event',
-        timestamp: this.now(),
-        event,
-      }),
-    }))
+    const hasLifecycleHook = (eventName: 'SubagentStart' | 'SubagentStop'): boolean => Boolean(
+      this.hookEngine
+      && !input.delegatedToChildController
+      && (this.hookEngine.listConfiguredHooks().some(h => h.event === eventName)
+        || this.hookEngine.getRules().some(r => r.event === eventName)),
+    )
+
+    const runPromise = Promise.resolve().then(async () => {
+      let subagentHookContext: string | undefined
+      if (hasLifecycleHook('SubagentStart')) {
+        const startHook = await this.hookEngine!.evaluate({
+          event: 'SubagentStart',
+          timestamp: this.now(),
+          sessionId: descriptor.ownerSessionId || id,
+          conversationId: descriptor.ownerSessionId,
+          runId: input.workRunId,
+          subagentId: input.agentSessionId || id,
+          subagentType: input.agentType,
+          workspacePath: input.workspacePath,
+          prompt: input.objective,
+        }, { signal: controller.signal })
+        if (startHook.decision === 'deny' || startHook.decision === 'block' || startHook.stopped) {
+          throw new Error(startHook.reason || 'Blocked by SubagentStart hook')
+        }
+        if (startHook.additionalContext?.trim()) {
+          subagentHookContext = startHook.additionalContext.trim()
+        }
+      }
+      const rawResult = await input.run({
+        taskId: id,
+        signal: controller.signal,
+        ...(subagentHookContext ? { subagentHookContext } : {}),
+        recordEvent: event => this.appendRecord(id, {
+          version: 1,
+          type: 'event',
+          timestamp: this.now(),
+          event,
+        }),
+      })
+      if (hasLifecycleHook('SubagentStop') && !controller.signal.aborted) {
+        try {
+          const textSummary = typeof rawResult === 'string'
+            ? rawResult
+            : (rawResult && typeof rawResult === 'object' && typeof (rawResult as unknown as { finalText?: unknown }).finalText === 'string'
+                ? (rawResult as unknown as { finalText: string }).finalText
+                : undefined)
+          const stopHook = await this.hookEngine!.evaluate({
+            event: 'SubagentStop',
+            timestamp: this.now(),
+            sessionId: descriptor.ownerSessionId || id,
+            conversationId: descriptor.ownerSessionId,
+            runId: input.workRunId,
+            subagentId: input.agentSessionId || id,
+            subagentType: input.agentType,
+            workspacePath: input.workspacePath,
+            stopHookActive: false,
+            lastAssistantMessage: textSummary,
+            reason: textSummary,
+            metadata: { stop_hook_active: false, last_assistant_message: textSummary },
+          }, { signal: controller.signal })
+          if (rawResult && typeof rawResult === 'object' && 'finalText' in (rawResult as Record<string, unknown>)) {
+            const mutable = rawResult as { finalText?: string; ok?: boolean; error?: string }
+            if (stopHook.additionalContext?.trim()) {
+              mutable.finalText = `${mutable.finalText || ''}\n<hook_context>\n${stopHook.additionalContext.trim()}\n</hook_context>`.trim()
+            }
+            if (stopHook.decision === 'block' || stopHook.decision === 'deny') {
+              const blockFeedback = stopHook.reason || 'SubagentStop hook flagged incomplete verification.'
+              mutable.finalText = `${mutable.finalText || ''}\n<hook_blocking_feedback>\n${blockFeedback}\n</hook_blocking_feedback>`.trim()
+            }
+          }
+        } catch {
+          // Non-fatal lifecycle hook evaluation
+        }
+      }
+      return rawResult
+    })
     const runSettled = runPromise.then(() => undefined, () => undefined)
     let timedOut = false
     const timeoutMs = input.timeoutMs && input.timeoutMs > 0 ? Math.floor(input.timeoutMs) : 0
@@ -628,7 +749,8 @@ export class SubAgentTaskManager {
 
   private createWaitSnapshot(task: SubAgentTaskSnapshot, includeResults: boolean): WaitSubAgentSnapshot {
     const runtime = task.runtimeTask
-    const result = task.result as { finalText?: string; error?: string; evidence?: unknown[]; turns?: number; stats?: SubAgentCompletionStats } | undefined
+    const result = task.result as { finalText?: string; error?: string; evidence?: unknown[]; turns?: number; stats?: SubAgentCompletionStats; receipt?: unknown } | undefined
+    const receipt = includeResults ? normalizeHandoffReceipt(result?.receipt) : undefined
     const status: WaitSubAgentStatus = runtime.status === 'completed'
       ? 'completed'
       : runtime.status === 'failed'
@@ -651,6 +773,7 @@ export class SubAgentTaskManager {
       evidenceCount: Array.isArray(result?.evidence) ? result.evidence.length : 0,
       turns: Number(result?.turns || 0) || 0,
       stats: result?.stats,
+      ...(receipt ? { receipt } : {}),
     }
   }
 
@@ -661,7 +784,7 @@ export class SubAgentTaskManager {
     if (!status) return
     const descriptor = this.descriptors.get(taskId)
     if (!descriptor) return
-    const result = task.result as { finalText?: string; error?: string; evidence?: unknown[]; turns?: number } | undefined
+    const result = task.result as { finalText?: string; error?: string; evidence?: unknown[]; turns?: number; receipt?: unknown } | undefined
     const stats = { ...(this.taskStats.get(taskId) || this.buildCompletionStats(this.readAllRecords(taskId))) }
     stats.turns = Math.max(stats.turns, Number(result?.turns || 0) || 0)
     this.taskStats.set(taskId, stats)
@@ -676,6 +799,7 @@ export class SubAgentTaskManager {
         kind: value.kind as never,
       }
     })
+    const receipt = normalizeHandoffReceipt(result?.receipt)
     const finalText = typeof result?.finalText === 'string'
       ? result.finalText.slice(0, 4_000)
       : undefined
@@ -691,6 +815,7 @@ export class SubAgentTaskManager {
       finalText,
       error: (task.runtimeTask.error || (typeof result?.error === 'string' ? result.error : undefined))?.slice(0, 2_000),
       evidence,
+      ...(receipt ? { receipt } : {}),
       turns: stats.turns,
       elapsedMs: Math.max(0, (task.runtimeTask.endedAt || this.now()) - task.startedAt),
       completedAt: task.runtimeTask.endedAt || this.now(),

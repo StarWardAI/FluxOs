@@ -247,7 +247,7 @@ describe('PluginService', () => {
     await service.destroy()
   })
 
-  it('installs and enables the bundled local office plugin on first initialization', async () => {
+  it('installs the bundled local office plugin disabled by default and projects skills only when enabled', async () => {
     const root = mkdtempSync(join(tmpdir(), 'fluxagent-plugin-'))
     directories.push(root)
     const workspace = join(root, 'workspace')
@@ -255,14 +255,23 @@ describe('PluginService', () => {
     const service = new PluginService(join(root, 'plugins.json'), join(root, 'plugins'), workspace)
     await service.initialize(new McpClient())
 
+    const skillPath = join(workspace, '.fluxagent', 'skills', 'plugin-43eff68c1b-office-workagent', 'SKILL.md')
     const plugin = service.list().plugins.find(candidate => candidate.id === 'fluxagent.office-workagent')
-    expect(plugin).toMatchObject({ source: 'bundled', enabled: true, state: 'enabled' })
+    expect(plugin).toMatchObject({ source: 'bundled', enabled: false, state: 'disabled' })
     expect(plugin?.manifest.contributes?.skills).toHaveLength(7)
-    expect(readFileSync(join(workspace, '.fluxagent', 'skills', 'plugin-43eff68c1b-office-workagent', 'SKILL.md'), 'utf8')).toContain('办公任务总控')
+    expect(() => readFileSync(skillPath, 'utf8')).toThrow()
+
+    await service.setEnabled('fluxagent.office-workagent', true)
+    expect(service.list().plugins.find(candidate => candidate.id === 'fluxagent.office-workagent')).toMatchObject({
+      source: 'bundled',
+      enabled: true,
+      state: 'enabled',
+    })
+    expect(readFileSync(skillPath, 'utf8')).toContain('办公任务总控')
     await expect(service.uninstall('fluxagent.office-workagent')).rejects.toThrow('Bundled plugins cannot be uninstalled')
   })
 
-  it('adopts an existing office installation without overriding its disabled state', async () => {
+  it('adopts an existing office installation without overriding its enabled state', async () => {
     const root = mkdtempSync(join(tmpdir(), 'fluxagent-plugin-'))
     directories.push(root)
     const workspace = join(root, 'workspace')
@@ -271,15 +280,15 @@ describe('PluginService', () => {
     const pluginsRoot = join(root, 'plugins')
     const service = new PluginService(store, pluginsRoot, workspace)
     await service.initialize(new McpClient())
-    await service.setEnabled('fluxagent.office-workagent', false)
+    await service.setEnabled('fluxagent.office-workagent', true)
 
     const restored = new PluginService(store, pluginsRoot, workspace)
     await restored.initialize(new McpClient())
 
     expect(restored.list().plugins.find(candidate => candidate.id === 'fluxagent.office-workagent')).toMatchObject({
       source: 'bundled',
-      enabled: false,
-      state: 'disabled',
+      enabled: true,
+      state: 'enabled',
     })
   })
 

@@ -59,9 +59,9 @@ const PURE_MEMORY_POLICY: HostToolPolicy = {
 }
 
 const NETWORK_PROBE_POLICY: HostToolPolicy = {
-  isReadOnly: true,
+  isReadOnly: false,
   isDestructive: false,
-  isConcurrencySafe: true,
+  isConcurrencySafe: false,
   resources: [{ kind: 'network', access: 'read', scope: 'external' }],
 }
 
@@ -169,7 +169,7 @@ const REDKIT_TOOLS: McpLocalToolDefinition[] = [
       required: ['url'],
       additionalProperties: false,
     },
-    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
     hostPolicy: NETWORK_PROBE_POLICY,
   },
   {
@@ -192,7 +192,7 @@ const REDKIT_TOOLS: McpLocalToolDefinition[] = [
       required: ['host'],
       additionalProperties: false,
     },
-    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
     hostPolicy: NETWORK_PROBE_POLICY,
   },
   {

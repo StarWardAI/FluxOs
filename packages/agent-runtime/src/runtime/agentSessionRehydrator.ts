@@ -127,15 +127,39 @@ export class AgentSessionRehydrator {
         if (metadata?.internal === true) userMetadata.internal = true
         if (metadata?.internalKind) userMetadata.internalKind = metadata.internalKind
         if (metadata?.subAgentCompletionIds) userMetadata.subAgentCompletionIds = [...metadata.subAgentCompletionIds]
-        if (typeof metadata?.runtimeContext === 'string') userMetadata.runtimeContext = metadata.runtimeContext
+        const rawRuntimeContext = metadata?.runtimeContext
+        const isPersistedWorldStateDelta = !metadata?.internal
+          && typeof rawRuntimeContext === 'string'
+          && (
+            rawRuntimeContext === ''
+            || (rawRuntimeContext.trim().startsWith('<system-reminder>') && rawRuntimeContext.trim().endsWith('</system-reminder>'))
+          )
+        if (!isPersistedWorldStateDelta && typeof rawRuntimeContext === 'string') {
+          userMetadata.runtimeContext = rawRuntimeContext
+        }
         if (typeof metadata?.workRunId === 'string') userMetadata.workRunId = metadata.workRunId
+        const userTurnId = message.id || generateTurnId()
         turns.push({
-          id: message.id || generateTurnId(),
+          id: userTurnId,
           role: 'user',
           content: message.content,
           timestamp,
           metadata: Object.keys(userMetadata).length > 0 ? userMetadata : undefined,
         })
+        if (isPersistedWorldStateDelta && rawRuntimeContext.trim().length > 0) {
+          turns.push({
+            id: `world-state-delta:${userTurnId}`,
+            role: 'user',
+            content: rawRuntimeContext,
+            timestamp,
+            metadata: {
+              internal: true,
+              internalKind: 'world_state_delta',
+              isSyntheticContext: true,
+              ...(typeof metadata?.workRunId === 'string' ? { workRunId: metadata.workRunId } : {}),
+            } as unknown as AgentTurn['metadata'],
+          })
+        }
         continue
       }
 

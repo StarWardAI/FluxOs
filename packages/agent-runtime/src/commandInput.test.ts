@@ -68,11 +68,26 @@ describe('command input normalization', () => {
     } finally { h.engine.destroy() }
   })
 
-  it('does not execute unsupported dictionaries or missing commands', async () => {
+  it('normalizes plain env dictionary into canonical env entries and rejects invalid env types or missing commands', async () => {
     const h = harness()
     try {
-      for (const args of [{ env: [] }, { command: 'fixture', env: { QUERY: 'old format' } }]) {
-        const result = await h.execute({ id: 'call', name: 'run_command', arguments: args })
+      const normalizedDict = await h.execute({
+        id: 'dict-env',
+        name: 'run_command',
+        arguments: { command: 'fixture', run_in_background: false, env: { QUERY: 'val', EMPTY: '' } },
+      })
+      expect(normalizedDict.isError).toBe(false)
+      expect(h.runCommand).toHaveBeenCalledTimes(1)
+      expect(h.runCommand.mock.calls[0]![2]).toEqual({ QUERY: 'val', EMPTY: '' })
+
+      h.runCommand.mockClear()
+      for (const args of [
+        { env: [] },
+        { command: '' },
+        { command: 'fixture', env: 123 },
+        { command: 'fixture', env: { QUERY: 123 } },
+      ]) {
+        const result = await h.execute({ id: 'call', name: 'run_command', arguments: args as Record<string, unknown> })
         expect(result).toMatchObject({ isError: true, errorKind: 'validation' })
       }
       expect(h.runCommand).not.toHaveBeenCalled()

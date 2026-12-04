@@ -1,6 +1,9 @@
 import type { OAuthClientInformationMixed, OAuthClientMetadata, OAuthTokens } from '@modelcontextprotocol/sdk/shared/auth.js'
 import type { OAuthClientProvider, OAuthDiscoveryState } from '@modelcontextprotocol/sdk/client/auth.js'
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import { getActiveProfilePaths } from '@fluxos/platform/profilePaths'
 import {
   auth,
   selectResourceURL,
@@ -45,6 +48,127 @@ export class MemoryMcpOAuthTokenStore implements McpOAuthTokenStore {
     if (state) this.discovery.set(serverName, clone(state)!)
     else this.discovery.delete(serverName)
   }
+}
+
+interface PersistedOAuthServerEntry {
+  tokens?: OAuthTokens
+  client?: OAuthClientInformationMixed
+  discovery?: OAuthDiscoveryState
+}
+
+interface PersistedOAuthStorePayload {
+  version: 1
+  servers: Record<string, PersistedOAuthServerEntry>
+}
+
+/**
+ * Atomic 0600 disk-backed OAuth credential store so MCP OAuth grants, dynamic
+ * client registrations, and discovery bindings survive application restarts.
+ * Transient PKCE code verifiers remain strictly in-memory.
+ */
+export class FileMcpOAuthTokenStore implements McpOAuthTokenStore {
+  readonly filePath: string
+  private readonly verifiers = new Map<string, string>()
+
+  constructor(filePath: string) {
+    this.filePath = resolve(filePath)
+  }
+
+  private readState(): PersistedOAuthStorePayload {
+    if (!existsSync(this.filePath)) {
+      return { version: 1, servers: {} }
+    }
+    const stat = lstatSync(this.filePath)
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      throw new Error('MCP OAuth token store must be a regular file')
+    }
+    const parsed = JSON.parse(readFileSync(this.filePath, 'utf8')) as Partial<PersistedOAuthStorePayload>
+    if (parsed.version !== 1 || !parsed.servers || typeof parsed.servers !== 'object' || Array.isArray(parsed.servers)) {
+      return { version: 1, servers: {} }
+    }
+    return { version: 1, servers: { ...parsed.servers } }
+  }
+
+  private writeState(state: PersistedOAuthStorePayload): void {
+    const dir = dirname(this.filePath)
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    if (existsSync(this.filePath) && lstatSync(this.filePath).isSymbolicLink()) {
+      throw new Error('Refusing to overwrite symlinked MCP OAuth token store')
+    }
+    const tempPath = `${this.filePath}.${randomUUID()}.tmp`
+    try {
+      writeFileSync(tempPath, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600, flag: 'wx' })
+      try { chmodSync(tempPath, 0o600) } catch { /* Windows fallback */ }
+      renameSync(tempPath, this.filePath)
+    } finally {
+      rmSync(tempPath, { force: true })
+    }
+  }
+
+  private mutateEntry(serverName: string, fn: (entry: PersistedOAuthServerEntry) => void): void {
+    const state = this.readState()
+    const current: PersistedOAuthServerEntry = { ...(state.servers[serverName] ?? {}) }
+    fn(current)
+    if (!current.tokens && !current.client && !current.discovery) {
+      delete state.servers[serverName]
+    } else {
+      state.servers[serverName] = current
+    }
+    this.writeState(state)
+  }
+
+  async loadTokens(serverName: string): Promise<OAuthTokens | undefined> {
+    return clone(this.readState().servers[serverName]?.tokens)
+  }
+
+  async saveTokens(serverName: string, tokens: OAuthTokens): Promise<void> {
+    this.mutateEntry(serverName, entry => { entry.tokens = clone(tokens)! })
+  }
+
+  async clearTokens(serverName: string): Promise<void> {
+    this.mutateEntry(serverName, entry => { delete entry.tokens })
+  }
+
+  async loadClientInformation(serverName: string): Promise<OAuthClientInformationMixed | undefined> {
+    return clone(this.readState().servers[serverName]?.client)
+  }
+
+  async saveClientInformation(serverName: string, information: OAuthClientInformationMixed | undefined): Promise<void> {
+    this.mutateEntry(serverName, entry => {
+      if (information) entry.client = clone(information)!
+      else delete entry.client
+    })
+  }
+
+  async loadCodeVerifier(serverName: string): Promise<string | undefined> {
+    return this.verifiers.get(serverName)
+  }
+
+  async saveCodeVerifier(serverName: string, verifier: string | undefined): Promise<void> {
+    if (verifier) this.verifiers.set(serverName, verifier)
+    else this.verifiers.delete(serverName)
+  }
+
+  async loadDiscoveryState(serverName: string): Promise<OAuthDiscoveryState | undefined> {
+    return clone(this.readState().servers[serverName]?.discovery)
+  }
+
+  async saveDiscoveryState(serverName: string, state: OAuthDiscoveryState | undefined): Promise<void> {
+    this.mutateEntry(serverName, entry => {
+      if (state) entry.discovery = clone(state)!
+      else delete entry.discovery
+    })
+  }
+}
+
+/**
+ * Creates a 0600-permission `FileMcpOAuthTokenStore` rooted under the active
+ * FluxAgent profile (`join(configRoot, 'mcp-oauth', 'tokens.json')`), or an
+ * explicit `profileConfigRoot` override.
+ */
+export function createDefaultProfileMcpOAuthTokenStore(profileConfigRoot?: string): FileMcpOAuthTokenStore {
+  const root = profileConfigRoot?.trim() ? resolve(profileConfigRoot) : getActiveProfilePaths().configRoot
+  return new FileMcpOAuthTokenStore(join(root, 'mcp-oauth', 'tokens.json'))
 }
 
 export interface McpOAuthProviderOptions {

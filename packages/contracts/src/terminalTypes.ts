@@ -40,6 +40,9 @@ export interface TerminalSessionInfo {
   exitCode?: number | null
   exitSignal?: string | null
   expectedExitCodes?: number[]
+  tty?: boolean
+  cols?: number
+  rows?: number
   stopped?: boolean
   error?: string
 }

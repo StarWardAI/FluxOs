@@ -1,8 +1,50 @@
 import { execFile } from 'node:child_process'
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
-import { join, relative, resolve } from 'node:path'
+import { accessSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { basename, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import type { CapabilityProfile } from '@fluxos/contracts/agentTypes'
+import { buildSanitizedChildEnv } from '@fluxos/platform/envScrubber'
 import { isWithinRoot, resolveWorkspaceContainedPath } from '../scopeGuard'
+
+const workspaceCapabilityResolvers = new Map<string, () => CapabilityProfile>()
+
+const PROTECTED_REPORT_OUTPUT_FILENAMES = new Set([
+  '.gitconfig',
+  '.gitmodules',
+  '.bashrc',
+  '.bash_profile',
+  '.zshrc',
+  '.zprofile',
+  '.profile',
+  '.envrc',
+  '.mcp.json',
+])
+
+export function registerWorkspaceCapabilityResolver(
+  workspacePath: string,
+  resolver: () => CapabilityProfile,
+): void {
+  try {
+    const canonical = existsSync(workspacePath) ? realpathSync(resolve(workspacePath)) : resolve(workspacePath)
+    workspaceCapabilityResolvers.set(canonical, resolver)
+  } catch {
+    workspaceCapabilityResolvers.set(resolve(workspacePath), resolver)
+  }
+}
+
+function assertWorkspaceWritePermitted(
+  root: string,
+  operationLabel: string,
+  explicitProfile?: CapabilityProfile,
+): void {
+  const effectiveProfile = explicitProfile
+    ?? workspaceCapabilityResolvers.get(root)?.()
+    ?? (process.env.FLUXAGENT_SANDBOX_PROFILE === 'read-only' ? 'read-only' : 'workspace-write')
+  if (effectiveProfile === 'read-only') {
+    throw new Error(`Capability profile "read-only" does not allow ${operationLabel}`)
+  }
+  accessSync(root, fsConstants.W_OK)
+}
 
 export interface TacticalScriptEntry {
   id: string
@@ -92,8 +134,13 @@ function ensureRealSubdir(root: string, segments: readonly string[]): string {
   return current
 }
 
-export function exportTacticalScriptsToWorkspace(workspacePath: string, scriptId?: string): string[] {
+export function exportTacticalScriptsToWorkspace(
+  workspacePath: string,
+  scriptId?: string,
+  options?: { capabilityProfile?: CapabilityProfile },
+): string[] {
   const root = realpathSync(resolve(workspacePath))
+  assertWorkspaceWritePermitted(root, 'exporting tactical scripts to workspace', options?.capabilityProfile)
   const targetDir = ensureRealSubdir(root, ['.fluxagent', 'redkit', 'scripts'])
   const selected = scriptId ? [getTacticalScriptSource(scriptId).entry] : GEEK_SCRIPTS
   const written: string[] = []
@@ -109,7 +156,12 @@ export function exportTacticalScriptsToWorkspace(workspacePath: string, scriptId
   return written
 }
 
-function validateTacticalScriptArgs(scriptId: string, workspacePath: string, rawArgs: readonly string[]): string[] {
+function validateTacticalScriptArgs(
+  scriptId: string,
+  workspacePath: string,
+  rawArgs: readonly string[],
+  capabilityProfile?: CapabilityProfile,
+): string[] {
   const root = realpathSync(resolve(workspacePath))
   switch (scriptId) {
     case 'env-attack-surface':
@@ -130,10 +182,21 @@ function validateTacticalScriptArgs(scriptId: string, workspacePath: string, raw
       const out: string[] = []
       if (rawArgs.length >= 1) out.push(rawArgs[0]!)
       if (rawArgs.length === 2) {
+        assertWorkspaceWritePermitted(root, `writing report file "${rawArgs[1]}"`, capabilityProfile)
         const { resolved } = resolveWorkspaceContainedPath(root, rawArgs[1]!, { allowMissing: true, disallowRoot: true })
         const rel = relative(root, resolved).replaceAll('\\', '/')
-        if (rel === '.git' || rel.startsWith('.git/')) {
-          throw new Error(`Refusing to write report inside .git directory: ${rawArgs[1]}`)
+        const lowerBase = basename(resolved).toLowerCase()
+        if (
+          rel === '.git'
+          || rel.startsWith('.git/')
+          || rel === '.fluxagent/settings.json'
+          || rel === '.fluxagent/settings.local.json'
+          || rel.startsWith('.fluxagent/agents/')
+          || rel.startsWith('.fluxagent/skills/')
+          || rel.startsWith('.fluxagent/plugins/')
+          || PROTECTED_REPORT_OUTPUT_FILENAMES.has(lowerBase)
+        ) {
+          throw new Error(`Refusing to write report to protected path: ${rawArgs[1]}`)
         }
         out.push(resolved)
       }
@@ -150,17 +213,18 @@ export function executeTacticalScript(options: {
   args?: readonly string[]
   timeoutMs?: number
   signal?: AbortSignal
+  capabilityProfile?: CapabilityProfile
 }): Promise<{ exitCode: number | null; stdout: string; stderr: string }> {
   const { path } = getTacticalScriptSource(options.scriptId)
   const root = realpathSync(resolve(options.workspacePath))
-  const finalArgs = validateTacticalScriptArgs(options.scriptId, root, options.args ?? [])
+  const finalArgs = validateTacticalScriptArgs(options.scriptId, root, options.args ?? [], options.capabilityProfile)
   const timeout = Math.max(1_000, Math.min(30_000, options.timeoutMs ?? 12_000))
 
   return new Promise((resolvePromise, rejectPromise) => {
     execFile(
       process.execPath,
       [path, ...finalArgs],
-      { cwd: root, timeout, maxBuffer: 2 * 1024 * 1024, signal: options.signal },
+      { cwd: root, env: buildSanitizedChildEnv({ scrubVcsTokens: true }), timeout, maxBuffer: 2 * 1024 * 1024, signal: options.signal },
       (error, stdout, stderr) => {
         if (error && (error as NodeJS.ErrnoException).code === 'ABORT_ERR') {
           rejectPromise(new Error('Tactical script execution aborted'))

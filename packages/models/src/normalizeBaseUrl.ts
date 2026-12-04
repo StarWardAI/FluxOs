@@ -1,3 +1,5 @@
+import type { FluxAgentProvider } from '@fluxos/contracts/modelConfigTypes'
+
 /**
  * Normalize an OpenAI-compatible base URL.
  *
@@ -15,23 +17,69 @@
  * Examples:
  *   https://api.example.com       → https://api.example.com/v1
  *   https://api.example.com/      → https://api.example.com/v1
- *   https://api.example.com/v1    → https://api.example.com/v1
- *   https://api.example.com/v1/   → https://api.example.com/v1
  *   https://api.openai.com/v1     → https://api.openai.com/v1
  *   https://proxy.com/api/v1      → https://proxy.com/api/v1
  *   https://proxy.com/custom-path → https://proxy.com/custom-path/v1
  */
 export function normalizeBaseUrl(url: string): string {
   // Strip trailing slashes
-  const cleaned = url.replace(/\/+$/, '')
+  const cleaned = url.trim().replace(/\/+$/, '')
+
+  // Normalize /v1/anthropic → /anthropic/v1 for Anthropic-compatible gateways (e.g. DeepSeek)
+  if (/\/v\d+\/anthropic$/i.test(cleaned)) {
+    return `${cleaned.replace(/\/v\d+\/anthropic$/i, '')}/anthropic/v1`
+  }
+
+  // Normalize bare .../anthropic → .../anthropic/v1
+  if (/\/anthropic$/i.test(cleaned)) {
+    return `${cleaned}/v1`
+  }
 
   // If it already ends with a version path like /v1, /v2, etc. — leave it
-  if (/\/v\d+$/.test(cleaned)) return cleaned
+  if (/\/v\d+$/i.test(cleaned)) return cleaned
 
   // If the URL contains /v1/ somewhere in the middle (e.g. https://x.com/v1/extra) — leave it
   // This handles cases where someone already has a versioned path
-  if (/\/v\d+\//.test(cleaned)) return cleaned
+  if (/\/v\d+\//i.test(cleaned)) return cleaned
 
   // Otherwise, append /v1
   return `${cleaned}/v1`
+}
+
+/**
+ * Returns true when baseUrl explicitly targets an `/anthropic` compatible route
+ * (e.g. `https://api.deepseek.com/anthropic` or `https://gateway.example.com/anthropic/v1`).
+ */
+export function isAnthropicEndpointUrl(baseUrl?: string): boolean {
+  if (!baseUrl?.trim()) return false
+  try {
+    const parsed = new URL(baseUrl.trim())
+    return /(?:^|\/)anthropic(?:\/|$)/i.test(parsed.pathname)
+  } catch {
+    return /(?:^|\/)anthropic(?:\/|$)/i.test(baseUrl.trim())
+  }
+}
+
+/**
+ * Infer a known first-party provider identifier from an explicit API URL host
+ * when the connection would otherwise be stored as generic `custom`.
+ */
+export function inferProviderFromBaseUrl(
+  baseUrl: string,
+  fallback: FluxAgentProvider = 'custom',
+): FluxAgentProvider {
+  if (!baseUrl?.trim()) return fallback
+  let host = ''
+  try {
+    host = new URL(baseUrl.trim()).hostname.toLowerCase()
+  } catch {
+    return fallback
+  }
+  if (host === 'api.deepseek.com' || host.endsWith('.deepseek.com')) return 'deepseek'
+  if (host === 'api.openai.com') return 'openai'
+  if (host === 'api.anthropic.com') return 'anthropic'
+  if (host === 'openrouter.ai' || host.endsWith('.openrouter.ai')) return 'openrouter'
+  if (host === 'api.moonshot.cn' || host === 'api.moonshot.ai' || host === 'api.kimi.com') return 'kimi'
+  if (host === 'open.bigmodel.cn' || host === 'api.z.ai') return 'glm'
+  return fallback
 }

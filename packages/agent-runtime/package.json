@@ -15,6 +15,10 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./sdk": {
+      "types": "./dist/sdk.d.ts",
+      "import": "./dist/sdk.js"
+    },
     "./agentEngine": {
       "types": "./dist/agentEngine.d.ts",
       "import": "./dist/agentEngine.js"
@@ -39,13 +43,17 @@
       "types": "./dist/contextPolicy.d.ts",
       "import": "./dist/contextPolicy.js"
     },
+    "./factLedger": {
+      "types": "./dist/factLedger.d.ts",
+      "import": "./dist/factLedger.js"
+    },
+    "./loopDetector": {
+      "types": "./dist/loopDetector.d.ts",
+      "import": "./dist/loopDetector.js"
+    },
     "./persona/voiceProfile": {
       "types": "./dist/persona/voiceProfile.d.ts",
       "import": "./dist/persona/voiceProfile.js"
-    },
-    "./responseMode": {
-      "types": "./dist/responseMode.d.ts",
-      "import": "./dist/responseMode.js"
     },
     "./runtime/agentContextCoordinator": {
       "types": "./dist/runtime/agentContextCoordinator.d.ts",

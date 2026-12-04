@@ -46,7 +46,9 @@ export function toolsToAnthropicFormat(tools: readonly AgentTool[]): object[] {
 function parameterSchema(parameter: ToolParameter, strict: boolean): Record<string, unknown> {
   const base: Record<string, unknown> = parameter.schema
     ? strict ? strictifySchema(parameter.schema) : relaxNullableRequiredFields(parameter.schema)
-    : { type: parameter.type }
+    : parameter.type === 'array'
+      ? { type: 'array', items: strict ? { type: 'string' } : {} }
+      : { type: parameter.type }
   if (parameter.enum) base.enum = parameter.enum
   if (parameter.default !== undefined) base.default = parameter.default
   if (strict && !parameter.required) {
@@ -109,10 +111,18 @@ function makeNullableSchema(schema: unknown): unknown {
 }
 
 /** External schemas are provider-owned; preserve their declared shape and strictness. */
-export function externalToolSchema(tool: AgentTool): Record<string, unknown> {
-  return tool.inputSchema || {
+export function externalToolSchema(tool: AgentTool, options?: { strict?: boolean }): Record<string, unknown> {
+  if (tool.inputSchema) return tool.inputSchema
+  const strict = options?.strict === true
+  return {
     type: 'object',
-    properties: Object.fromEntries(tool.parameters.map(p => [p.name, { type: p.type, description: p.description }])),
-    required: tool.parameters.filter(p => p.required).map(p => p.name),
+    properties: Object.fromEntries(
+      tool.parameters.map(p => [
+        p.name,
+        parameterSchema(p, strict),
+      ]),
+    ),
+    required: (strict ? tool.parameters : tool.parameters.filter(p => p.required)).map(p => p.name),
+    additionalProperties: false,
   }
 }

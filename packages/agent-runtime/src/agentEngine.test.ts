@@ -1,7 +1,8 @@
 import { summarizeModelRequests } from '@fluxos/contracts/modelUsage'
+import { clearEndpointCapabilityCache } from '@fluxos/models/endpointCapabilityCache'
 import { createHash } from 'node:crypto'
 import { describe, expect, it, vi } from 'vitest'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Worker } from 'node:worker_threads'
@@ -157,6 +158,7 @@ describe('AgentEngine restored turn lifecycle', () => {
 
   it('settles repeated empty conclusions as partial with a visible retry summary', async () => {
     const engine = createEngine()
+    vi.spyOn((engine as any).stateProvider, 'getLanguage').mockReturnValue('zh')
     vi.spyOn(engine as any, 'initializeGit').mockResolvedValue(true)
     vi.spyOn(engine as any, 'prepareContextWindow').mockResolvedValue(undefined)
     vi.spyOn(engine as any, 'callModel').mockResolvedValue({
@@ -1299,11 +1301,11 @@ describe('AgentEngine read bandwidth', () => {
     const readFileRange = vi.spyOn(executor, 'readFileRange').mockResolvedValue({
       success: true,
       data: {
-        content: Array.from({ length: 200 }, (_, index) => `line ${index + 1}`).join('\n'),
+        content: Array.from({ length: 2_000 }, (_, index) => `line ${index + 1}`).join('\n'),
         startLine: 1,
-        endLine: 200,
+        endLine: 2_000,
         truncated: true,
-        bytesRead: 1_691,
+        bytesRead: 16_910,
       },
     })
     const engine = new AgentEngine({
@@ -1320,11 +1322,11 @@ describe('AgentEngine read bandwidth', () => {
     try {
       const { output, retrieval } = await dispatchTool('read_file', { path: 'src/example.ts' })
 
-      expect(output).toContain('[lines 1-200; bounded to 200 lines / 48 KiB;')
-      expect(output).toContain('200→line 200')
-      expect(output).not.toContain('201→line 201')
-      expect(readFileRange).toHaveBeenCalledWith(expect.any(String), 0, 200, 48 * 1024)
-      expect(retrieval).toMatchObject({ operation: 'read_file', nextOffset: 201, resources: [{ path: 'src/example.ts', state: 'read', line: 1, endLine: 200 }] })
+      expect(output).toContain('[lines 1-2000; bounded to 2000 lines / 48 KiB;')
+      expect(output).toContain('2000→line 2000')
+      expect(output).not.toContain('2001→line 2001')
+      expect(readFileRange).toHaveBeenCalledWith(expect.any(String), 0, 2_000, 48 * 1024)
+      expect(retrieval).toMatchObject({ operation: 'read_file', nextOffset: 2_001, resources: [{ path: 'src/example.ts', state: 'read', line: 1, endLine: 2_000 }] })
     } finally {
       engine.destroy()
     }
@@ -1970,7 +1972,7 @@ describe('AgentEngine command output', () => {
     }
   })
 
-  it('automatically backgrounds dependency installs unless foreground is explicit', async () => {
+  it('runs npm test / npm install in the foreground unless run_in_background=true is explicitly passed (SPEC-21)', async () => {
     const workspace = process.cwd()
     const stateProvider = new DefaultAgentStateProvider({
       provider: 'custom',
@@ -1986,7 +1988,7 @@ describe('AgentEngine command output', () => {
     }))
     const runCommand = vi.fn(async () => ({
       success: true,
-      data: { stdout: 'installed', stderr: '', exitCode: 0 },
+      data: { stdout: 'passed', stderr: '', exitCode: 0 },
     }))
     const engine = new AgentEngine({
       mode: 'vibe',
@@ -1998,31 +2000,22 @@ describe('AgentEngine command output', () => {
     }).executeSingleTool.bind(engine)
 
     try {
-      const background = await executeSingleTool({
+      const syncTest = await executeSingleTool({
+        id: 'test-fg-1',
+        name: 'run_command',
+        arguments: { command: 'npm test' },
+      })
+      const explicitBackground = await executeSingleTool({
         id: 'install-background-1',
         name: 'run_command',
-        arguments: { command: 'npm install', display_kind: 'install', display_title: '安装项目依赖' },
-      })
-      const foreground = await executeSingleTool({
-        id: 'install-foreground-1',
-        name: 'run_command',
-        arguments: { command: 'npm install --ignore-scripts', display_kind: 'install', display_title: '安装项目依赖', run_in_background: false },
+        arguments: { command: 'npm install', display_kind: 'install', display_title: '安装项目依赖', run_in_background: true },
       })
 
-      expect(background.output).toContain('automatically moved to the background')
-      expect(background.output).toContain('term-install')
-      expect(startBackgroundCommand).toHaveBeenCalledOnce()
-      expect(startBackgroundCommand).toHaveBeenCalledWith(
-        'npm install',
-        workspace,
-        undefined,
-        true,
-        { kind: 'install', title: '安装项目依赖', detail: undefined, previewUrl: undefined },
-        [0],
-        undefined,
-      )
-      expect(foreground.output).toContain('Process exited with code 0')
+      expect(syncTest.output).toContain('Process exited with code 0')
       expect(runCommand).toHaveBeenCalledOnce()
+      expect(explicitBackground.output).toContain('Background command started.')
+      expect(explicitBackground.output).toContain('term-install')
+      expect(startBackgroundCommand).toHaveBeenCalledOnce()
     } finally {
       engine.destroy()
     }
@@ -2129,13 +2122,13 @@ describe('AgentEngine filesystem tool output', () => {
       const result = await executeSingleTool({
         id: 'invalid-read-1',
         name: 'read_file',
-        arguments: { file_path: 'src/value.ts' },
+        arguments: { path: 'src/value.ts', unexpected_extra_flag: true },
       })
 
       expect(result).toMatchObject({
         isError: true,
         errorKind: 'validation',
-        output: expect.stringContaining('Unexpected parameter: file_path'),
+        output: expect.stringContaining('Unexpected parameter: unexpected_extra_flag'),
       })
     } finally {
       engine.destroy()
@@ -2267,10 +2260,16 @@ describe('AgentEngine repeated tool failure loop breaker', () => {
 
     try {
       const turns = await readEngine.run('inspect same file repeatedly')
-      expect(readIteration).toBe(4)
+      expect(readIteration).toBe(12)
+      const toolResultOutputs = turns
+        .filter(t => t.role === 'tool_result')
+        .map(t => t.toolResults?.[0]?.output || '')
+      expect(toolResultOutputs[2]).toContain('repeated 3 times')
+      expect(toolResultOutputs[4]).toContain('repeated 5 times')
+      expect(toolResultOutputs[7]).toContain('repeated 8 times')
       expect(turns.at(-1)).toMatchObject({
         role: 'assistant',
-        content: expect.stringContaining('Stopped a repeated read-only tool loop after 4 identical calls'),
+        content: expect.stringContaining('Stopped a repeated read-only tool loop after 12 identical calls'),
       })
     } finally {
       readEngine.destroy()
@@ -2903,6 +2902,7 @@ describe('AgentEngine interrupted streams', () => {
           { choices: [{ delta: {}, finish_reason: finishReason }], usage: { prompt_tokens: 12, completion_tokens: finishReason === 'length' ? 4096 : 32 } },
         ]
     const { engine, events } = createHarness(provider, frames.map(frame => `data: ${JSON.stringify(frame)}`), false, false)
+    vi.spyOn((engine as any).stateProvider, 'getLanguage').mockReturnValue('zh')
     vi.spyOn(engine as any, 'initializeGit').mockResolvedValue(true)
     vi.spyOn(engine as any, 'prepareContextWindow').mockResolvedValue(undefined)
     const callModel = vi.spyOn(engine as any, 'callModel')
@@ -2922,6 +2922,84 @@ describe('AgentEngine interrupted streams', () => {
         turn: expect.objectContaining({ metadata: expect.objectContaining({ thinking: expect.objectContaining({ content: reasoning }) }) }),
       }))
     } finally { engine.destroy() }
+  })
+
+  it('recovers from truncated tool-call JSON on finish_reason=length without executing partial arguments, bounded to 2 continuations (SPEC-22)', async () => {
+    const writeFile = vi.fn(async () => ({ success: true, data: undefined }))
+    const sentBodies: Array<Record<string, unknown>> = []
+    let attempt = 0
+    const { engine } = createHarness('custom', undefined, false, false)
+    ;(engine as any).toolExecutor.writeFile = writeFile
+    ;(engine as any).toolExecutor.streamMessage = vi.fn(async (_url: string, _headers: Record<string, string>, rawBody: string, onLine: (line: string) => void) => {
+      sentBodies.push(JSON.parse(rawBody))
+      attempt += 1
+      if (attempt === 1) {
+        onLine(`data: ${JSON.stringify({
+          choices: [{
+            delta: {
+              reasoning_content: 'Need to create dashboard.html',
+              tool_calls: [{ index: 0, id: 'call_trunc_1', function: { name: 'write_file', arguments: '{"path":"dashboard.html","content":"<!doctype html><html>' } }],
+            },
+            finish_reason: null,
+          }],
+        })}`)
+        onLine(`data: ${JSON.stringify({
+          choices: [{ delta: {}, finish_reason: 'length' }],
+          usage: { prompt_tokens: 40, completion_tokens: 4096 },
+        })}`)
+      } else {
+        onLine(`data: ${JSON.stringify({
+          choices: [{ delta: { content: 'Split into modular files and completed.' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 90, completion_tokens: 24 },
+        })}`)
+      }
+      return { success: true, data: '' }
+    })
+    vi.spyOn(engine as any, 'initializeGit').mockResolvedValue(true)
+    vi.spyOn(engine as any, 'prepareContextWindow').mockResolvedValue(undefined)
+    const callModel = vi.spyOn(engine as any, 'callModel')
+    try {
+      const turns = await engine.run('Create dashboard.html')
+      expect(callModel).toHaveBeenCalledTimes(2)
+      expect(writeFile).not.toHaveBeenCalled()
+      expect(JSON.stringify(sentBodies[1])).toContain('tool.input-incomplete')
+      expect(JSON.stringify(sentBodies[1])).toContain('write_file')
+      expect(turns.filter(turn => turn.role === 'assistant' && !turn.metadata?.internal).at(-1)?.content).toBe('Split into modular files and completed.')
+      expect(engine.getWorkExecutionSnapshot().runs.at(-1)?.status).toBe('completed')
+    } finally {
+      engine.destroy()
+    }
+
+    // Verify hard cap of MAX_OUTPUT_LIMIT_TOOL_CONTINUATIONS = 2 (3 total model calls)
+    const { engine: capEngine } = createHarness('custom', undefined, false, false)
+    ;(capEngine as any).toolExecutor.writeFile = writeFile
+    ;(capEngine as any).toolExecutor.streamMessage = vi.fn(async (_url: string, _headers: Record<string, string>, _body: string, onLine: (line: string) => void) => {
+      onLine(`data: ${JSON.stringify({
+        choices: [{
+          delta: {
+            tool_calls: [{ index: 0, id: 'call_trunc_loop', function: { name: 'write_file', arguments: '{"path":"huge.html","content":"unterminated' } }],
+          },
+          finish_reason: null,
+        }],
+      })}`)
+      onLine(`data: ${JSON.stringify({
+        choices: [{ delta: {}, finish_reason: 'length' }],
+        usage: { prompt_tokens: 40, completion_tokens: 4096 },
+      })}`)
+      return { success: true, data: '' }
+    })
+    vi.spyOn(capEngine as any, 'initializeGit').mockResolvedValue(true)
+    vi.spyOn(capEngine as any, 'prepareContextWindow').mockResolvedValue(undefined)
+    const capCallModel = vi.spyOn(capEngine as any, 'callModel')
+    try {
+      const turns = await capEngine.run('Create huge.html')
+      expect(capCallModel).toHaveBeenCalledTimes(3)
+      expect(writeFile).not.toHaveBeenCalled()
+      expect(turns.at(-1)?.metadata?.interrupted).toBe(true)
+      expect(capEngine.getWorkExecutionSnapshot().runs.at(-1)?.status).toBe('partial')
+    } finally {
+      capEngine.destroy()
+    }
   })
 
   it('marks reasoning-only Chat completion stopped by the output limit as interrupted', async () => {
@@ -3113,6 +3191,7 @@ describe('AgentEngine model protocol compatibility', () => {
     streamMessage: ToolExecutor['streamMessage'],
     capabilities?: Record<string, unknown>,
   ) {
+    clearEndpointCapabilityCache()
     const workspace = process.cwd()
     const stateProvider = new DefaultAgentStateProvider({
       provider,
@@ -3285,7 +3364,7 @@ describe('AgentEngine model protocol compatibility', () => {
     }
   })
 
-  it('places Anthropic cache breakpoints on the two most recent messages', async () => {
+  it('places Anthropic cache breakpoints across tools, static/dynamic system blocks, and latest message within the 4-breakpoint budget', async () => {
     let requestBody: Record<string, any> | undefined
     const harness = createProtocolHarness('anthropic', 'claude-fable-5', async (_url, _headers, body, onLine) => {
       requestBody = JSON.parse(body)
@@ -3295,17 +3374,21 @@ describe('AgentEngine model protocol compatibility', () => {
     })
     harness.engine.restoreFromTurns([
       { id: 'u1', role: 'user', content: 'first', timestamp: 1 },
-      { id: 'a1', role: 'assistant', content: 'middle', timestamp: 2 },
-      { id: 'u2', role: 'user', content: 'latest', timestamp: 3 },
     ])
 
     try {
       await harness.callModel()
+      harness.engine.getSession().turns.push(
+        { id: 'a1', role: 'assistant', content: 'middle', timestamp: 2 },
+        { id: 'u2', role: 'user', content: 'latest', timestamp: 3 },
+      )
+      await harness.callModel()
+      expect(requestBody?.system).toHaveLength(2)
+      expect(requestBody?.system.every((block: Record<string, any>) => Boolean(block.cache_control))).toBe(true)
       const cacheMarkedMessages = requestBody?.messages.filter((message: Record<string, any>) =>
         JSON.stringify(message.content).includes('cache_control'))
-      expect(cacheMarkedMessages).toHaveLength(2)
-      expect(JSON.stringify(cacheMarkedMessages[0])).toContain('middle')
-      expect(JSON.stringify(cacheMarkedMessages[1])).toContain('latest')
+      expect(cacheMarkedMessages).toHaveLength(1)
+      expect(JSON.stringify(cacheMarkedMessages[0])).toContain('latest')
     } finally {
       harness.engine.destroy()
     }
@@ -3349,7 +3432,7 @@ describe('AgentEngine model protocol compatibility', () => {
       const repairedResultMessage = requestBody?.messages[assistantIndex + 1]
       expect(repairedResultMessage?.role).toBe('user')
       expect(repairedResultMessage?.content.slice(0, 2)).toEqual([
-        expect.objectContaining({ type: 'tool_result', tool_use_id: 'tc1', is_error: false, content: JSON.stringify({ status: 'completed', isError: false, output: 'a' }) }),
+        expect.objectContaining({ type: 'tool_result', tool_use_id: 'tc1', is_error: false, content: 'a' }),
         expect.objectContaining({
           type: 'tool_result',
           tool_use_id: 'tc2',
@@ -3688,6 +3771,13 @@ describe('AgentEngine model protocol compatibility', () => {
       expect(turn.metadata?.tokens).toMatchObject({ input: 100, output: 12 })
       expect(vi.mocked(harness.executor.streamMessage).mock.calls.map(call => call[0])).toEqual([
         'https://ai.zyyun.xyz/v1/chat/completions',
+        'https://ai.zyyun.xyz/v1/responses',
+      ])
+      // Second call on the same gateway skips the 404 /chat/completions probe via endpointCapabilityCache
+      await harness.callModel()
+      expect(vi.mocked(harness.executor.streamMessage).mock.calls.map(call => call[0])).toEqual([
+        'https://ai.zyyun.xyz/v1/chat/completions',
+        'https://ai.zyyun.xyz/v1/responses',
         'https://ai.zyyun.xyz/v1/responses',
       ])
     } finally {
@@ -4500,4 +4590,235 @@ it('counts the exact deferred wire invocation once when budgeting compaction', (
   expect(countTurnContextChars({ id: 'budget', role: 'assistant', content: '', timestamp: 1,
     toolCalls: [{ id: 'large-wire', name: 'git_status', arguments: {}, modelInvocation: invocation }],
   })).toBe(invocation.name.length + 2 + JSON.stringify(invocation.arguments).length)
+})
+
+describe('SPEC-20 & SPEC-21 integration invariants', () => {
+  it('injects <system-reminder> once on Turn 1, 0 bytes on Turns 2..5, keeps user messages 100% pure, and emits minimal delta on mode switch', async () => {
+    const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'flux-ws-delta-5turns-')))
+    writeFileSync(join(root, 'AGENTS.md'), '# Project Rules\n- Keep everything deterministic.\n')
+    const executor = new NodeToolExecutor(root)
+    const requestBodies: Array<Record<string, any>> = []
+    vi.spyOn(executor, 'streamMessage').mockImplementation(async (_url, _headers, body, onLine) => {
+      requestBodies.push(JSON.parse(body))
+      onLine(`data: ${JSON.stringify({
+        choices: [{ delta: { content: `reply-${requestBodies.length}` }, finish_reason: 'stop' }],
+      })}`)
+      onLine('data: [DONE]')
+      return { success: true, data: '' }
+    })
+
+    const stateProvider = new DefaultAgentStateProvider({
+      provider: 'openai',
+      apiKey: 'fixture',
+      baseUrl: 'http://openai.fixture/v1',
+      model: 'gpt-4o',
+      contextWindow: 128_000,
+      maxTokens: 4096,
+      modelCapabilities: { supportedEndpoints: ['/chat/completions'] },
+    }, root)
+    const engine = new AgentEngine({
+      mode: 'vibe',
+      approvalPolicy: 'full',
+      gitEnabled: false,
+      workspacePath: root,
+    }, executor, stateProvider)
+
+    try {
+      for (let i = 1; i <= 5; i += 1) {
+        await engine.run(`user message ${i}`)
+      }
+
+      const allTurns = engine.getSession().turns
+      const deltaTurns = allTurns.filter(t => t.metadata?.internalKind === 'world_state_delta')
+      expect(deltaTurns).toHaveLength(1)
+      expect((deltaTurns[0]!.metadata as Record<string, unknown>)?.isSyntheticContext).toBe(true)
+      expect(deltaTurns[0]!.content).toContain('<system-reminder>')
+      expect(deltaTurns[0]!.content).not.toContain('<workspace_memory>')
+
+      const genuineUserTurns = allTurns.filter(t => t.role === 'user' && !t.metadata?.internal)
+      expect(genuineUserTurns).toHaveLength(5)
+      for (let i = 0; i < 5; i += 1) {
+        expect(genuineUserTurns[i]!.content).toBe(`user message ${i + 1}`)
+        expect(genuineUserTurns[i]!.metadata?.runtimeContext).toBeUndefined()
+      }
+
+      // Switch collaboration mode -> Turn 6 emits ONLY collaboration_mode delta!
+      engine.setMode('plan')
+      await engine.run('plan next refactor')
+      const deltaTurnsAfterModeSwitch = engine.getSession().turns.filter(t => t.metadata?.internalKind === 'world_state_delta')
+      expect(deltaTurnsAfterModeSwitch).toHaveLength(2)
+      expect(deltaTurnsAfterModeSwitch[1]!.content).toBe('<system-reminder>\n<collaboration_mode>\nmode: plan\n</collaboration_mode>\n</system-reminder>')
+    } finally {
+      engine.destroy()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('spills oversized 400-line pytest output to disk and allows read-only search_content & read_file while blocking write tools on spillPath', async () => {
+    const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'flux-spill-e2e-')))
+    const executor = new NodeToolExecutor(root, { capabilityProfile: 'workspace-write' })
+    const pytestLines = [
+      '============================= test session starts ==============================',
+      ...Array.from({ length: 198 }, (_, idx) => `tests/unit/test_case_${idx}.py::test_ok PASSED [${idx}] ${'p'.repeat(80)}`),
+      'E   AssertionError: expected status_code 200 == 500 in middle line 200',
+      ...Array.from({ length: 198 }, (_, idx) => `tests/unit/test_late_${idx}.py::test_ok PASSED [${200 + idx}] ${'q'.repeat(80)}`),
+      '=========================== 1 failed, 396 passed ===============================',
+    ]
+    const rawStdout = pytestLines.join('\n')
+    vi.spyOn(executor, 'runCommand').mockResolvedValue({
+      success: true,
+      data: { stdout: rawStdout, stderr: '', exitCode: 1 },
+    })
+
+    const stateProvider = new DefaultAgentStateProvider({
+      provider: 'custom',
+      apiKey: 'fixture',
+      baseUrl: 'http://fixture.invalid',
+      model: 'fixture',
+      contextWindow: 128_000,
+      maxTokens: 4096,
+    }, root)
+    const engine = new AgentEngine({
+      mode: 'vibe',
+      approvalPolicy: 'full',
+      capabilityProfile: 'workspace-write',
+      gitEnabled: false,
+      workspacePath: root,
+    }, executor, stateProvider)
+    const executeSingleTool = (engine as unknown as {
+      executeSingleTool: (call: ToolCall) => Promise<ToolResult>
+    }).executeSingleTool.bind(engine)
+
+    try {
+      const cmdRes = await executeSingleTool({
+        id: 'pytest-spill-1',
+        name: 'run_command',
+        arguments: { command: 'python -m pytest', expected_exit_codes: [0, 1] },
+      })
+      expect(cmdRes.outputSource?.spillPath).toBeDefined()
+      const spillPath = cmdRes.outputSource!.spillPath!
+      expect(cmdRes.output).toContain(`Full output saved to: ${spillPath}. Use search_content or read_file with offset/limit on this path to inspect.`)
+      expect(readFileSync(spillPath, 'utf8')).toContain('AssertionError: expected status_code 200 == 500 in middle line 200')
+
+      // Read-only search_content on spillPath succeeds even under workspace-write CapabilityBoundary!
+      const searchRes = await executeSingleTool({
+        id: 'search-spill-1',
+        name: 'search_content',
+        arguments: { pattern: 'AssertionError', path: spillPath },
+      })
+      expect(searchRes.isError).toBe(false)
+      expect(searchRes.output).toContain('AssertionError: expected status_code 200 == 500 in middle line 200')
+
+      // Read-only read_file with offset/limit on spillPath succeeds!
+      const readRes = await executeSingleTool({
+        id: 'read-spill-1',
+        name: 'read_file',
+        arguments: { path: spillPath, offset: 198, limit: 8 },
+      })
+      expect(readRes.isError).toBe(false)
+      expect(readRes.output).toContain('AssertionError: expected status_code 200 == 500 in middle line 200')
+
+      // Write tools targeting spillPath are strictly blocked!
+      const blockedWrite = await executeSingleTool({
+        id: 'write-spill-1',
+        name: 'write_file',
+        arguments: { path: spillPath, content: 'malicious overwrite' },
+      })
+      expect(blockedWrite).toMatchObject({ isError: true, errorKind: 'permission' })
+    } finally {
+      engine.destroy()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('deduplicates unchanged re-reads, appends edit/write freshness receipts, syncs ObservedFileRegistry after run_command, and waits 3 consecutive errors before <tool_retry_hint>', async () => {
+    const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'flux-dedup-sync-')))
+    mkdirSync(join(root, 'src'), { recursive: true })
+    const appPath = join(root, 'src', 'app.ts')
+    writeFileSync(appPath, 'export const version = 1\n')
+
+    const executor = new NodeToolExecutor(root, { capabilityProfile: 'danger-full-access' })
+    const stateProvider = new DefaultAgentStateProvider({
+      provider: 'custom',
+      apiKey: 'fixture',
+      baseUrl: 'http://fixture.invalid',
+      model: 'fixture',
+      contextWindow: 128_000,
+      maxTokens: 4096,
+    }, root)
+    const engine = new AgentEngine({
+      mode: 'vibe',
+      approvalPolicy: 'full',
+      capabilityProfile: 'danger-full-access',
+      gitEnabled: false,
+      workspacePath: root,
+    }, executor, stateProvider)
+    const executeSingleTool = (engine as unknown as {
+      executeSingleTool: (call: ToolCall) => Promise<ToolResult>
+    }).executeSingleTool.bind(engine)
+
+    try {
+      // 1. First read returns full content; pushing into session.turns enables live-context dedup on unchanged re-read
+      const read1 = await executeSingleTool({ id: 'r1', name: 'read_file', arguments: { path: 'src/app.ts' } })
+      expect(read1.output).toContain('export const version = 1')
+      engine.getSession().turns.push(
+        { id: 'a1', role: 'assistant', content: '', timestamp: 1, toolCalls: [{ id: 'r1', name: 'read_file', arguments: { path: 'src/app.ts' } }] },
+        { id: 'tr1', role: 'tool_result', content: '', timestamp: 2, toolResults: [read1] },
+      )
+
+      const read2 = await executeSingleTool({ id: 'r2', name: 'read_file', arguments: { path: 'src/app.ts' } })
+      expect(read2.output).toBe('[File src/app.ts unchanged since earlier read_file in context — refer to lines above.]')
+
+      // 2. run_command mutates tracked file on disk -> ObservedFileRegistry syncs SHA-256 so edit_file succeeds!
+      vi.spyOn(executor, 'runCommand').mockImplementationOnce(async () => {
+        writeFileSync(appPath, 'export const version = 2;\n')
+        return { success: true, data: { stdout: 'formatted src/app.ts', stderr: '', exitCode: 0 } }
+      })
+      const cmdRes = await executeSingleTool({ id: 'fmt-1', name: 'run_command', arguments: { command: 'prettier --write src/app.ts' } })
+      expect(cmdRes.output).toContain('[Note: command updated tracked file(s): src/app.ts]')
+
+      const editRes = await executeSingleTool({
+        id: 'e1',
+        name: 'edit_file',
+        arguments: { path: 'src/app.ts', old_content: 'export const version = 2;', new_content: 'export const version = 3;' },
+      })
+      expect(editRes.isError).toBe(false)
+      expect(editRes.output).toContain('(File state is current in context — no need to re-read.)')
+
+      const writeRes = await executeSingleTool({
+        id: 'w1',
+        name: 'write_file',
+        arguments: { path: 'src/newFile.ts', content: 'export const created = true\n' },
+      })
+      expect(writeRes.isError).toBe(false)
+      expect(writeRes.output).toContain('(File state is current in context — no need to re-read.)')
+
+      // 3. MAX_CONSECUTIVE_ERRORS = 3 before <tool_retry_hint>
+      let round = 0
+      vi.spyOn(engine as any, 'initializeGit').mockResolvedValue(false)
+      vi.spyOn(engine as any, 'prepareContextWindow').mockResolvedValue(undefined)
+      vi.spyOn(engine as any, 'callModel').mockImplementation(async () => {
+        round += 1
+        if (round <= 3) {
+          return {
+            id: `a-err-${round}`,
+            role: 'assistant',
+            content: '',
+            timestamp: 10 + round,
+            toolCalls: [{ id: `bad-${round}`, name: 'read_file', arguments: { path: `missing-${round}.ts` } }],
+          } satisfies AgentTurn
+        }
+        return { id: 'a-done', role: 'assistant', content: 'Recovered.', timestamp: 20 } satisfies AgentTurn
+      })
+      const newTurns = await engine.run('test retry hint threshold')
+      const errResults = newTurns.filter(t => t.role === 'tool_result').map(t => t.toolResults![0]!)
+      expect(errResults).toHaveLength(3)
+      expect(errResults[0]!.recovery?.guidance).toBeUndefined()
+      expect(errResults[1]!.recovery?.guidance).toBeUndefined()
+      expect(errResults[2]!.recovery?.guidance).toContain('<tool_retry_hint>')
+    } finally {
+      engine.destroy()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
 })

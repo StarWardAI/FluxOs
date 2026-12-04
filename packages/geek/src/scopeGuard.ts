@@ -89,7 +89,7 @@ function extractMappedIpv4(ipv6: string): string | null {
 }
 
 function isBlockedIpAddress(ip: string): string | null {
-  const clean = ip.split('%')[0]!.toLowerCase()
+  const clean = ip.split('%')[0]!.replace(/^\[|\]$/g, '').toLowerCase()
   const kind = isIP(clean)
   if (kind === 4) {
     if (BLOCKED_CLOUD_METADATA_HOSTS.has(clean) || METADATA_BLOCKLIST.check(clean, 'ipv4')) {
@@ -108,14 +108,27 @@ function isBlockedIpAddress(ip: string): string | null {
     }
     return null
   }
-  return null
+  return `Invalid resolved IP address: ${ip}`
 }
+
+export type ScopeDnsResolver = (
+  hostname: string,
+) => Promise<ReadonlyArray<{ address: string; family: number }>>
 
 export interface ScopeCheckResult {
   allowed: boolean
   normalizedHost?: string
   normalizedUrl?: string
+  resolvedIp?: string
+  resolvedFamily?: 4 | 6
   reason?: string
+}
+
+export interface SafeAuditUrlTarget {
+  normalizedUrl: string
+  normalizedHost: string
+  resolvedIp: string
+  resolvedFamily: 4 | 6
 }
 
 /**
@@ -156,23 +169,60 @@ export function validateTargetHost(rawHost: string): ScopeCheckResult {
   return { allowed: true, normalizedHost: canonical }
 }
 
-export async function resolveAndValidateTargetHost(rawHost: string): Promise<ScopeCheckResult> {
+export async function resolveAndValidateTargetHost(
+  rawHost: string,
+  resolver: ScopeDnsResolver = hostname => lookup(hostname, { all: true, verbatim: true }),
+): Promise<ScopeCheckResult> {
   const check = validateTargetHost(rawHost)
   if (!check.allowed || !check.normalizedHost) return check
   const host = check.normalizedHost
-  if (isIP(host)) return check
+  const literalKind = isIP(host)
+  if (literalKind === 4 || literalKind === 6) {
+    return {
+      ...check,
+      resolvedIp: host,
+      resolvedFamily: literalKind,
+    }
+  }
+
+  let addresses: ReadonlyArray<{ address: string; family: number }>
   try {
-    const addresses = await lookup(host, { all: true, verbatim: true })
-    for (const entry of addresses) {
-      const blocked = isBlockedIpAddress(entry.address)
-      if (blocked) {
-        return { allowed: false, reason: `Hostname "${host}" resolves to blocked address (${entry.address})` }
+    addresses = await resolver(host)
+  } catch (error) {
+    throw new Error(
+      `DNS resolution failed for "${host}": ${error instanceof Error ? error.message : String(error)}`,
+    )
+  }
+
+  if (!addresses || addresses.length === 0) {
+    throw new Error(`DNS resolution returned no addresses for "${host}"`)
+  }
+
+  for (const entry of addresses) {
+    const blocked = isBlockedIpAddress(entry.address)
+    if (blocked) {
+      return {
+        allowed: false,
+        reason: `DNS rebinding / SSRF guard blocked "${host}": resolved to disallowed address (${entry.address}) — ${blocked}`,
       }
     }
-  } catch {
-    // Allow normal socket/fetch error reporting when offline or NXDOMAIN in local tests.
+    const ipHostCheck = validateTargetHost(entry.address)
+    if (!ipHostCheck.allowed) {
+      return {
+        allowed: false,
+        reason: `DNS rebinding / SSRF guard blocked "${host}": resolved to disallowed address (${entry.address}) — ${ipHostCheck.reason ?? 'blocked'}`,
+      }
+    }
   }
-  return check
+
+  const chosen = addresses[0]!
+  const cleanAddress = chosen.address.split('%')[0]!.replace(/^\[|\]$/g, '')
+  const resolvedFamily: 4 | 6 = chosen.family === 6 || isIP(cleanAddress) === 6 ? 6 : 4
+  return {
+    ...check,
+    resolvedIp: cleanAddress,
+    resolvedFamily,
+  }
 }
 
 export function validateTargetUrl(rawUrl: string): ScopeCheckResult {
@@ -191,4 +241,24 @@ export function validateTargetUrl(rawUrl: string): ScopeCheckResult {
   const hostCheck = validateTargetHost(parsed.hostname)
   if (!hostCheck.allowed) return hostCheck
   return { allowed: true, normalizedHost: hostCheck.normalizedHost, normalizedUrl: parsed.toString() }
+}
+
+export async function assertSafeAuditUrl(
+  rawUrl: string,
+  resolver?: ScopeDnsResolver,
+): Promise<SafeAuditUrlTarget> {
+  const urlCheck = validateTargetUrl(rawUrl)
+  if (!urlCheck.allowed || !urlCheck.normalizedUrl || !urlCheck.normalizedHost) {
+    throw new Error(urlCheck.reason ?? `Target URL failed scope validation: ${rawUrl}`)
+  }
+  const hostCheck = await resolveAndValidateTargetHost(urlCheck.normalizedHost, resolver)
+  if (!hostCheck.allowed || !hostCheck.normalizedHost || !hostCheck.resolvedIp || !hostCheck.resolvedFamily) {
+    throw new Error(hostCheck.reason ?? `Target host failed scope validation: ${urlCheck.normalizedHost}`)
+  }
+  return {
+    normalizedUrl: urlCheck.normalizedUrl,
+    normalizedHost: hostCheck.normalizedHost,
+    resolvedIp: hostCheck.resolvedIp,
+    resolvedFamily: hostCheck.resolvedFamily,
+  }
 }

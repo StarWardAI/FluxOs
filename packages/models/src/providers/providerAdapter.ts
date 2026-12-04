@@ -1,8 +1,11 @@
-import type { AgentConfig, AgentTool, RawReasoningPayload, TokenUsage, ToolCall, AnthropicThinkingBlock } from '@fluxos/contracts/agentTypes'
+import type { AgentConfig, AgentTool, RawReasoningPayload, TokenUsage, ToolCall, AnthropicThinkingBlock, OpenAIResponsesReasoningItem } from '@fluxos/contracts/agentTypes'
 import type { APIConfig, APIModel } from '@fluxos/contracts/stateTypes'
 import type { RequestOptions, Result } from '@fluxos/contracts/toolExecutor'
 import type { ModelProtocol, ModelProtocolRequestError } from '../modelProtocol'
 import type { resolveNativeReasoningRequest } from '../modelRegistry'
+import type { CompletedStreamToolCall } from '../modelStream'
+
+export type { CompletedStreamToolCall }
 
 export type ModelMessages = Array<Record<string, unknown>>
 export interface ModelRequestInput {
@@ -39,6 +42,7 @@ export interface ModelStreamSnapshot {
   cacheMissTokens?: number | null
   reasoningTokens?: number
   rawReasoningBlocks?: AnthropicThinkingBlock[]
+  rawResponsesReasoningItems?: OpenAIResponsesReasoningItem[]
   sawTerminalEvent: boolean
   interrupted?: boolean
   streamFailure?: string
@@ -49,6 +53,7 @@ export interface ModelStreamCallbacks {
   onTextDelta?(text: string): void
   onReasoningDelta?(text: string): void
   onToolCallDelta?(call: { id: string; name: string; argumentsJson: string }): void
+  onToolCallReady?(toolCall: CompletedStreamToolCall): void
   onUsage?(usage: TokenUsage): void
   onResponseId?(id: string): void
 }
@@ -67,12 +72,15 @@ export interface ModelExchange {
   serializedBody: string
   requestStartedAt: number
   responseReceivedAt: number
+  emittedToolIndices?: ReadonlySet<number>
+  onToolCallReady?: (toolCall: CompletedStreamToolCall) => void
 }
 
 export interface ModelCompletion {
   text: string
   reasoning: string
   toolCalls: ToolCall[]
+  truncatedToolCalls?: Array<{ id: string; name: string }>
   tokens: TokenUsage & { input: number; output: number; cached: number; total: number }
   /** Uncached/provider-billable input is distinct from complete context input. */
   usage: { inputTokens: number; outputTokens: number; cached: number; totalInputTokens: number }
@@ -108,7 +116,7 @@ export interface ModelProviderAdapter {
   prepare(input: ModelRequestInput): PreparedModelRequest
   createStream(request: PreparedModelRequest, callbacks: ModelStreamCallbacks): ModelResponseStream
   reviseRejectedRequest(request: PreparedModelRequest, result: Result<string>): string | undefined
-  complete(exchange: ModelExchange): ModelCompletion
+  complete(exchange: ModelExchange, callbacks?: Pick<ModelStreamCallbacks, 'onToolCallReady'>): ModelCompletion
   prepareSummary(input: ModelSummaryInput): Pick<PreparedModelRequest, 'url' | 'headers' | 'body'>
   readSummary(payload: string): ModelSummaryResponse
 }

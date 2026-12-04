@@ -1,5 +1,14 @@
 import type { APIConfig } from '@fluxos/contracts/stateTypes'
-import { normalizeBaseUrl } from './normalizeBaseUrl'
+import {
+  isDeepSeekFlashFamily,
+  isDeepSeekProFamily,
+  isModernOpenAIResponsesModel,
+  looksLikeClaudeModel,
+  looksLikeDeepSeekModel,
+  looksLikeKimiModel,
+} from './modelFamily'
+import { inferProviderFromBaseUrl, isAnthropicEndpointUrl, normalizeBaseUrl } from './normalizeBaseUrl'
+export { isAnthropicEndpointUrl, looksLikeClaudeModel, looksLikeDeepSeekModel, looksLikeKimiModel }
 
 export type ModelProtocol = 'anthropic_messages' | 'openai_chat' | 'openai_responses'
 
@@ -79,28 +88,66 @@ export function buildModelProtocolUrl(
   protocol: ModelProtocol,
   provider?: APIConfig['provider'] | string,
 ): string {
-  if (protocol === 'anthropic_messages' && provider === 'deepseek') {
-    return `${deepSeekAnthropicBaseUrl(baseUrl)}${protocolPath(protocol)}`
+  const effectiveProvider = !provider || provider === 'custom'
+    ? inferProviderFromBaseUrl(baseUrl, (provider as APIConfig['provider']) || 'custom')
+    : provider
+  if (protocol === 'anthropic_messages') {
+    if (effectiveProvider === 'deepseek') {
+      return `${deepSeekAnthropicBaseUrl(baseUrl)}${protocolPath(protocol)}`
+    }
+    if (isAnthropicEndpointUrl(baseUrl)) {
+      return `${anthropicEndpointBaseUrl(baseUrl)}${protocolPath(protocol)}`
+    }
   }
-  return `${normalizeBaseUrl(baseUrl)}${protocolPath(protocol)}`
+  const suffix = protocolPath(protocol)
+  const normalized = normalizeBaseUrl(baseUrl)
+  const baseWithoutDuplicateEndpoint = normalized.toLowerCase().endsWith(suffix)
+    ? normalized.slice(0, -suffix.length)
+    : normalized
+  return `${baseWithoutDuplicateEndpoint}${suffix}`
+}
+
+function anthropicEndpointBaseUrl(baseUrl: string): string {
+  const stripped = baseUrl
+    .trim()
+    .replace(/\/+$/, '')
+    .replace(/\/messages$/i, '')
+    .replace(/\/v\d+$/i, '')
+  return `${stripped}/v1`
 }
 
 function deepSeekAnthropicBaseUrl(baseUrl: string): string {
-  const normalized = normalizeBaseUrl(baseUrl)
+  const stripped = baseUrl
+    .trim()
+    .replace(/\/+$/, '')
+    .replace(/\/messages$/i, '')
     .replace(/\/v\d+$/i, '')
     .replace(/\/anthropic$/i, '')
-  return `${normalized}/anthropic/v1`
+    .replace(/\/v\d+$/i, '')
+  return `${stripped}/anthropic/v1`
 }
 
 export function planModelProtocols(
   provider: APIConfig['provider'],
   model: string,
   supportedEndpoints?: string[],
+  baseUrl?: string,
 ): ModelProtocol[] {
-  return filterModelProtocols(planUnfilteredModelProtocols(provider, model), supportedEndpoints)
+  return filterModelProtocols(planUnfilteredModelProtocols(provider, model, baseUrl), supportedEndpoints)
 }
 
-function planUnfilteredModelProtocols(provider: APIConfig['provider'], model: string): ModelProtocol[] {
+function planUnfilteredModelProtocols(
+  provider: APIConfig['provider'],
+  model: string,
+  baseUrl?: string,
+): ModelProtocol[] {
+  if (isAnthropicEndpointUrl(baseUrl)) {
+    const effectiveProvider = provider === 'custom' ? inferProviderFromBaseUrl(baseUrl || '', 'custom') : provider
+    if ((effectiveProvider === 'deepseek' || looksLikeDeepSeekModel(model)) && looksLikeDeepSeekProModel(model)) {
+      return ['anthropic_messages', 'openai_chat']
+    }
+    return ['anthropic_messages', 'openai_chat', 'openai_responses']
+  }
   // Custom endpoints are generally OpenAI-compatible gateways even when the
   // model id contains "claude" or "gpt". Provider configuration outranks
   // the model marketing name for third-party protocol selection.
@@ -133,7 +180,13 @@ export function filterModelProtocols(protocols: ModelProtocol[], supportedEndpoi
       allowed.add('openai_chat')
     } else if (normalized.endsWith('/responses') || normalized === 'responses' || normalized === 'openai_responses') {
       allowed.add('openai_responses')
-    } else if (normalized.endsWith('/messages') || normalized === 'messages' || normalized === 'anthropic_messages') {
+    } else if (
+      normalized.endsWith('/messages')
+      || normalized === 'messages'
+      || normalized === 'anthropic_messages'
+      || normalized.endsWith('/anthropic')
+      || normalized === 'anthropic'
+    ) {
       allowed.add('anthropic_messages')
     }
   }
@@ -141,28 +194,16 @@ export function filterModelProtocols(protocols: ModelProtocol[], supportedEndpoi
   return filtered.length > 0 ? filtered : protocols
 }
 
-export function looksLikeClaudeModel(model: string): boolean {
-  return /(?:^|[/_.:-])claude(?:$|[/_.:-])/i.test(model.trim())
-}
-
 export function looksLikeResponsesPreferredModel(model: string): boolean {
-  return /(?:^|[/_.:-])(?:gpt-5(?:$|[/_.:-])|o[1-9](?:$|[/_.:-])|codex(?:$|[/_.:-]))/i.test(model.trim())
-}
-
-export function looksLikeDeepSeekModel(model: string): boolean {
-  return /(?:^|[/_.:-])deepseek(?:$|[/_.:-])/i.test(model.trim())
+  return isModernOpenAIResponsesModel(model)
 }
 
 export function looksLikeDeepSeekProModel(model: string): boolean {
-  return /(?:^|[/_.:-])deepseek(?:[-_.:]?(?:v4[-_.:]?)?(?:pro|reasoner))(?:$|[/_.:-])/i.test(model.trim())
+  return isDeepSeekProFamily(model)
 }
 
 export function looksLikeDeepSeekFlashModel(model: string): boolean {
-  return /(?:^|[/_.:-])deepseek(?:[-_.:]?(?:v4[-_.:]?)?(?:flash|chat))(?:$|[/_.:-])/i.test(model.trim())
-}
-
-export function looksLikeKimiModel(model: string): boolean {
-  return /(?:^|[/_.:-])(?:kimi|moonshot)(?:$|[/_.:-])/i.test(model.trim())
+  return isDeepSeekFlashFamily(model)
 }
 
 export function shouldFallbackProtocol(error: ModelProtocolRequestError): boolean {
@@ -248,6 +289,10 @@ export function toResponsesInput(messages: Array<Record<string, unknown>>, custo
   const customCallIds = new Set<string>()
   for (const message of messages) {
     const role = typeof message.role === 'string' ? message.role : ''
+    if (!role && message.type === 'reasoning') {
+      appendResponsesReasoningItems(input, [message])
+      continue
+    }
     if (role === 'system' || role === 'developer') continue
 
     if (role === 'tool') {
@@ -262,6 +307,7 @@ export function toResponsesInput(messages: Array<Record<string, unknown>>, custo
     }
 
     if (role === 'assistant' && Array.isArray(message.tool_calls)) {
+      appendResponsesReasoningItems(input, message.responses_reasoning_items)
       if (hasResponseContent(message.content)) {
         input.push({ role: 'assistant', content: convertResponseMessageContent(message.content) })
       }
@@ -297,10 +343,36 @@ export function toResponsesInput(messages: Array<Record<string, unknown>>, custo
     }
 
     if (role === 'user' || role === 'assistant') {
+      if (role === 'assistant') appendResponsesReasoningItems(input, message.responses_reasoning_items)
       input.push({ role, content: convertResponseMessageContent(message.content) })
     }
   }
   return input
+}
+
+function appendResponsesReasoningItems(input: Array<Record<string, unknown>>, rawItems: unknown): void {
+  if (!Array.isArray(rawItems)) return
+  for (const item of rawItems) {
+    if (!item || typeof item !== 'object') continue
+    const record = item as Record<string, unknown>
+    if (record.type !== 'reasoning') continue
+    const summary = Array.isArray(record.summary)
+      ? record.summary
+          .filter((part): part is { type: 'summary_text'; text: string } =>
+            Boolean(part && typeof part === 'object' && typeof (part as { text?: unknown }).text === 'string'))
+          .map(part => ({ type: 'summary_text' as const, text: part.text }))
+      : []
+    const encryptedContent = typeof record.encrypted_content === 'string' && record.encrypted_content
+      ? record.encrypted_content
+      : undefined
+    if (summary.length === 0 && !encryptedContent) continue
+    input.push({
+      type: 'reasoning',
+      ...(typeof record.id === 'string' && record.id ? { id: record.id } : {}),
+      summary,
+      ...(encryptedContent ? { encrypted_content: encryptedContent } : {}),
+    })
+  }
 }
 
 function hasResponseContent(content: unknown): boolean {

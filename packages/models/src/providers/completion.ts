@@ -1,10 +1,13 @@
 import { parseTextToolCalls, stripTextToolCallMarkup } from '@fluxos/contracts/toolCallMarkup'
 import { ModelProtocolRequestError } from '../modelProtocol'
-import { hasCompleteToolPayloads, isOutputLimitFinishReason } from '../modelStream'
-import type { ModelCompletion, ModelExchange } from './providerAdapter'
+import { hasCompleteToolPayloads, isOutputLimitFinishReason, normalizeCompletedToolArgumentsJson } from '../modelStream'
+import type { ModelCompletion, ModelExchange, ModelStreamCallbacks } from './providerAdapter'
 
 /** Normalize wire results while preserving each protocol's terminal-event contract. */
-export function completeModelExchange(exchange: ModelExchange): ModelCompletion {
+export function completeModelExchange(
+  exchange: ModelExchange,
+  callbacks?: Pick<ModelStreamCallbacks, 'onToolCallReady'>,
+): ModelCompletion {
   const { request, result, stream, receivedStreamData } = exchange
   const { protocol, url } = request
   const anthropic = protocol === 'anthropic_messages'
@@ -23,7 +26,14 @@ export function completeModelExchange(exchange: ModelExchange): ModelCompletion 
     reasoningTokenCount: stream.reasoningTokens || Math.max(1, Math.ceil(stream.reasoning.length / 4)),
     rawReasoningPayload: anthropic
       ? (stream.rawReasoningBlocks?.length ? { provider: 'anthropic', blocks: stream.rawReasoningBlocks } : undefined)
-      : (stream.reasoning ? { provider: 'openai-compatible', blocks: [], reasoningContent: stream.reasoning } : undefined),
+      : responses && stream.rawResponsesReasoningItems?.length
+        ? {
+            provider: 'openai-responses',
+            blocks: [],
+            responsesReasoningItems: stream.rawResponsesReasoningItems,
+            ...(stream.reasoning ? { reasoningContent: stream.reasoning } : {}),
+          }
+        : (stream.reasoning ? { provider: 'openai-compatible', blocks: [], reasoningContent: stream.reasoning } : undefined),
     rememberRequest: result.success,
   }
   const fail = (message: string, kind: 'http' | 'network' | 'stream' | 'response_shape', report = true): ModelCompletion => {
@@ -38,8 +48,21 @@ export function completeModelExchange(exchange: ModelExchange): ModelCompletion 
       || (anthropic ? 'Anthropic request failed' : responses ? 'Responses request failed' : 'Model request failed')
     return fail(message, result.status ? 'http' : 'network')
   }
+  const hasCompleteInterruptedTools = (calls: Array<{ name: string; argumentsJson: string }>): boolean =>
+    calls.length > 0 && calls.every(call =>
+      Boolean(call.name.trim())
+      && call.argumentsJson.trim().length > 0
+      && normalizeCompletedToolArgumentsJson(call.argumentsJson) !== null,
+    )
   const streamFailure = stream.streamFailure || (anthropic && !stream.sawTerminalEvent ? 'Anthropic stream ended before a terminal event' : '')
-  if (streamFailure) return fail(streamFailure, 'stream', !(responses && isOutputLimitFinishReason(streamFailure)))
+  if (streamFailure) {
+    if (responses && isOutputLimitFinishReason(streamFailure) && stream.toolCalls.length > 0 && !hasCompleteInterruptedTools(stream.toolCalls)) {
+      completion.truncatedToolCalls = stream.toolCalls
+        .filter(call => Boolean(call.name.trim()))
+        .map(call => ({ id: call.id, name: call.name }))
+    }
+    return fail(streamFailure, 'stream', !(responses && isOutputLimitFinishReason(streamFailure)))
+  }
 
   let entries = stream.toolCalls
   if (!anthropic && !stream.sawTerminalEvent) {
@@ -54,7 +77,10 @@ export function completeModelExchange(exchange: ModelExchange): ModelCompletion 
       completion.text = stripTextToolCallMarkup(completion.text, { stripIncomplete: true })
     }
   }
-  if (completion.interrupted && entries.length > 0 && !hasCompleteToolPayloads(entries)) {
+  if (completion.interrupted && entries.length > 0 && !hasCompleteInterruptedTools(entries)) {
+    completion.truncatedToolCalls = entries
+      .filter(call => Boolean(call.name.trim()))
+      .map(call => ({ id: call.id, name: call.name }))
     entries = []
   }
   completion.toolCalls = entries.map(entry => {
@@ -77,8 +103,33 @@ export function completeModelExchange(exchange: ModelExchange): ModelCompletion 
   if (!anthropic) {
     const textTools = parseTextToolCalls(completion.text)
     if (textTools.containsToolMarkup) {
-      completion.text = textTools.cleanedText
-      if (completion.toolCalls.length === 0 && textTools.toolCalls.length > 0) completion.toolCalls.push(...textTools.toolCalls)
+      completion.text = completion.interrupted && textTools.toolCalls.length === 0
+        ? stripTextToolCallMarkup(completion.text, { stripIncomplete: true })
+        : textTools.cleanedText
+      if (completion.toolCalls.length === 0 && textTools.toolCalls.length > 0) {
+        completion.toolCalls.push(...textTools.toolCalls)
+      } else if (completion.interrupted && textTools.toolCalls.length === 0 && !completion.truncatedToolCalls?.length) {
+        completion.truncatedToolCalls = [{ id: 'markup_tool_0', name: 'tool_call' }]
+      }
+    }
+  }
+  const onToolCallReady = callbacks?.onToolCallReady ?? exchange.onToolCallReady
+  if (onToolCallReady && !completion.interrupted && completion.toolCalls.length > 0) {
+    for (let index = 0; index < completion.toolCalls.length; index += 1) {
+      if (exchange.emittedToolIndices?.has(index)) continue
+      const toolCall = completion.toolCalls[index]!
+      if (!toolCall.id.trim() || !toolCall.name.trim()) continue
+      if (Object.prototype.hasOwnProperty.call(toolCall.arguments, '__invalid_arguments_json__')) continue
+      const rawEntry = entries[index]
+      const argumentsJson = rawEntry
+        ? (normalizeCompletedToolArgumentsJson(rawEntry.argumentsJson) ?? JSON.stringify(toolCall.arguments))
+        : JSON.stringify(toolCall.arguments)
+      onToolCallReady({
+        index,
+        id: toolCall.id,
+        name: toolCall.name,
+        argumentsJson,
+      })
     }
   }
   return completion

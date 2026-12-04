@@ -7,7 +7,13 @@ import type {
   ContinuumReference,
 } from '@fluxos/contracts/continuumTypes'
 import type { Memory, MemoryContinuitySummary, MemoryHistoryHit } from '@fluxos/contracts/memoryTypes'
-import type { ContinuumStore } from './continuum'
+import {
+  computeRecencyBoost,
+  prepareLexicalQuery,
+  scoreBm25FDocuments,
+  type Bm25DocumentInput,
+  type ContinuumStore,
+} from './continuum'
 
 const RECALL_RESULT_BUDGET = 30_000
 const RECENT_SUMMARIES = 5
@@ -150,15 +156,31 @@ export async function routeRecall(input: ContinuumRecallInput, deps: ContinuumRe
 
   if (input.depth === 'topic') {
     const query = input.query ?? input.entity ?? ''
+    const prepared = prepareLexicalQuery(query)
     for (const dossier of deps.store.searchEntities(query, 3)) {
       const events = evidence.events(dossier.timeline)
-      const needle = query.trim().normalize('NFKC').toLowerCase()
-      const matched = events.filter(event => !needle || event.text.normalize('NFKC').toLowerCase().includes(needle)).slice(-ENTITY_EVENTS_SHOWN)
-      const shown = matched.length ? matched : events.slice(-ENTITY_EVENTS_SHOWN)
+      let shown = events.slice(-ENTITY_EVENTS_SHOWN)
+      if (prepared.terms.length > 0 && events.length > 0) {
+        const eventScores = scoreBm25FDocuments(
+          events.map(event => ({
+            fields: [{ text: event.text, weight: 1.0 }],
+            multiplier: computeRecencyBoost(Date.parse(`${event.date}T00:00:00Z`) || 0, now),
+          })),
+          prepared,
+        )
+        const matched = events
+          .map((event, index) => ({ event, index, score: eventScores[index] }))
+          .filter(item => item.score > 0)
+          .sort((a, b) => b.score - a.score || b.index - a.index)
+          .slice(0, ENTITY_EVENTS_SHOWN)
+          .sort((a, b) => a.index - b.index)
+          .map(item => item.event)
+        if (matched.length > 0) shown = matched
+      }
       const text = [dossier.summary, '', ...shown.map(event => `[${event.date}] ${event.text}`)].join('\n')
       push({ kind: 'entity', title: `${dossier.name} (${dossier.kind})`, text, refs: shown.flatMap(event => event.refs).slice(0, 8), nextReads: nextReadsFrom(shown.flatMap(event => event.refs)) })
     }
-    for (const match of searchDailySections(deps, evidence, query, 2)) {
+    for (const match of searchDailySections(deps, evidence, query, 2, now)) {
       push({ kind: 'rollup', title: `Daily rollup ${match.rollup.date}`, text: match.text, refs: collectRollupRefs(match.rollup) })
     }
     for (const memory of deps.memories?.(query, 6) ?? []) push({ kind: 'memory', title: `Memory · ${memory.kind}`, text: memory.text, refs: [] })
@@ -179,7 +201,7 @@ export async function routeRecall(input: ContinuumRecallInput, deps: ContinuumRe
     }
   }
   if (query) {
-    for (const match of searchDailySections(deps, evidence, query, input.date ? 2 : 5)) {
+    for (const match of searchDailySections(deps, evidence, query, input.date ? 2 : 5, now)) {
       push({ kind: 'rollup', title: `Daily rollup ${match.rollup.date}`, text: match.text, refs: collectRollupRefs(match.rollup), nextReads: nextReadsFrom(collectRollupRefs(match.rollup)) })
     }
     for (const dossier of deps.store.searchEntities(query, 2)) {
@@ -193,25 +215,109 @@ export async function routeRecall(input: ContinuumRecallInput, deps: ContinuumRe
   return { depth: input.depth, sections, truncated }
 }
 
-function searchDailySections(deps: ContinuumRecallDeps, evidence: ReturnType<typeof applyEvidenceFilter>, query: string, limit: number): Array<{ rollup: ContinuumDailyRollup; text: string }> {
-  const needle = query.trim().normalize('NFKC').toLowerCase()
-  if (!needle) return []
+function searchDailySections(
+  deps: ContinuumRecallDeps,
+  evidence: ReturnType<typeof applyEvidenceFilter>,
+  query: string,
+  limit: number,
+  now: number,
+): Array<{ rollup: ContinuumDailyRollup; text: string }> {
+  const prepared = prepareLexicalQuery(query)
+  if (prepared.terms.length === 0) return []
+
   const dates = deps.store.listDailyDates().slice(-SEARCH_DAILY_LIMIT_DAYS)
+  if (dates.length === 0) return []
+
+  const rawRollups: ContinuumDailyRollup[] = []
+  const entryRefs: Array<{ rollupIdx: number; convId: string }> = []
+  const docs: Bm25DocumentInput[] = []
+
+  for (let i = 0; i < dates.length; i += 1) {
+    const raw = deps.store.readDaily(dates[i])
+    if (!raw || raw.entries.length === 0) continue
+    const rollupIdx = rawRollups.length
+    rawRollups.push(raw)
+    const dayTs = Date.parse(`${raw.date}T00:00:00Z`) || raw.generatedAt || 0
+    const recency = computeRecencyBoost(dayTs, now)
+    for (const entry of raw.entries) {
+      entryRefs.push({ rollupIdx, convId: entry.conversationId })
+      docs.push({
+        fields: [
+          { text: entry.title, weight: 2.5 },
+          { text: entry.summary, weight: 1.5 },
+          { text: entry.keyDetails.map(detail => detail.text).join(' '), weight: 1.0 },
+        ],
+        multiplier: recency,
+      })
+    }
+  }
+
+  if (docs.length === 0) return []
+  const scores = scoreBm25FDocuments(docs, prepared)
+
+  const byRollup = new Map<number, { maxScore: number; totalScore: number; convScores: Map<string, number> }>()
+  for (let i = 0; i < scores.length; i += 1) {
+    const score = scores[i]
+    if (score <= 0) continue
+    const { rollupIdx, convId } = entryRefs[i]
+    let group = byRollup.get(rollupIdx)
+    if (!group) {
+      group = { maxScore: score, totalScore: score, convScores: new Map([[convId, score]]) }
+      byRollup.set(rollupIdx, group)
+    } else {
+      if (score > group.maxScore) group.maxScore = score
+      group.totalScore += score
+      group.convScores.set(convId, Math.max(group.convScores.get(convId) ?? 0, score))
+    }
+  }
+
+  if (byRollup.size === 0) return []
+
+  const rankedRollups = [...byRollup.entries()]
+    .map(([rollupIdx, info]) => ({
+      rollupIdx,
+      rankScore: info.maxScore + 0.25 * (info.totalScore - info.maxScore),
+      convScores: info.convScores,
+    }))
+    .sort((a, b) => b.rankScore - a.rankScore || b.rollupIdx - a.rollupIdx)
+
   const results: Array<{ rollup: ContinuumDailyRollup; text: string; score: number }> = []
-  for (let index = dates.length - 1; index >= 0 && results.length < limit; index -= 1) {
-    const rollup = evidence.rollup(deps.store.readDaily(dates[index]) ?? { date: dates[index], generatedAt: 0, workspaces: [], entries: [], corrections: [] })
-    const matched = rollup.entries
-      .map(entry => ({ entry, hit: `${entry.title} ${entry.summary} ${entry.keyDetails.map(detail => detail.text).join(' ')}`.normalize('NFKC').toLowerCase().includes(needle) }))
-      .filter(item => item.hit)
-    if (!matched.length) continue
-    const lines = [`# ${rollup.date}`]
-    for (const item of matched) {
+  for (const candidate of rankedRollups) {
+    if (results.length >= limit) break
+    const validated = evidence.rollup(rawRollups[candidate.rollupIdx])
+    const matchedEntries = validated.entries.filter(entry => candidate.convScores.has(entry.conversationId))
+    if (matchedEntries.length === 0) continue
+
+    // Re-score validated entries if any details were stripped by evidence validation.
+    const verifiedDocs: Bm25DocumentInput[] = matchedEntries.map(entry => ({
+      fields: [
+        { text: entry.title, weight: 2.5 },
+        { text: entry.summary, weight: 1.5 },
+        { text: entry.keyDetails.map(detail => detail.text).join(' '), weight: 1.0 },
+      ],
+    }))
+    const verifiedScores = scoreBm25FDocuments(verifiedDocs, prepared)
+    const surviving = matchedEntries
+      .map((entry, idx) => ({ entry, score: verifiedScores[idx] }))
+      .filter(item => item.score > 0)
+      .sort((a, b) => b.score - a.score)
+    if (surviving.length === 0) continue
+
+    const lines = [`# ${validated.date}`]
+    for (const item of surviving) {
       lines.push(`## ${item.entry.title}`)
       if (item.entry.summary) lines.push(item.entry.summary)
       for (const detail of item.entry.keyDetails) lines.push(`- ${detail.text}`)
       lines.push('')
     }
-    results.push({ rollup, text: lines.join('\n'), score: matched.length })
+    results.push({
+      rollup: validated,
+      text: lines.join('\n').slice(0, ROLLUP_SECTION_CHARS),
+      score: candidate.rankScore,
+    })
   }
-  return results.sort((a, b) => b.score - a.score).map(({ rollup, text }) => ({ rollup, text: text.slice(0, ROLLUP_SECTION_CHARS) }))
+
+  return results
+    .sort((a, b) => b.score - a.score)
+    .map(({ rollup, text }) => ({ rollup, text }))
 }

@@ -11,6 +11,9 @@ import * as crypto from 'crypto'
 import type {
   Memory,
   MemoryEvidence,
+  MemoryFileAnchor,
+  MemoryFreshness,
+  MemoryScope,
   MemoryWriteRequest,
   MemoryWriteResponse,
   MemoryForgetRequest,
@@ -22,6 +25,261 @@ import { sanitizeMemoryText } from './sanitizer'
 import { withFileLockSync } from '@fluxos/platform/fileIO'
 
 const DYNAMIC_STORE_SOFT_CAP = 500
+export const MAX_MEMORY_ANCHOR_BYTES = 2 * 1024 * 1024
+const MAX_ANCHOR_MEMO_ENTRIES = 2048
+
+interface AnchorDigestCacheEntry {
+  size: number
+  mtimeMs: number
+  sha256: string
+}
+
+const anchorDigestMemo = new Map<string, AnchorDigestCacheEntry>()
+let anchorDiskReadCount = 0
+
+/** Exposes memoized disk-read count for deterministic cache verification in tests. */
+export function getAnchorDigestDiskReadCount(): number {
+  return anchorDiskReadCount
+}
+
+export function resetAnchorDigestMemo(): void {
+  anchorDigestMemo.clear()
+  anchorDiskReadCount = 0
+}
+
+function isContainedInWorkspace(realTarget: string, realWorkspace: string): boolean {
+  const rel = path.relative(realWorkspace, realTarget)
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)
+}
+
+function normalizeRelativeWorkspacePath(rawPath: string): string | null {
+  const trimmed = rawPath.trim().replace(/\\/g, '/')
+  if (!trimmed || trimmed.includes('\0')) return null
+  if (trimmed.startsWith('/') || /^[A-Za-z]:/.test(trimmed)) return null
+  const stripped = trimmed.replace(/^(?:\.\/)+/, '')
+  if (!stripped) return null
+  const parts = stripped.split('/')
+  const normalizedParts: string[] = []
+  for (const part of parts) {
+    if (!part || part === '.') continue
+    if (part === '..') return null
+    normalizedParts.push(part)
+  }
+  return normalizedParts.length > 0 ? normalizedParts.join('/') : null
+}
+
+function resolveContainedFile(
+  realWorkspace: string,
+  normalizedRelPath: string,
+): { status: 'regular_file'; realFilePath: string; stat: fs.Stats }
+  | { status: 'missing' }
+  | { status: 'unsafe'; reason: string } {
+  const segments = normalizedRelPath.split('/')
+  let current = realWorkspace
+  for (let i = 0; i < segments.length; i += 1) {
+    current = path.join(current, segments[i])
+    let lstat: fs.Stats
+    try {
+      lstat = fs.lstatSync(current)
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        return { status: 'missing' }
+      }
+      return { status: 'unsafe', reason: `Cannot inspect anchor path (${code || 'unknown'})` }
+    }
+    if (lstat.isSymbolicLink()) {
+      return { status: 'unsafe', reason: 'Memory anchor path cannot traverse symbolic links' }
+    }
+    if (i < segments.length - 1 && !lstat.isDirectory()) {
+      return { status: 'missing' }
+    }
+    if (i === segments.length - 1) {
+      if (!lstat.isFile()) {
+        return { status: 'unsafe', reason: 'Memory anchor path must point to a regular file' }
+      }
+      let realFilePath: string
+      try {
+        realFilePath = fs.realpathSync(current)
+      } catch {
+        return { status: 'missing' }
+      }
+      if (!isContainedInWorkspace(realFilePath, realWorkspace)) {
+        return { status: 'unsafe', reason: 'Memory anchor path escapes workspace boundary' }
+      }
+      return { status: 'regular_file', realFilePath, stat: lstat }
+    }
+  }
+  return { status: 'missing' }
+}
+
+function readMemoizedSha256(realFilePath: string, stat: fs.Stats): string {
+  const cached = anchorDigestMemo.get(realFilePath)
+  if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
+    return cached.sha256
+  }
+  anchorDiskReadCount += 1
+  const sha256 = crypto.createHash('sha256').update(fs.readFileSync(realFilePath)).digest('hex')
+  if (anchorDigestMemo.size >= MAX_ANCHOR_MEMO_ENTRIES) {
+    const oldestKey = anchorDigestMemo.keys().next().value
+    if (oldestKey !== undefined) anchorDigestMemo.delete(oldestKey)
+  }
+  anchorDigestMemo.set(realFilePath, { size: stat.size, mtimeMs: stat.mtimeMs, sha256 })
+  return sha256
+}
+
+const IMPLICIT_FILE_PATH_PATTERN = /(?:^|[\s`'"([{<])((?:\.\/)?(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]+\.[A-Za-z0-9]{1,12}|[A-Za-z0-9._-]+\.(?:ts|tsx|js|jsx|mjs|cjs|py|rs|go|java|kt|c|cc|cpp|h|hpp|cs|rb|php|swift|json|yaml|yml|toml|sql|sh|zsh|css|scss|html|vue|svelte))(?:(?::|#L)(\d+))?(?=$|[\s`'")\]}>.,;!?])/g
+
+function isInternalMetadataPath(relPath: string): boolean {
+  const lower = relPath.toLowerCase()
+  return lower.startsWith('.fluxagent/') || lower.startsWith('.git/')
+}
+
+export function resolveMemoryAnchorForWrite(
+  workspacePath: string,
+  options: {
+    anchor?: MemoryFileAnchor
+    evidence?: MemoryEvidence[]
+    text: string
+    scope?: MemoryScope
+  },
+): { ok: true; anchor?: MemoryFileAnchor } | { ok: false; error: string } {
+  if (options.anchor !== undefined) {
+    const normalizedRelPath = normalizeRelativeWorkspacePath(options.anchor.path)
+    if (!normalizedRelPath) {
+      return { ok: false, error: 'Memory anchor path must be a safe workspace-relative file path' }
+    }
+    let realWorkspace: string
+    try {
+      realWorkspace = fs.realpathSync(path.resolve(workspacePath))
+    } catch {
+      return { ok: false, error: 'Workspace root does not exist for anchored memory' }
+    }
+    const resolved = resolveContainedFile(realWorkspace, normalizedRelPath)
+    if (resolved.status === 'unsafe') {
+      return { ok: false, error: resolved.reason }
+    }
+    let sourceSha256 = options.anchor.sourceSha256?.trim() || undefined
+    if (!sourceSha256 && resolved.status === 'regular_file' && resolved.stat.size <= MAX_MEMORY_ANCHOR_BYTES) {
+      sourceSha256 = readMemoizedSha256(resolved.realFilePath, resolved.stat)
+    }
+    const symbol = options.anchor.symbol?.trim()
+      ? sanitizeMemoryText(options.anchor.symbol.trim(), { maxLength: 160 })
+      : undefined
+    const line = typeof options.anchor.line === 'number' && Number.isFinite(options.anchor.line) && options.anchor.line >= 1
+      ? Math.floor(options.anchor.line)
+      : undefined
+    return {
+      ok: true,
+      anchor: {
+        path: normalizedRelPath,
+        ...(symbol ? { symbol } : {}),
+        ...(sourceSha256 ? { sourceSha256 } : {}),
+        ...(line !== undefined ? { line } : {}),
+      },
+    }
+  }
+
+  if (options.scope === 'global') {
+    return { ok: true, anchor: undefined }
+  }
+
+  let realWorkspace: string
+  try {
+    realWorkspace = fs.realpathSync(path.resolve(workspacePath))
+  } catch {
+    return { ok: true, anchor: undefined }
+  }
+
+  // 1) Check explicit file evidence references if they point to a single existing workspace file.
+  if (options.evidence && options.evidence.length > 0) {
+    const candidates = new Map<string, { relPath: string; realFilePath: string; stat: fs.Stats; line?: number }>()
+    for (const ev of options.evidence) {
+      if (ev.kind !== 'file' || typeof ev.path !== 'string') continue
+      const normalized = normalizeRelativeWorkspacePath(ev.path)
+      if (!normalized || isInternalMetadataPath(normalized)) continue
+      const resolved = resolveContainedFile(realWorkspace, normalized)
+      if (resolved.status === 'regular_file') {
+        candidates.set(normalized, {
+          relPath: normalized,
+          realFilePath: resolved.realFilePath,
+          stat: resolved.stat,
+          line: ev.lines?.[0],
+        })
+      }
+    }
+    if (candidates.size === 1) {
+      const [only] = candidates.values()
+      const sourceSha256 = only.stat.size <= MAX_MEMORY_ANCHOR_BYTES
+        ? readMemoizedSha256(only.realFilePath, only.stat)
+        : undefined
+      return {
+        ok: true,
+        anchor: {
+          path: only.relPath,
+          ...(sourceSha256 ? { sourceSha256 } : {}),
+          ...(only.line && only.line >= 1 ? { line: Math.floor(only.line) } : {}),
+        },
+      }
+    }
+  }
+
+  // 2) Check memory text for a single workspace-relative existing file mention.
+  const textCandidates = new Map<string, { relPath: string; realFilePath: string; stat: fs.Stats; line?: number }>()
+  for (const match of options.text.matchAll(IMPLICIT_FILE_PATH_PATTERN)) {
+    const normalized = normalizeRelativeWorkspacePath(match[1])
+    if (!normalized || isInternalMetadataPath(normalized)) continue
+    const resolved = resolveContainedFile(realWorkspace, normalized)
+    if (resolved.status === 'regular_file') {
+      const parsedLine = match[2] ? Number(match[2]) : undefined
+      textCandidates.set(normalized, {
+        relPath: normalized,
+        realFilePath: resolved.realFilePath,
+        stat: resolved.stat,
+        line: parsedLine && Number.isFinite(parsedLine) && parsedLine >= 1 ? parsedLine : undefined,
+      })
+    }
+  }
+  if (textCandidates.size === 1) {
+    const [only] = textCandidates.values()
+    const sourceSha256 = only.stat.size <= MAX_MEMORY_ANCHOR_BYTES
+      ? readMemoizedSha256(only.realFilePath, only.stat)
+      : undefined
+    return {
+      ok: true,
+      anchor: {
+        path: only.relPath,
+        ...(sourceSha256 ? { sourceSha256 } : {}),
+        ...(only.line !== undefined ? { line: only.line } : {}),
+      },
+    }
+  }
+
+  return { ok: true, anchor: undefined }
+}
+
+export function verifyMemoryAnchorFreshness(workspacePath: string, anchor: MemoryFileAnchor): MemoryFreshness
+export function verifyMemoryAnchorFreshness(workspacePath: string, anchor?: MemoryFileAnchor): MemoryFreshness | undefined
+export function verifyMemoryAnchorFreshness(workspacePath: string, anchor?: MemoryFileAnchor): MemoryFreshness | undefined {
+  if (!anchor) return undefined
+  const normalizedRelPath = normalizeRelativeWorkspacePath(anchor.path)
+  if (!normalizedRelPath) return 'stale_deleted'
+
+  let realWorkspace: string
+  try {
+    realWorkspace = fs.realpathSync(path.resolve(workspacePath))
+  } catch {
+    return 'stale_deleted'
+  }
+
+  const resolved = resolveContainedFile(realWorkspace, normalizedRelPath)
+  if (resolved.status !== 'regular_file') return 'stale_deleted'
+  if (!anchor.sourceSha256) return 'fresh'
+  if (resolved.stat.size > MAX_MEMORY_ANCHOR_BYTES) return 'stale_modified'
+
+  const currentSha256 = readMemoizedSha256(resolved.realFilePath, resolved.stat)
+  return currentSha256.toLowerCase() === anchor.sourceSha256.toLowerCase() ? 'fresh' : 'stale_modified'
+}
 
 export class MemoryWriter {
   private readonly workspaceIndex = new Map<string, Map<string, Memory>>()
@@ -103,9 +361,10 @@ export class MemoryWriter {
       if (descriptor !== undefined) fs.closeSync(descriptor)
     }
     // A partial append must stay on its own line so later durable writes survive.
-    fs.appendFileSync(factsPath, `${separator}${JSON.stringify(memory)}\n`, 'utf-8')
+    const { freshness: _transientFreshness, ...persistedMemory } = memory
+    fs.appendFileSync(factsPath, `${separator}${JSON.stringify(persistedMemory)}\n`, 'utf-8')
 
-    this.getIndex(workspacePath).set(memory.id, memory)
+    this.getIndex(workspacePath).set(memory.id, persistedMemory)
   }
 
   async remember(request: MemoryWriteRequest): Promise<MemoryWriteResponse> {
@@ -113,10 +372,20 @@ export class MemoryWriter {
   }
 
   private rememberCurrent(request: MemoryWriteRequest): MemoryWriteResponse {
-    const { workspacePath, text, kind, scope, tags, evidence, confidence, conversationId, messageId } = request
+    const { workspacePath, text, kind, scope, tags, evidence, anchor, confidence, conversationId, messageId } = request
     const sanitized = sanitizeMemoryText(text)
     if (!sanitized) {
       return { success: false, error: 'Memory text is empty after sanitization' }
+    }
+
+    const resolvedAnchor = resolveMemoryAnchorForWrite(workspacePath, {
+      anchor,
+      evidence,
+      text: sanitized,
+      scope,
+    })
+    if (!resolvedAnchor.ok) {
+      return { success: false, error: resolvedAnchor.error }
     }
 
     const index = this.getIndex(workspacePath)
@@ -128,6 +397,7 @@ export class MemoryWriter {
         text: sanitized,
         updatedAt: Date.now(),
         tags: Array.from(new Set([...(existing.tags || []), ...(tags || [])])).slice(0, 12),
+        ...(resolvedAnchor.anchor ? { anchor: resolvedAnchor.anchor } : {}),
       }
       this.appendLine(workspacePath, updated)
       return { success: true, id: duplicateId, deduplicated: true }
@@ -140,6 +410,13 @@ export class MemoryWriter {
 
     const memEvidence: MemoryEvidence[] = evidence ? [...evidence] : []
     if (conversationId) memEvidence.push({ kind: 'conversation', conversationId, messageId })
+    if (memEvidence.length === 0 && resolvedAnchor.anchor) {
+      memEvidence.push({
+        kind: 'file',
+        path: resolvedAnchor.anchor.path,
+        ...(resolvedAnchor.anchor.line ? { lines: [resolvedAnchor.anchor.line, resolvedAnchor.anchor.line] as [number, number] } : {}),
+      })
+    }
     if (memEvidence.length === 0) memEvidence.push({ kind: 'tool_result', quote: 'agent:remember tool' })
 
     const now = Date.now()
@@ -150,6 +427,7 @@ export class MemoryWriter {
       text: sanitized,
       source: conversationId ? `conversation:${conversationId}` : 'agent:remember',
       evidence: memEvidence,
+      ...(resolvedAnchor.anchor ? { anchor: resolvedAnchor.anchor } : {}),
       confidence: confidence ?? 'observed',
       createdAt: now,
       updatedAt: now,
@@ -189,7 +467,7 @@ export class MemoryWriter {
   }
 
   private updateCurrent(request: MemoryUpdateRequest): MemoryUpdateResponse {
-    const { workspacePath, id, text, scope, kind, confidence, tags, pinned, reviewState, status } = request
+    const { workspacePath, id, text, scope, kind, confidence, tags, anchor, pinned, reviewState, status } = request
 
     const existing = this.getIndex(workspacePath).get(id)
     if (!existing) return { success: false, error: `Memory not found: ${id}` }
@@ -199,6 +477,15 @@ export class MemoryWriter {
       const sanitized = sanitizeMemoryText(text)
       if (!sanitized) return { success: false, error: 'Updated text is empty after sanitization' }
       updated.text = sanitized
+    }
+    if (anchor !== undefined) {
+      const resolvedAnchor = resolveMemoryAnchorForWrite(workspacePath, {
+        anchor,
+        text: updated.text,
+        scope: scope ?? updated.scope,
+      })
+      if (!resolvedAnchor.ok) return { success: false, error: resolvedAnchor.error }
+      updated.anchor = resolvedAnchor.anchor
     }
     if (scope !== undefined) updated.scope = scope
     if (kind !== undefined) updated.kind = kind

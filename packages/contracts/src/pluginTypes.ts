@@ -1,4 +1,5 @@
 ﻿import type { WorkflowCheckpointSpec } from './workflowSurfaceTypes'
+import type { HookEventName, HookMatcherRule } from './hookTypes'
 
 /**
  * FluxAgent 插件系统类型定义
@@ -316,7 +317,7 @@ export interface SkillExample {
 }
 
 // 钩子
-export interface PluginHooks {
+export type PluginHooks = Partial<Record<HookEventName, string | HookMatcherRule[]>> & {
   preTask?: string;
   postTask?: string;
   preToolUse?: string;

@@ -3,17 +3,25 @@ import { ToolExecutionLedger } from '../toolExecutionLedger'
 import { type AgentRunControl, createAgentRunInterruption, resolveAgentRunInterruption } from './runControl'
 import { createInterruptedToolResult, finalizeToolRecovery, settleToolExecution } from './toolExecutionResult'
 import type { ToolRecovery } from '@fluxos/contracts/toolResultData'
-import { acquireToolWrite, needsOperationReceipt, needsWriteCoordination, type ToolWriteScope } from './toolWriteCoordinator'
+import {
+  acquireToolWriteAsync,
+  needsOperationReceipt,
+  needsWriteCoordination,
+  ToolWriteConflictError,
+  type ToolWriteScope,
+} from './toolWriteCoordinator'
 import { executeToolOperation, type ToolOperationPersistence } from './toolOperationExecution'
 
 export interface ToolCallLifecycleOptions {
   runControl: AgentRunControl
   resolveTool(name: string): AgentTool | undefined
+  beforeValidate?(toolCall: ToolCall, tool: AgentTool, signal?: AbortSignal): Promise<ToolResult | undefined> | ToolResult | undefined
   validate(toolCall: ToolCall, tool: AgentTool): ToolResult | undefined
   authorize(toolCall: ToolCall, signal?: AbortSignal): Promise<ToolResult | null>
   execute(toolCall: ToolCall, tool: AgentTool, signal?: AbortSignal): Promise<ToolResult>
   getPolicySnapshot?(): string
   writeScope?(): ToolWriteScope
+  writeLockTimeoutMs?: number
   operations?: ToolOperationPersistence
 }
 
@@ -47,6 +55,12 @@ export class ToolCallLifecycle {
         }
       }
 
+      if (this.options.beforeValidate) {
+        const preValidationError = await this.options.beforeValidate(toolCall, tool, signal)
+        this.throwIfInterrupted(signal)
+        if (preValidationError) return preValidationError
+      }
+
       const validationError = this.options.validate(toolCall, tool)
       if (validationError) return validationError
       const policyBeforeWait = this.options.getPolicySnapshot?.()
@@ -70,11 +84,31 @@ export class ToolCallLifecycle {
 
       // Each caller must pass admission independently. Only physical reads share work.
       return ledger.execute(toolCall, async () => {
-        const writing = needsWriteCoordination(currentTool)
-        const release = writing ? acquireToolWrite(toolCall, currentTool, this.options.writeScope?.() ?? {}) : undefined
-        if (writing && !release) return {
-          toolCallId: toolCall.id, name: toolCall.name, output: 'Write conflict: another invocation or a background command owns an overlapping resource. This call was not dispatched. Confirm the earlier work has ended with read_terminal or stop it if needed, then inspect current state before retrying.',
-          isError: true, errorKind: 'environment', recovery: { effects: 'none', retry: 'after_environment' },
+        const writing = needsWriteCoordination(currentTool, toolCall)
+        let release: (() => void) | undefined
+        if (writing) {
+          try {
+            release = await acquireToolWriteAsync(
+              toolCall,
+              currentTool,
+              this.options.writeScope?.() ?? {},
+              { signal, timeoutMs: this.options.writeLockTimeoutMs },
+            )
+          } catch (error) {
+            this.throwIfInterrupted(signal)
+            if (error instanceof ToolWriteConflictError) {
+              return {
+                toolCallId: toolCall.id,
+                name: toolCall.name,
+                output: error.message,
+                isError: true,
+                errorKind: error.kind === 'timeout' ? 'timeout' : 'environment',
+                recovery: { effects: 'none', retry: 'after_environment' },
+              }
+            }
+            throw error
+          }
+          await this.waitUntilReady(signal)
         }
         try {
           const dispatch = async () => {

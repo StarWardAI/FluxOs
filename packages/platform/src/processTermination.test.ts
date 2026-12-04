@@ -49,3 +49,67 @@ it.skipIf(process.platform === 'win32')('normalizes ps column padding when the P
   expect(await createProcessTerminator(987654, () => false)()).toMatchObject({ status: 'confirmed' })
   expect(kill).toHaveBeenCalledWith(-987654, 'SIGTERM')
 })
+
+it('spawns zero subprocesses at createProcessTerminator construction time (0ms happy-path tax)', () => {
+  const t0 = performance.now()
+  const terminate = createProcessTerminator(987654, () => false)
+  const elapsedMs = performance.now() - t0
+  expect(typeof terminate).toBe('function')
+  expect(mocks.execute).not.toHaveBeenCalled()
+  expect(elapsedMs).toBeLessThan(5)
+})
+
+it('falls back to individual member signaling (root PID last) when process.kill(-pid) throws EPERM inside Seatbelt', async () => {
+  const psSnapshot = [
+    '4000 1 4000 S Wed Oct 7 00:00:01 2026',
+    '4001 4000 4000 S Wed Oct 7 00:00:01 2026',
+    '4002 4001 4099 S Wed Oct 7 00:00:02 2026',
+  ].join('\n') + '\n'
+  mocks.execute
+    .mockResolvedValueOnce({ stdout: psSnapshot, stderr: '' })
+    .mockResolvedValue({ stdout: '', stderr: '' })
+
+  const signaledOrder: Array<{ pid: number; sig: string | number | undefined }> = []
+  vi.spyOn(process, 'kill').mockImplementation(((targetPid: number, sig?: string | number) => {
+    signaledOrder.push({ pid: targetPid, sig })
+    if (targetPid === -4000) {
+      throw Object.assign(new Error('kill EPERM'), { code: 'EPERM' })
+    }
+    return true
+  }) as typeof process.kill)
+
+  const terminate = createProcessTerminator(4000, 'darwin')
+  expect(mocks.execute).not.toHaveBeenCalled()
+  const receipt = await terminate()
+  expect(receipt).toMatchObject({
+    status: 'confirmed',
+    scope: 'owned_group_and_observed_descendants',
+    escalated: false,
+  })
+  // Group kill -4000 attempted first, then descendants 4002 & 4001, and root leader 4000 LAST!
+  expect(signaledOrder.map(s => s.pid)).toEqual([-4000, 4002, 4001, 4000])
+})
+
+it('always invokes taskkill /PID <pid> /T /F on win32 even when root already exited, and treats not-found cleanly as confirmed', async () => {
+  mocks.execute.mockRejectedValueOnce(
+    Object.assign(new Error('ERROR: The process "987654" not found.'), { code: 128 }),
+  )
+  vi.spyOn(process, 'kill').mockImplementation(() => {
+    throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' })
+  })
+
+  const terminate = createProcessTerminator(987654, () => true, 'win32')
+  expect(mocks.execute).not.toHaveBeenCalled()
+
+  const receipt = await terminate()
+  expect(mocks.execute).toHaveBeenCalledWith(
+    'taskkill.exe',
+    ['/PID', '987654', '/T', '/F'],
+    expect.objectContaining({ timeout: 3000 }),
+  )
+  expect(receipt).toMatchObject({
+    status: 'confirmed',
+    scope: 'windows_taskkill_tree',
+    escalated: false,
+  })
+})

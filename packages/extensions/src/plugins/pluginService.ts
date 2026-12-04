@@ -1,15 +1,24 @@
 import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { tmpdir } from 'node:os'
-import type { McpClient } from '../mcp/client'
-import type { McpLocalToolDefinition } from '../mcp/types'
+import type { HookMatcherRule, HookSecurityWarning } from '@fluxos/contracts/hookTypes'
 import type { PluginManifest, PluginPermission, PluginTool } from '@fluxos/contracts/pluginTypes'
 import { AtomicJsonStore } from '@fluxos/platform/atomicJsonStore'
+import { parseHooksSettingsDocument, type HookEngine } from '../hooks/hookEngine'
+import type { McpClient } from '../mcp/client'
+import type { McpLocalToolDefinition } from '../mcp/types'
 import { BUNDLED_PLUGINS, type BundledPlugin } from './bundledPlugins'
 import { codePluginHostUnavailableReason, PluginHostProcess, unsupportedCodePermissions } from './pluginHost'
 import { assertApprovedPluginPermissions, validatePluginManifest } from './pluginManifestValidation'
+
+export interface EnabledPluginHooksEntry {
+  pluginId: string
+  pluginName: string
+  pluginRoot: string
+  rules: HookMatcherRule[]
+}
 
 export interface PluginRecord {
   id: string
@@ -24,6 +33,7 @@ export interface PluginRecord {
   error?: string
   diagnostics: string[]
   serverName?: string
+  hooks?: HookMatcherRule[]
 }
 
 export interface PluginSnapshot {
@@ -107,12 +117,60 @@ function toolSchema(tool: PluginTool): Record<string, unknown> {
   }
 }
 
+function extractRawManifestHooks(manifest: PluginManifest): unknown {
+  if (manifest.contributes?.hooks !== undefined) {
+    return manifest.contributes.hooks
+  }
+  return (manifest as unknown as { hooks?: unknown }).hooks
+}
+
+export function parsePluginManifestHooks(
+  manifest: PluginManifest,
+  pluginPath: string,
+  warnings: HookSecurityWarning[] = [],
+): HookMatcherRule[] {
+  const rawHooks = extractRawManifestHooks(manifest)
+  if (rawHooks === undefined || rawHooks === null) return []
+  const resolvedRoot = resolve(pluginPath)
+
+  if (typeof rawHooks === 'string') {
+    const rel = safeRelativePath(rawHooks.trim(), 'Plugin hooks file')
+    const hooksFilePath = resolve(resolvedRoot, rel)
+    if (!existsSync(hooksFilePath)) return []
+    const parsedFile = JSON.parse(readFileSync(hooksFilePath, 'utf8')) as unknown
+    return parseHooksSettingsDocument(
+      parsedFile,
+      'plugin',
+      hooksFilePath,
+      warnings,
+      {
+        allowTopLevelEventMap: true,
+        pluginId: manifest.id,
+        pluginRoot: resolvedRoot,
+      },
+    )
+  }
+
+  return parseHooksSettingsDocument(
+    rawHooks,
+    'plugin',
+    join(resolvedRoot, 'plugin.json'),
+    warnings,
+    {
+      allowTopLevelEventMap: true,
+      pluginId: manifest.id,
+      pluginRoot: resolvedRoot,
+    },
+  )
+}
+
 export class PluginService {
   private readonly store: AtomicJsonStore<PluginStoreFile>
   private data: PluginStoreFile
   private warnings: string[]
   private readonly hosts = new Map<string, Map<McpClient, PluginHostProcess>>()
   private readonly mcpClients = new Map<McpClient, { conversationId: string }>()
+  private readonly hookEngines = new Set<HookEngine>()
   private bundledInitialization: Promise<void> | null = null
 
   constructor(
@@ -140,6 +198,48 @@ export class PluginService {
     await this.bundledInitialization
     for (const record of this.data.plugins.filter(plugin => plugin.enabled)) {
       try { await this.activate(record.id) } catch (error) { this.setError(record.id, error) }
+    }
+    this.syncAttachedHookEngines()
+  }
+
+  attachHookEngine(hookEngine: HookEngine): () => void {
+    this.hookEngines.add(hookEngine)
+    this.syncHooksToEngine(hookEngine)
+    return () => {
+      this.hookEngines.delete(hookEngine)
+      hookEngine.clearPluginHooks()
+    }
+  }
+
+  syncHooksToEngine(hookEngine: HookEngine): HookMatcherRule[] {
+    hookEngine.clearPluginHooks()
+    const registered: HookMatcherRule[] = []
+    for (const entry of this.listEnabledPluginHooks()) {
+      const rules = hookEngine.registerPluginHooks(entry.pluginId, entry.pluginRoot, entry.rules)
+      registered.push(...rules)
+    }
+    return registered
+  }
+
+  listEnabledPluginHooks(): EnabledPluginHooksEntry[] {
+    const entries: EnabledPluginHooksEntry[] = []
+    for (const plugin of this.list().plugins) {
+      if (!plugin.enabled || plugin.state !== 'enabled') continue
+      if (plugin.hooks && plugin.hooks.length > 0) {
+        entries.push({
+          pluginId: plugin.id,
+          pluginName: plugin.manifest.name,
+          pluginRoot: resolve(plugin.path),
+          rules: plugin.hooks.map(rule => ({ ...rule, handlers: [...rule.handlers] })),
+        })
+      }
+    }
+    return entries
+  }
+
+  private syncAttachedHookEngines(): void {
+    for (const hookEngine of this.hookEngines) {
+      this.syncHooksToEngine(hookEngine)
     }
   }
 
@@ -177,6 +277,11 @@ export class PluginService {
       if (!skill.promptPath) continue
       const promptPath = resolve(path, safeRelativePath(skill.promptPath, `Skill ${skill.id} promptPath`))
       if (!(await stat(promptPath)).isFile()) throw new Error(`Skill prompt is missing: ${skill.promptPath}`)
+    }
+    const rawHooks = extractRawManifestHooks(manifest)
+    if (typeof rawHooks === 'string') {
+      const hooksFilePath = resolve(path, safeRelativePath(rawHooks.trim(), 'Plugin hooks file'))
+      if (!(await stat(hooksFilePath)).isFile()) throw new Error(`Plugin hooks file is missing: ${rawHooks}`)
     }
     return { manifest, path }
   }
@@ -245,7 +350,7 @@ export class PluginService {
       record.error = undefined
       record.updatedAt = Date.now()
       this.persist()
-      try { await this.activate(id) } catch (error) { this.setError(id, error); throw error }
+      try { await this.activate(id) } catch (error) { this.setError(id, error); this.syncAttachedHookEngines(); throw error }
     } else {
       await this.deactivate(id)
       record.enabled = false
@@ -253,6 +358,7 @@ export class PluginService {
       record.updatedAt = Date.now()
       this.persist()
     }
+    this.syncAttachedHookEngines()
     return this.list()
   }
 
@@ -267,6 +373,7 @@ export class PluginService {
     await rm(managedPath, { recursive: true, force: true })
     this.data.plugins = this.data.plugins.filter(plugin => plugin.id !== id)
     this.persist()
+    this.syncAttachedHookEngines()
     return this.list()
   }
 
@@ -276,7 +383,11 @@ export class PluginService {
       try {
         const manifest = validatePluginManifest(JSON.parse(readFileSync(join(stored.path, 'plugin.json'), 'utf8')) as unknown)
         const unsupported = manifest.main ? unsupportedCodePermissions(manifest.permissions) : []
-        const unavailableReason = manifest.main ? codePluginHostUnavailableReason() : undefined
+        const allowFallback = process.platform !== 'darwin'
+        const unavailableReason = manifest.main
+          ? codePluginHostUnavailableReason({ allowNodePermissionFallback: allowFallback })
+          : undefined
+        const parsedHooks = parsePluginManifestHooks(manifest, stored.path)
         const error = stored.error
           || (unsupported.length ? `Unsupported code permissions: ${unsupported.join(', ')}` : undefined)
           || unavailableReason
@@ -290,11 +401,15 @@ export class PluginService {
             manifest.main
               ? unavailableReason
                 ? `Code host unavailable: ${unavailableReason}`
-                : 'Code host: macOS sandbox with Node permission enforcement'
+                : process.platform === 'darwin'
+                  ? 'Code host: macOS sandbox with Node permission enforcement'
+                  : 'Code host: Node permission enforcement fallback'
               : 'Declarative plugin; no code execution',
             ...(manifest.permissions?.length ? [`Declared permissions: ${manifest.permissions.join(', ')}`] : ['No additional permissions']),
+            ...(parsedHooks.length ? [`Lifecycle hooks: ${parsedHooks.length} rule(s)`] : []),
           ],
           serverName: manifest.contributes?.tools?.length ? serverNameFor(stored.id) : undefined,
+          ...(parsedHooks.length > 0 ? { hooks: parsedHooks } : {}),
         })
       } catch (error) {
         records.push({
@@ -320,6 +435,10 @@ export class PluginService {
 
   async destroy(): Promise<void> {
     for (const record of this.data.plugins.filter(plugin => plugin.enabled)) await this.deactivate(record.id)
+    for (const hookEngine of this.hookEngines) {
+      hookEngine.clearPluginHooks()
+    }
+    this.hookEngines.clear()
     this.mcpClients.clear()
   }
 
@@ -402,6 +521,7 @@ export class PluginService {
             createHash('sha256').update(context.conversationId).digest('hex').slice(0, 16),
           ),
           approvedPermissions: record.approvedPermissions,
+          allowNodePermissionFallback: process.platform !== 'darwin',
           onCrash: message => { void this.handleHostCrash(id, client, host, message) },
         })
         try { await host.start() } catch (error) { await host.stop(); throw error }

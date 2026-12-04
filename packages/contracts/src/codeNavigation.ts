@@ -1,9 +1,19 @@
+export type CodeNavigationOperation =
+  | 'definition'
+  | 'references'
+  | 'hover'
+  | 'documentSymbols'
+  | 'workspaceSymbols'
+  | 'implementations'
+  | 'diagnostics'
+
 export interface CodeNavigationRequest {
-  operation: 'definition' | 'references' | 'diagnostics'
+  operation: CodeNavigationOperation
   path: string
   /** One-based lines and UTF-16 columns. */
   line?: number
   column?: number
+  query?: string
   projectPath?: string
   sourceVersion?: string
   projectVersion?: string
@@ -28,10 +38,22 @@ export interface CodeLocation {
   isWriteAccess?: boolean
 }
 
+export type SupportedNavigationLanguage =
+  | 'typescript'
+  | 'javascript'
+  | 'python'
+  | 'rust'
+  | 'go'
+  | 'java'
+  | 'cpp'
+  | 'csharp'
+  | 'swift'
+  | 'unsupported'
+
 export interface CodeNavigationResult {
   operation: CodeNavigationRequest['operation']
-  status: 'semantic' | 'unsupported'
-  language: 'typescript' | 'javascript' | 'unsupported'
+  status: 'semantic' | 'structural' | 'unsupported' | 'unavailable'
+  language: SupportedNavigationLanguage
   path: string
   locations: CodeLocation[]
   workspaceRoot: string
@@ -49,4 +71,25 @@ export interface CodeNavigationResult {
   issues: string[]
   warning: string
   fallback?: { tool: 'search_content'; path: string; semantic: false }
+}
+
+export interface RepoMapRequest {
+  path?: string
+  focusFiles?: string[]
+  query?: string
+  maxTokens?: number
+  maxChars?: number
+  signal?: AbortSignal
+}
+
+export interface RepoMapResult {
+  scope: string
+  filesScanned: number
+  filesIncluded: number
+  symbolsExtracted: number
+  graphEdges: number
+  tokenEstimate: number
+  maxTokens: number
+  truncated: boolean
+  rendered: string
 }

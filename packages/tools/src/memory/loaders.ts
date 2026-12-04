@@ -1,24 +1,15 @@
 /**
  * Workspace memory loaders.
  *
- * Each loader reads one common rule or memory file shape, parses it into
- * Memory entries, and returns a MemoryGroup. Supported inputs:
- *
- * - <wsRoot>/.fluxagent/memory/rules.md
- * - <wsRoot>/.fluxagent/memory/facts.jsonl
- * - <wsRoot>/.cursorrules
- * - <wsRoot>/.cursor/rules/*.md(c)
- * - <wsRoot>/CLAUDE.md, claude.md
- * - <wsRoot>/.claude/CLAUDE.md
- * - <wsRoot>/AGENTS.md, agents.md
- * - <wsRoot>/.windsurfrules
- * - <wsRoot>/.windsurf/rules/*.md
- * - <wsRoot>/.clinerules
+ * Preserves verbatim Markdown structure (headings, lists, fenced code blocks)
+ * up to 32 KiB for workspace instruction files (`AGENTS.md`, `CLAUDE.md`,
+ * `FLUXAGENT.md`, `.fluxagent/instructions.md`, `.cursorrules`, etc.), while
+ * parsing structured learned facts from `.fluxagent/memory/facts.jsonl`.
  */
 
 import * as fs from 'fs'
 import * as path from 'path'
-import type { Memory, MemoryGroup } from '@fluxos/contracts/memoryTypes'
+import type { Memory, MemoryFileAnchor, MemoryGroup } from '@fluxos/contracts/memoryTypes'
 import { sanitizeMemoryText } from './sanitizer'
 
 interface LoaderContext {
@@ -32,11 +23,42 @@ interface ParseResult {
   tags: string[]
 }
 
-const MEMORIES_PER_GROUP_MAX = 32
-const FILE_BYTES_MAX = 64 * 1024
+export const MARKDOWN_INSTRUCTION_MAX_BYTES = 32 * 1024
+const FILE_READ_CEILING_BYTES = 256 * 1024
 const FACTS_JSONL_BYTES_MAX = 4 * 1024 * 1024
 
-export const FLUXAGENT_RULE_FILES = ['FLUXAGENT.md', 'fluxagent.md', '.fluxagent/FLUXAGENT.md']
+export const FLUXAGENT_RULE_FILES = [
+  'FLUXAGENT.md',
+  'fluxagent.md',
+  '.fluxagent/FLUXAGENT.md',
+  '.fluxagent/instructions.md',
+]
+
+const MARKDOWN_CONTROL_PATTERNS: RegExp[] = [
+  /<\|im_start\|>/gi,
+  /<\|im_end\|>/gi,
+  /<\|begin_of_text\|>/gi,
+  /<\|end_of_text\|>/gi,
+  /<\|eot_id\|>/gi,
+  /<\|start_header_id\|>/gi,
+  /<\|end_header_id\|>/gi,
+  /<\|fim_(prefix|middle|suffix)\|>/gi,
+  /<\/?antml:[^>]+>/gi,
+  /<\/?anthropic[^>]*>/gi,
+  /<\/?human>/gi,
+  /<\/?assistant>/gi,
+  /<\/?thinking>/gi,
+  /\[INST\]/gi,
+  /\[\/INST\]/gi,
+  /<\|tool_call_(start|end)\|>/gi,
+  /<workspace_memory[^>]*>/gi,
+  /<\/workspace_memory>/gi,
+  /<\/?system-reminder[^>]*>/gi,
+  /<\/?tool_retry_hint>/gi,
+  /<\/?evidence_policy>/gi,
+]
+
+const INVISIBLE_CODEPOINTS = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g
 
 function memoryId(absPath: string, index: number): string {
   let hash = 5381
@@ -58,7 +80,7 @@ function isContainedInAllowedRoots(realTarget: string, allowedRoots: readonly st
   })
 }
 
-function readTextFileSafe(absPath: string, ctx: LoaderContext, maxBytes = FILE_BYTES_MAX): string | null {
+function readTextFileSafe(absPath: string, ctx: LoaderContext, maxBytes = FILE_READ_CEILING_BYTES): string | null {
   try {
     const stat = fs.lstatSync(absPath)
     if (stat.isSymbolicLink() || !stat.isFile()) return null
@@ -103,42 +125,52 @@ function stripFrontmatter(content: string): ParseResult {
   return { text: body, tags }
 }
 
-function splitMarkdownIntoBullets(body: string): string[] {
-  const trimmed = body.trim()
-  if (!trimmed) return []
+/**
+ * Sanitize dangerous control/envelope tokens from a Markdown instruction file
+ * while preserving `#` headings, indentation, tables, and fenced code blocks
+ * verbatim up to `maxBytes` (default 32 KiB).
+ */
+export function sanitizeInstructionMarkdown(
+  raw: string,
+  maxBytes = MARKDOWN_INSTRUCTION_MAX_BYTES,
+): { text: string; truncated: boolean } {
+  if (typeof raw !== 'string') return { text: '', truncated: false }
+  let cleaned = raw
+    // eslint-disable-next-line no-control-regex
+    .replace(/\u001B\[[0-9;]*[A-Za-z]/g, '')
+    .replace(INVISIBLE_CODEPOINTS, '')
+    .replace(/\r\n?/g, '\n')
 
-  const lines = trimmed.split(/\r?\n/)
-  const bullets: string[] = []
-  let current: string[] = []
-  const bulletStart = /^\s*(?:[-*+]|\d+[.)])\s+/
-
-  const flush = (): void => {
-    if (current.length === 0) return
-    const joined = current.join(' ').replace(/\s+/g, ' ').trim()
-    if (joined) bullets.push(joined)
-    current = []
+  for (const pattern of MARKDOWN_CONTROL_PATTERNS) {
+    cleaned = cleaned.replace(pattern, '')
   }
 
-  for (const line of lines) {
-    if (bulletStart.test(line)) {
-      flush()
-      current.push(line.replace(bulletStart, ''))
-    } else if (/^\s*#{1,6}\s+/.test(line)) {
-      flush()
-    } else if (/^\s*$/.test(line)) {
-      flush()
-    } else if (current.length > 0) {
-      current.push(line.trim())
-    } else {
-      current.push(line.trim())
-    }
-  }
-  flush()
+  cleaned = cleaned
+    .replace(/\n{4,}/g, '\n\n\n')
+    .trim()
 
-  return bullets.length === 0 ? [trimmed.replace(/\s+/g, ' ').trim()] : bullets
+  if (!cleaned) return { text: '', truncated: false }
+  if (Buffer.byteLength(cleaned, 'utf8') <= maxBytes) {
+    return { text: cleaned, truncated: false }
+  }
+
+  const buf = Buffer.from(cleaned, 'utf8')
+  let end = maxBytes
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) {
+    end -= 1
+  }
+  let sliced = buf.subarray(0, end).toString('utf8')
+  const lastNewline = sliced.lastIndexOf('\n')
+  if (lastNewline >= Math.floor(sliced.length * 0.7)) {
+    sliced = sliced.slice(0, lastNewline)
+  }
+  return {
+    text: sliced.trimEnd(),
+    truncated: true,
+  }
 }
 
-function buildMemoriesFromBody(
+function buildVerbatimMarkdownMemory(
   absPath: string,
   body: string,
   extraTags: string[],
@@ -146,8 +178,14 @@ function buildMemoriesFromBody(
   sourceOverride?: string,
   scope: Memory['scope'] = 'workspace_shared',
 ): Memory[] {
-  const bullets = splitMarkdownIntoBullets(body)
   const relSource = sourceOverride ?? toRelative(ctx.workspacePath, absPath)
+  const { text, truncated } = sanitizeInstructionMarkdown(body, MARKDOWN_INSTRUCTION_MAX_BYTES)
+  if (!text) return []
+
+  if (truncated) {
+    ctx.warnings.push(`Truncated ${relSource} to ${MARKDOWN_INSTRUCTION_MAX_BYTES} bytes`)
+  }
+
   let mtime = Date.now()
   try {
     mtime = fs.statSync(absPath).mtimeMs
@@ -155,35 +193,22 @@ function buildMemoriesFromBody(
     // Use current time when stat fails.
   }
 
-  const out: Memory[] = []
-  for (let i = 0; i < bullets.length && out.length < MEMORIES_PER_GROUP_MAX; i += 1) {
-    const sanitized = sanitizeMemoryText(bullets[i])
-    if (!sanitized) continue
-    out.push({
-      id: memoryId(absPath, i),
-      scope,
-      kind: 'rule',
-      text: sanitized,
-      source: relSource,
-      evidence: [{ kind: 'file', path: relSource }],
-      confidence: 'asserted',
-      createdAt: mtime,
-      updatedAt: mtime,
-      pinned: false,
-      tags: extraTags,
-      reviewState: 'user_edited',
-      status: 'active',
-      readOnly: true,
-    })
-  }
-
-  if (bullets.length > MEMORIES_PER_GROUP_MAX) {
-    ctx.warnings.push(
-      `Capped ${relSource}: ${bullets.length - MEMORIES_PER_GROUP_MAX} additional rules ignored`,
-    )
-  }
-
-  return out
+  return [{
+    id: memoryId(absPath, 0),
+    scope,
+    kind: 'rule',
+    text,
+    source: relSource,
+    evidence: [{ kind: 'file', path: relSource }],
+    confidence: 'asserted',
+    createdAt: mtime,
+    updatedAt: mtime,
+    pinned: false,
+    tags: extraTags,
+    reviewState: 'user_edited',
+    status: 'active',
+    readOnly: true,
+  }]
 }
 
 function loadMarkdownRuleFile(
@@ -199,7 +224,7 @@ function loadMarkdownRuleFile(
   if (raw == null) return null
 
   const { text, tags } = stripFrontmatter(raw)
-  const items = buildMemoriesFromBody(absPath, text, [...extraTags, ...tags], ctx, sourceOverride, scope)
+  const items = buildVerbatimMarkdownMemory(absPath, text, [...extraTags, ...tags], ctx, sourceOverride, scope)
   if (items.length === 0) return null
 
   return {
@@ -251,6 +276,20 @@ function loadRuleDirectory(
   return groups
 }
 
+function parseMemoryAnchor(raw: unknown): MemoryFileAnchor | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const record = raw as Record<string, unknown>
+  if (typeof record.path !== 'string' || !record.path.trim()) return undefined
+  const normalizedPath = record.path.trim().replace(/\\/g, '/').replace(/^(?:\.\/)+/, '')
+  if (!normalizedPath) return undefined
+  return {
+    path: normalizedPath,
+    ...(typeof record.symbol === 'string' && record.symbol.trim() ? { symbol: record.symbol.trim() } : {}),
+    ...(typeof record.sourceSha256 === 'string' && record.sourceSha256.trim() ? { sourceSha256: record.sourceSha256.trim() } : {}),
+    ...(typeof record.line === 'number' && Number.isFinite(record.line) && record.line >= 1 ? { line: Math.floor(record.line) } : {}),
+  }
+}
+
 function loadFluxAgentFactsJsonl(
   absPath: string,
   ctx: LoaderContext,
@@ -287,6 +326,7 @@ function loadFluxAgentFactsJsonl(
     if (!sanitized) continue
 
     const id = parsed.id || memoryId(absPath, i)
+    const anchor = parseMemoryAnchor(parsed.anchor)
     byId.set(id, {
       id,
       scope: scopeOverride ?? (parsed.scope as Memory['scope']) ?? (sourceOverride ? 'workspace_private' : 'workspace_shared'),
@@ -296,6 +336,7 @@ function loadFluxAgentFactsJsonl(
       evidence: Array.isArray(parsed.evidence) && parsed.evidence.length > 0
         ? parsed.evidence
         : [{ kind: 'file', path: relSource }],
+      ...(anchor ? { anchor } : {}),
       confidence: (parsed.confidence as Memory['confidence']) || 'observed',
       createdAt: typeof parsed.createdAt === 'number' ? parsed.createdAt : mtime,
       updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : mtime,
@@ -377,13 +418,21 @@ export function loadAllMemoryGroups(
   if (options.globalMemoryRoot) {
     loadersAttempted.push('profile_global_memory')
     const globalRules = loadMarkdownRuleFile(
-      path.join(options.globalMemoryRoot, 'rules.md'), 'Profile Global Rules', 'profile_global_rules',
-      [], ctx, 'profile-global-memory/rules.md', 'global',
+      path.join(options.globalMemoryRoot, 'rules.md'),
+      'Profile Global Rules',
+      'profile_global_rules',
+      [],
+      ctx,
+      'profile-global-memory/rules.md',
+      'global',
     )
     if (globalRules) groups.push(globalRules)
     const globalFacts = loadFluxAgentFactsJsonl(
-      path.join(options.globalMemoryRoot, 'facts.jsonl'), ctx, options.includeInactive === true,
-      'profile-global-memory/facts.jsonl', 'global',
+      path.join(options.globalMemoryRoot, 'facts.jsonl'),
+      ctx,
+      options.includeInactive === true,
+      'profile-global-memory/facts.jsonl',
+      'global',
     )
     if (globalFacts) groups.push({ ...globalFacts, label: 'Profile Global Facts', loader: 'profile_global_facts' })
   }
@@ -456,7 +505,7 @@ export function loadAllMemoryGroups(
       'Windsurf Rules',
       'windsurf_rules_dir',
       ['.md'],
-      ctx,
+    ctx,
     ),
   )
 

@@ -7,14 +7,14 @@ import { AgentEngine } from './agentEngine'
 import { DefaultAgentStateProvider } from './runtime/stateProvider'
 
 const cases: Array<[ModelProtocol, APIConfig['provider'], string, boolean]> = [
-  ['anthropic_messages', 'anthropic', 'claude-3-7-sonnet', false],
-  ['anthropic_messages', 'custom', 'claude-sonnet-4-6', false],
-  ['openai_chat', 'openai', 'gpt-5.6', false],
+  ['anthropic_messages', 'anthropic', 'claude-sonnet-5-5', false],
+  ['anthropic_messages', 'custom', 'claude-sonnet-5-5', false],
+  ['openai_chat', 'openai', 'gpt-6.2-astra', false],
   ['openai_chat', 'deepseek', 'deepseek-reasoner', false],
   ['openai_chat', 'openrouter', 'fixture-model', false],
-  ['openai_chat', 'kimi', 'kimi-k2.5', false],
-  ['openai_responses', 'openai', 'gpt-5.6', false],
-  ['openai_responses', 'openai', 'gpt-5.6', true],
+  ['openai_chat', 'kimi', 'kimi-k3', false],
+  ['openai_responses', 'openai', 'gpt-6.2-astra', false],
+  ['openai_responses', 'openai', 'gpt-6.2-astra', true],
 ]
 
 describe('provider wire parity frozen before adapter extraction', () => {
