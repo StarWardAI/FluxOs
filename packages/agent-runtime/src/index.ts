@@ -2,15 +2,6 @@ export { AgentEngine } from './agentEngine'
 export type { AgentEventType, AgentEventListener, AgentRunOptions } from './agentEngine'
 export { buildSystemPrompt, invalidateStaticPromptCache, resolveDefaultShell } from './systemPrompt'
 export type { PromptSkill, SystemPromptOptions } from './systemPrompt'
-export {
-  resolveModelHarnessFamily,
-  resolveModelHarnessProfile,
-} from './modelHarnessProfile'
-export type {
-  ModelHarnessFamily,
-  ModelHarnessProfile,
-  ResolveModelHarnessProfileInput,
-} from './modelHarnessProfile'
 export { TaskManager } from './taskManager'
 export type { TaskTreeNode, TaskEvent, TaskToolCall, ActiveTaskContext } from './taskManager'
 export { WorkExecutionTracker } from './workExecutionTracker'
@@ -26,7 +17,6 @@ export type {
   WorkStepStatus,
 } from '@fluxos/contracts/workExecutionTypes'
 export { ContextManager } from './contextManager'
-export type { StructuredSummary } from './contextManager'
 export { createAgentRuntime } from './runtime/agentRuntime'
 export type { AgentRuntime, CreateAgentRuntimeOptions } from './runtime/agentRuntime'
 export {
@@ -99,32 +89,12 @@ export {
   getToolsByCategory,
 } from '@fluxos/tools/toolRegistry'
 export { PermissionPipeline, createDefaultPipeline } from '@fluxos/tools/permissions'
-export { TurnStrategyPlanner } from './turnStrategy'
-export type { TurnIntent, TurnScope, TurnStrategy } from './turnStrategy'
 export { runModelRequest } from '@fluxos/models/modelRequestOrchestrator'
 export type { ModelProtocolFallback, ModelRequestOrchestratorOptions } from '@fluxos/models/modelRequestOrchestrator'
 export { executeToolCallBatches, partitionToolCalls } from './toolCallOrchestrator'
 export type { ToolCallBatch, ToolCallExecutionOptions, ToolCallPartitionOptions } from './toolCallOrchestrator'
 export { planContextCompaction, splitTurnsForCompaction } from './contextCompactionBoundary'
 export type { ContextCompactionPlan, ContextCompactionPlanOptions } from './contextCompactionBoundary'
-export {
-  compileFactLedger,
-  evaluateDeliveryGate,
-  isCodeOrConfigPath,
-  renderFactLedgerSnapshot,
-} from './factLedger'
-export type {
-  DeadEndRecord,
-  DeliveryGateDecision,
-  FactLedgerSnapshot,
-  FileMutationLedgerEntry,
-  PinnedTaskCharter,
-  RunGateLatch,
-  VerificationFreshnessStatus,
-  VerificationLedgerState,
-} from './factLedger'
-export { PeriodicToolLoopDetector, StreamingProseLoopDetector } from './loopDetector'
-export type { PeriodicLoopVerdict, RoundStepSignature } from './loopDetector'
 export { dispatchTaskTool } from './taskToolDispatcher'
 export type { TaskSystemCreationEvent, TaskToolDispatchContext } from './taskToolDispatcher'
 

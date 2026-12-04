@@ -46,7 +46,7 @@ afterEach(async () => {
   }
 })
 
-describe('Hook Engine 2.0 — SPEC-27 §2.2 Full Verification Suite', () => {
+describe('Hook Engine 2.0 verification suite', () => {
   it('executes flux_script hooks in <5ms inside a locked-down node:vm sandbox with zero host globals and pure helpers', async () => {
     const root = makeTempDir()
     const scriptFile = join(root, 'guard.flux.js')

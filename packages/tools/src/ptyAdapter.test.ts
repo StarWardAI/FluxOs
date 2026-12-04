@@ -12,7 +12,7 @@ function makeTempDir(prefix: string): string {
   return realpathSync.native(mkdtempSync(join(tmpdir(), prefix)))
 }
 
-describe('ptyAdapter hardening (SPEC-24 §2.4)', () => {
+describe('ptyAdapter hardening', () => {
   it.skipIf(process.platform === 'win32')('self-heals missing execute bit on darwin spawn-helper binaries including app.asar.unpacked siblings', () => {
     const root = makeTempDir('fluxos-pty-helper-')
     try {

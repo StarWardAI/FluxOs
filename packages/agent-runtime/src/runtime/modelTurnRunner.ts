@@ -32,7 +32,6 @@ import type { ModelSurface } from '@fluxos/models/modelSurface'
 import { getResidentToolsForMode } from '@fluxos/tools/toolRegistry'
 import type { CacheBreakResult, CacheMonitor } from '../cacheMonitor'
 import type { ContextManager } from '../contextManager'
-import { StreamingProseLoopDetector } from '../loopDetector'
 import { observeModelCache } from '../modelRequestCache'
 import { buildActivatedSkillsContext, buildSystemPrompt } from '../systemPrompt'
 import type { AgentContextCoordinator, PreservedContextFile } from './agentContextCoordinator'
@@ -849,8 +848,6 @@ export class ModelTurnRunner {
     this.emitPromptModuleSnapshot(request.prompt.system, request.prompt.tools, request.prompt.messages)
     this.host.emitEvent({ type: 'stream:start' })
     const operationSignal = runControl.getOperationSignal()
-    const proseLoopGuard = new StreamingProseLoopDetector()
-    let streamLoopAborted = false
     const streamAbortController = new AbortController()
     const onParentAbort = () => streamAbortController.abort(operationSignal?.reason)
     if (operationSignal) {
@@ -880,15 +877,6 @@ export class ModelTurnRunner {
             if (!text) return
             const turnId = this.host.consumeOrEnsurePendingAssistantMessageId()
             this.host.emitEvent({ type: 'stream:delta', text, turnId })
-            if (!streamLoopAborted && proseLoopGuard.feed(text)) {
-              streamLoopAborted = true
-              this.host.emitEvent({
-                type: 'notification',
-                level: 'warning',
-                message: 'Detected repetitive streaming loop; interrupting runaway generation while preserving valid output.',
-              })
-              streamAbortController.abort(new Error('Streaming prose repetition loop halted'))
-            }
           },
           onReasoningDelta: text => {
             if (text) thinkingStartedAt ??= Date.now()
@@ -930,15 +918,6 @@ export class ModelTurnRunner {
     }
     if (operationSignal) operationSignal.removeEventListener('abort', onParentAbort)
     const { stream, result } = exchange
-    if (streamLoopAborted) {
-      speculativeScheduler?.discard()
-      this.host.emitEvent({ type: 'stream:end', interrupted: true })
-      const halted = this.finishInterruptedStream(stream.text, stream.reasoning, model, startTime, interruptionMetadata('stop'), thinkingStartedAt)
-      if (halted) {
-        halted.metadata = { ...halted.metadata, interrupted: true, interruption: undefined }
-        return halted
-      }
-    }
     if (!result.success) {
       speculativeScheduler?.discard()
       if (runControl.isPauseSignal(operationSignal)) {
@@ -1006,7 +985,6 @@ export class ModelTurnRunner {
         provider: config.provider,
         serializedBody: exchange.serializedBody,
         headers: request.headers,
-        strategy: 'model_decides',
         requestStartedAt: exchange.requestStartedAt,
         responseReceivedAt: exchange.responseReceivedAt,
       },

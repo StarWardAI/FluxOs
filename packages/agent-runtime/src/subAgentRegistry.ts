@@ -4,7 +4,6 @@ import type { SubAgentDefinition } from '@fluxos/contracts/subAgentTypes'
 import { loadAgentsFromDir, type LoadedAgent } from '@fluxos/extensions/agents/loader'
 import type { SkillRuntime } from '@fluxos/extensions/skills/runtime'
 import type { LoadedSkill } from '@fluxos/extensions/skills/loader'
-import { compareModelVersion, parseModelIdentity } from '@fluxos/models/modelFamily'
 
 export type SubAgentModelTier = 'inherit' | 'fast' | 'balanced' | 'deep'
 
@@ -134,84 +133,13 @@ function pickConfiguredSubAgentModel(
   return undefined
 }
 
-function selectCatalogSiblingForTier(
-  parentModel: string,
-  tier: 'fast' | 'balanced',
-  catalog: readonly SubAgentCatalogModel[],
-): SubAgentCatalogModel | undefined {
-  if (catalog.length === 0) return undefined
-  const parent = parseModelIdentity(parentModel)
-  if (!parent.slug) return undefined
-
-  // Already on a lightweight model -> preserve parent KV-cache prefix.
-  if (tier === 'fast' && parent.tierClass === 'fast') return undefined
-  // Balanced downshift only applies when parent is explicitly a heavy/flagship tier (e.g. opus/pro/ultra/max).
-  if (tier === 'balanced' && parent.tierClass !== 'heavy') return undefined
-
-  const parentVariantSet = new Set(parent.variantTokens)
-  const parentHasReasoner = parent.tokens.includes('reasoner')
-
-  let best: { candidate: SubAgentCatalogModel; score: number } | undefined
-
-  for (const candidate of catalog) {
-    if (candidate.capabilities?.tools === false) continue
-    const cand = parseModelIdentity(candidate.model)
-    if (!cand.slug || cand.isNonAgentUtility) continue
-    if (cand.namespace !== parent.namespace) continue
-    if (cand.family !== parent.family) continue
-    if (candidate.model.toLowerCase() === parentModel.toLowerCase()) continue
-
-    // Strict generation guard: never downgrade a modern generation (e.g. 6.2) to an older generation (e.g. 5.x / 4.x).
-    if (parent.version.length > 0) {
-      if (cand.version.length === 0) continue
-      if (cand.version[0] !== parent.version[0]) continue
-      if (compareModelVersion(cand.version, parent.version) < 0) continue
-    }
-
-    const isReasonerChatPair = tier === 'fast'
-      && parent.family === 'deepseek'
-      && parentHasReasoner
-      && cand.tokens.includes('chat')
-    const matchesTargetTier = tier === 'fast'
-      ? (cand.tierClass === 'fast' || isReasonerChatPair)
-      : cand.tierClass === 'balanced'
-    if (!matchesTargetTier) continue
-
-    let score = 0
-    // Prefer exact variant stem overlap (e.g. `gpt-6.2-astra` -> `gpt-6.2-astra-mini` over `gpt-6.2-mini`).
-    for (const token of cand.variantTokens) {
-      if (parentVariantSet.has(token)) score += 20
-    }
-    if (parent.version.length > 0 && compareModelVersion(cand.version, parent.version) === 0) {
-      score += 12
-    } else if (cand.version.length > 0) {
-      score += cand.version[0]! * 2 + (cand.version[1] ?? 0)
-    }
-    // Prefer standard fast siblings (`mini`/`flash`/`haiku`/`lite`/`air`/`turbo`) slightly ahead of `nano` when both exist.
-    if (tier === 'fast') {
-      score += cand.tokens.includes('nano') ? 4 : 8
-    } else {
-      score += 8
-    }
-
-    if (!best || score > best.score) {
-      best = { candidate, score }
-    }
-  }
-
-  return best?.candidate
-}
-
 /**
- * Zero-hardcoded-ID subagent model resolver (`SPEC-12`).
+ * Subagent model resolver.
  *
  * Resolution order:
  * 1. Explicit `spawn_agent({ model })` or `.fluxagent/agents/<id>.md` frontmatter `model`.
  * 2. User/profile configured `subAgentModels` role or tier pointer (`explorer`, `fast`, `balanced`, `deep`).
- * 3. Live discovered `availablePresets` sibling on the active connection matching the same
- *    namespace, vendor family, and `>=` numeric generation (never downgrading across generations
- *    and never inventing unverified model strings).
- * 4. Default inheritance of `parentModel` (`inheritedParentModel: true`), preserving 100%
+ * 3. Default inheritance of `parentModel` (`inheritedParentModel: true`), preserving
  *    parent KV-cache prefix reuse while adapting role `thinking` effort.
  */
 export function resolveSubAgentModel(input: ResolveSubAgentModelInput): ResolvedSubAgentModel {
@@ -231,15 +159,6 @@ export function resolveSubAgentModel(input: ResolveSubAgentModelInput): Resolved
   const configuredModel = pickConfiguredSubAgentModel(input.subAgentModels, input.definition.id, tier)
   if (configuredModel) {
     return withCatalogMetadata(configuredModel, tier, parentModel, catalog)
-  }
-
-  if (tier === 'inherit' || tier === 'deep' || !parentModel) {
-    return { model: parentModel, tier, inheritedParentModel: true }
-  }
-
-  const sibling = selectCatalogSiblingForTier(parentModel, tier, catalog)
-  if (sibling) {
-    return withCatalogMetadata(sibling.model, tier, parentModel, catalog)
   }
 
   return { model: parentModel, tier, inheritedParentModel: true }
@@ -271,7 +190,7 @@ const registeredAgents = new Map<string, LoadedAgent>([
     label: 'Reviewer',
     description: 'Review code and diffs for concrete bugs, security risks, and regressions with exact line citations.',
     systemPrompt: 'Audit the requested files or changes for concrete bugs, security vulnerabilities, concurrency hazards, and behavioral regressions. Read source context before making any claim. Cite exact file paths and 1-based line numbers for every finding, state severity and reproduction reasoning, and never pad output with unverified speculation or style nitpicks.',
-    allowedTools: ['read_file', 'search_content', 'search_files', 'list_directory', 'code_navigation', 'repo_map'],
+    allowedTools: ['read_file', 'search_content', 'search_files', 'list_directory', 'code_navigation'],
     modelTier: 'balanced',
     thinking: 'high',
   }],
@@ -281,7 +200,7 @@ const registeredAgents = new Map<string, LoadedAgent>([
     label: 'Verifier',
     description: 'Execute targeted build, typecheck, and test commands and report exact exit codes and failure locations.',
     systemPrompt: 'Run targeted build, typecheck, and test commands for the delegated scope without modifying source files. Report exact commands executed, exit codes, pass/fail counts, and precise file:line failure locations.',
-    allowedTools: ['run_command', 'read_terminal', 'read_tool_result', 'discover_tests', 'read_file', 'search_content', 'search_files', 'list_directory', 'code_navigation'],
+    allowedTools: ['run_command', 'read_terminal', 'read_tool_result', 'read_file', 'search_content', 'search_files', 'list_directory', 'code_navigation'],
     modelTier: 'fast',
     thinking: 'disabled',
   }],

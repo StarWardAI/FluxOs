@@ -1,5 +1,5 @@
 import { existsSync, statSync } from 'node:fs'
-import { readFile as fsReadFile, readdir as fsReaddir, realpath, stat as fsStat } from 'node:fs/promises'
+import { readFile as fsReadFile, readdir as fsReaddir, stat as fsStat } from 'node:fs/promises'
 import { join } from 'node:path'
 import type {
   AgentConfig,
@@ -14,7 +14,6 @@ import type { HookEventName } from '@fluxos/contracts/hookTypes'
 import type { RetrievalResult, RetrievedResource } from '@fluxos/contracts/retrievalTypes'
 import type { AgentStateProvider } from '@fluxos/contracts/stateTypes'
 import type { ToolExecutor, SearchContentHit, SearchContentPage, CodeNavigationRequest } from '@fluxos/contracts/toolExecutor'
-import type { ToolResultData } from '@fluxos/contracts/toolResultData'
 import type { TreeNode } from '@fluxos/contracts/types'
 import type { HookEngine } from '@fluxos/extensions/hooks/hookEngine'
 import type { ModelSurface } from '@fluxos/models/modelSurface'
@@ -33,8 +32,6 @@ import {
 } from '@fluxos/tools/retrievalResults'
 import type { ObservedFileRegistry } from './observedFileRegistry'
 import { executePatch, mergePostEditDiagnosticsBlocks } from './patchExecution'
-import { discoverTests } from './testDiscovery'
-import { checkVerificationSources } from './testVerification'
 import { fileMutationOutput, toolFailure, type ToolDispatchOutput } from './toolDispatchResult'
 import { isFluxOsSpillPath, ToolOutputReadError, type ToolOutputStore } from './toolOutputStore'
 import type { WorkspaceCasStoreLike } from './workspaceCasStore'
@@ -54,9 +51,7 @@ const WORKSPACE_FILE_TOOL_NAMES = new Set([
   'delete_file',
   'list_directory',
   'search_files',
-  'discover_tests',
   'code_navigation',
-  'repo_map',
   'search_content',
 ])
 
@@ -444,31 +439,7 @@ export class WorkspaceFileTools {
             const range = `Command log JSONL, UTF-8 bytes ${page.offset}..${page.nextOffset}`
             const continuation = page.eof ? 'end of retained log' : `nextOffset=${page.nextOffset}`
             const omitted = page.omittedBytes ? `; ${page.omittedBytes} earlier bytes have expired` : ''
-            let data: ToolResultData | undefined
-            if (offset === 0) {
-              data = { kind: 'verification_check', logSource: sourceId, status: 'unconfirmed', changedPaths: [], unavailablePaths: [] }
-              const turns = this.host.getFullConversationTurns()
-              for (let index = turns.length - 1; index >= 0; index--) {
-                const origin = turns[index]!.toolResults?.find(tool => tool.data?.kind === 'command' && tool.data.verification?.logSource === sourceId)
-                if (origin?.data?.kind !== 'command' || !origin.data.verification) continue
-                const fileTool = this.host.resolveToolDefinition('read_file')
-                if (
-                  !fileTool
-                  || origin.data.verification.sources?.some(({ path }) =>
-                    this.host.validateToolCall({ id: toolCallId, name: 'read_file', arguments: { path } }, fileTool),
-                  )
-                ) {
-                  break
-                }
-                const root = await realpath(basePath).catch(() => '')
-                data = await checkVerificationSources(executor, root, { ...origin.data.verification, logSource: sourceId }, operationSignal)
-                break
-              }
-            }
-            const verificationNote = data?.kind === 'verification_check'
-              ? `; verification=${data.status}${data.recordedStatus ? ` (recorded=${data.recordedStatus})` : ''}${data.changedPaths.length ? `; changed=${data.changedPaths.join(',')}` : ''}`
-              : ''
-            return { isError: false, ...(data ? { data } : {}), output: `[${range}; ${continuation}${omitted}${verificationNote}]\n${page.content}` }
+            return { isError: false, output: `[${range}; ${continuation}${omitted}]\n${page.content}` }
           }
           const page = this.host.getToolOutputStore().read(sourceId, offset, limit, this.host.outputSourceScope(), authorize)
           return { ...page, isError: false }
@@ -1016,17 +987,6 @@ export class WorkspaceFileTools {
         return { isError: false, retrieval, output: formatRetrievalResult(retrieval) }
       }
 
-      case 'discover_tests': {
-        if (!basePath) return toolFailure('No workspace selected for test discovery', 'environment', 'none')
-        try {
-          const result = await discoverTests(executor, basePath, String(args.path ?? '.'), operationSignal)
-          return { isError: false, output: JSON.stringify(result) }
-        } catch (error) {
-          operationSignal?.throwIfAborted()
-          return toolFailure(error instanceof Error ? error.message : String(error), 'validation', 'none')
-        }
-      }
-
       case 'code_navigation': {
         if (!executor.navigateCode) {
           return toolFailure('Semantic navigation is not available in this executor; use search_content for text evidence', 'environment', 'none')
@@ -1049,28 +1009,6 @@ export class WorkspaceFileTools {
         }
         const retrieval = codeNavigationResult(response.data, path => toWorkspaceRelative(response.data!.workspaceRoot, path))
         return { isError: false, retrieval, output: formatCodeNavigation(retrieval) }
-      }
-
-      case 'repo_map': {
-        if (!basePath) return toolFailure('No workspace selected for repo_map', 'environment', 'none')
-        if (!executor.buildRepoMap) {
-          return toolFailure('repo_map is not available in this executor; use list_directory and search_files', 'environment', 'none')
-        }
-        const focusFiles = Array.isArray(args.focus_files)
-          ? args.focus_files.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
-          : undefined
-        const response = await executor.buildRepoMap({
-          path: typeof args.path === 'string' ? args.path : undefined,
-          focusFiles,
-          query: typeof args.query === 'string' ? args.query : undefined,
-          maxTokens: typeof args.max_tokens === 'number' ? args.max_tokens : undefined,
-          maxChars: typeof args.max_chars === 'number' ? args.max_chars : undefined,
-          signal: operationSignal,
-        })
-        if (!response.success || !response.data) {
-          return toolFailure(response.error ?? 'repo_map returned no result', response.errorKind ?? 'execution', 'none')
-        }
-        return { isError: false, output: response.data.rendered }
       }
 
       case 'search_content': {

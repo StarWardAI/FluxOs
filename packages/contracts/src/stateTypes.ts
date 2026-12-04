@@ -51,7 +51,6 @@ export interface ContextHandoffFacts {
     command: string
     status: 'success' | 'error' | 'unknown'
     result?: string
-    verification?: import('./toolResultData').TestVerification
   }>
   decisions: Array<{ toolCallId: string; question: string; answer: string }>
   errors: Array<{ toolCallId: string; tool: string; summary: string }>

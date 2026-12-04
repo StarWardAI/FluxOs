@@ -18,13 +18,11 @@ import {
 } from './modelFamily'
 
 describe('modelFamily structural and generation parser (zero hardcoded release IDs)', () => {
-  it('parses vendor family, numeric generation tuples, variant tokens, and tier classes across generations', () => {
+  it('parses vendor family, numeric generation tuples, and tokens across generations', () => {
     expect(parseModelIdentity('gpt-6.2-astra')).toMatchObject({
       namespace: '',
       family: 'gpt',
       version: [6, 2],
-      tierClass: 'standard',
-      variantTokens: ['astra'],
       isNonAgentUtility: false,
     })
 
@@ -32,32 +30,26 @@ describe('modelFamily structural and generation parser (zero hardcoded release I
       namespace: 'openai',
       family: 'gpt',
       version: [6, 2],
-      tierClass: 'fast',
-      variantTokens: ['astra'],
     })
 
     expect(parseModelIdentity('claude-opus-5-5-20261022')).toMatchObject({
       family: 'claude',
       version: [5, 5],
-      tierClass: 'heavy',
     })
 
     expect(parseModelIdentity('claude-sonnet-5.5')).toMatchObject({
       family: 'claude',
       version: [5, 5],
-      tierClass: 'balanced',
     })
 
     expect(parseModelIdentity('deepseek-v5-flash')).toMatchObject({
       family: 'deepseek',
       version: [5],
-      tierClass: 'fast',
     })
 
     expect(parseModelIdentity('kimi-k3-turbo')).toMatchObject({
       family: 'kimi',
       version: [3],
-      tierClass: 'fast',
     })
 
     expect(parseModelIdentity('text-embedding-3-large').isNonAgentUtility).toBe(true)

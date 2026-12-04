@@ -53,8 +53,6 @@ const INTERNAL_TOLERATED_PARAMETERS: Record<string, ToolParameter[]> = {
   ],
   run_command: [
     { name: 'expected_exit_codes', type: 'array', description: 'Expected exit codes (default [0]).', required: false, schema: { type: 'array', items: { type: 'integer', minimum: 0, maximum: 255 }, minItems: 1, maxItems: 16 } },
-    { name: 'verification', type: 'string', description: 'Optional structured test reporter.', required: false, enum: ['vitest', 'node-test', 'pytest'] },
-    { name: 'verification_paths', type: 'array', description: 'Optional workspace-relative paths to fingerprint around verification.', required: false, schema: { type: 'array', maxItems: 12, items: { type: 'string', minLength: 1, maxLength: 512 } } },
     { name: 'display_kind', type: 'string', description: 'Optional UI category.', required: false, enum: ['work', 'install', 'build', 'check', 'service', 'export'] },
     { name: 'display_title', type: 'string', description: 'Optional short UI title.', required: false, schema: { type: 'string', minLength: 2, maxLength: 80 } },
     { name: 'display_detail', type: 'string', description: 'Optional UI detail.', required: false, schema: { type: 'string', minLength: 2, maxLength: 160 } },
@@ -87,7 +85,7 @@ const definitions: Omit<EnhancedToolDef, 'access'>[] = [
     description: 'Read a previous tool-output snapshot or retained command log in this conversation by source_id.',
     category: 'read',
     parameters: [
-      { name: 'source_id', type: 'string', description: 'Opaque outputSource.id or verification.logSource returned in this conversation.', required: true, schema: NON_EMPTY_STRING_SCHEMA },
+      { name: 'source_id', type: 'string', description: 'Opaque outputSource.id returned in this conversation.', required: true, schema: NON_EMPTY_STRING_SCHEMA },
       { name: 'offset', type: 'number', description: 'Zero-based offset (default 0). Use nextOffset to continue.', required: false, schema: { type: 'integer', minimum: 0, maximum: Number.MAX_SAFE_INTEGER } },
       { name: 'limit', type: 'number', description: 'Maximum bytes or UTF-16 units (default 12000, range 2..16000).', required: false, schema: { type: 'integer', minimum: 2, maximum: 16000 } },
     ],
@@ -225,17 +223,6 @@ const definitions: Omit<EnhancedToolDef, 'access'>[] = [
     isConcurrencySafe: true,
   },
   {
-    name: 'discover_tests',
-    description: 'Inspect nearby package.json test scripts, local Vitest availability and pytest configuration. Returns candidate cwd, command and verification type.',
-    category: 'read',
-    parameters: [
-      { name: 'path', type: 'string', description: 'Workspace-relative package directory, default ".".', required: false, schema: { type: 'string', minLength: 1, maxLength: 1024 } },
-    ],
-    isReadOnly: true,
-    isDestructive: false,
-    isConcurrencySafe: false,
-  },
-  {
     name: 'code_navigation',
     description: 'Resolve symbol definitions, references, hover signatures/docs, file documentSymbols outlines, workspaceSymbols, implementations, or compiler diagnostics. Positions are one-based lines and UTF-16 columns.',
     category: 'read',
@@ -255,37 +242,6 @@ const definitions: Omit<EnhancedToolDef, 'access'>[] = [
     isReadOnly: true,
     isDestructive: false,
     isConcurrencySafe: true,
-  },
-  {
-    name: 'repo_map',
-    description: 'Build a deterministic PageRank-ranked repository architectural symbol skeleton across 37 polyglot source extensions (TS/JS/Vue/Svelte, Python, Rust, Go, Java, C/C++, C#, Swift, Kotlin, Scala, Ruby, PHP, Dart, Zig, Elixir, Lua, SQL, Proto) within a strict token/char budget.',
-    category: 'read',
-    maxResultSizeChars: 36_000,
-    parameters: [
-      { name: 'path', type: 'string', description: 'Optional workspace-relative directory scope (default ".").', required: false, schema: NON_EMPTY_STRING_SCHEMA },
-      { name: 'focus_files', type: 'array', description: 'Optional workspace-relative file paths to boost.', required: false, schema: { type: 'array', maxItems: 25, items: { type: 'string', minLength: 1, maxLength: 1024 } } },
-      { name: 'query', type: 'string', description: 'Optional architectural topic or identifier keywords.', required: false, schema: NON_EMPTY_STRING_SCHEMA },
-      { name: 'max_tokens', type: 'number', description: 'Token budget for the rendered skeleton (default 2000, range 400 to 8000).', required: false, default: 2000, schema: { type: 'integer', minimum: 400, maximum: 8000 } },
-      { name: 'max_chars', type: 'number', description: 'Optional strict character budget (default 4000, range 200 to 32000).', required: false, schema: { type: 'integer', minimum: 200, maximum: 32000 } },
-    ],
-    isReadOnly: true,
-    isDestructive: false,
-    isConcurrencySafe: true,
-  },
-  {
-    name: 'flux_script',
-    description: 'Execute a sandboxed async TypeScript/JavaScript programmatic tool composition cell inside an isolated worker+vm context via global `flux` (`readFile`, `listDir`, `searchContent`, `searchFiles`, `codeNav`, `callTool`, `storeSet`, `storeGet`, `emit`).',
-    category: 'read',
-    maxResultSizeChars: 36_000,
-    parameters: [
-      { name: 'code', type: 'string', description: 'Async TypeScript/JavaScript statements using global `flux.*` methods.', required: true, schema: NON_EMPTY_STRING_SCHEMA },
-      { name: 'timeout_ms', type: 'number', description: 'Wall-clock execution timeout in milliseconds (default 15000, max 60000).', required: false, default: 15000, schema: { type: 'integer', minimum: 100, maximum: 60000 } },
-      { name: 'description', type: 'string', description: 'Optional concise description.', required: false, schema: { type: 'string', minLength: 1, maxLength: 240 } },
-    ],
-    isReadOnly: true,
-    isDestructive: false,
-    isConcurrencySafe: false,
-    requiredMode: ['vibe', 'plan'],
   },
   {
     name: 'web_search',
@@ -357,22 +313,6 @@ const definitions: Omit<EnhancedToolDef, 'access'>[] = [
     isDestructive: false,
     isConcurrencySafe: false,
     requiredMode: ['vibe', 'plan'],
-  },
-  {
-    name: 'recall',
-    description: 'Layered long-term recall across Continuum memory: continuity summaries, daily rollups, entity dossiers and message history.',
-    category: 'read',
-    maxResultSizeChars: 32_000,
-    parameters: [
-      { name: 'depth', type: 'string', description: 'Recall tier: recent, topic, or deep.', required: true, enum: ['recent', 'topic', 'deep'] },
-      { name: 'query', type: 'string', description: 'Search text. Required for topic and deep.', required: false, schema: NON_EMPTY_STRING_SCHEMA },
-      { name: 'entity', type: 'string', description: 'Entity name or alias for topic recall.', required: false, schema: NON_EMPTY_STRING_SCHEMA },
-      { name: 'date', type: 'string', description: 'Read one day\'s rollup directly (YYYY-MM-DD).', required: false, schema: NON_EMPTY_STRING_SCHEMA },
-      { name: 'limit', type: 'number', description: 'Maximum message sections for deep. Default 10, max 50.', required: false, schema: { type: 'integer', minimum: 1, maximum: 50 } },
-    ],
-    isReadOnly: true,
-    isDestructive: false,
-    isConcurrencySafe: true,
   },
   {
     name: 'search_history',
@@ -1150,19 +1090,6 @@ export function validateToolArgs(toolName: string, rawArgs: Record<string, unkno
   if ((toolName === 'search_files' || toolName === 'search_content') && args.cursor != null && args.offset != null) {
     return { valid: false, error: 'cursor and offset are mutually exclusive; omit offset when continuing' }
   }
-  if (toolName === 'recall') {
-    const depth = args.depth
-    if (typeof depth !== 'string' || !['recent', 'topic', 'deep'].includes(depth)) return { valid: false, error: 'depth must be recent, topic or deep' }
-    if (args.date != null && depth !== 'recent' && depth !== 'deep') return { valid: false, error: 'date is only valid with recent or deep depth' }
-    if (args.entity != null && depth !== 'topic') return { valid: false, error: 'entity is only valid with topic depth' }
-    if (depth === 'topic' && args.query == null && args.entity == null) return { valid: false, error: 'topic recall requires a query or entity' }
-    if (depth === 'deep' && args.query == null && args.date == null) return { valid: false, error: 'deep recall requires a query or a date' }
-    if (args.query != null && typeof args.query !== 'string') return { valid: false, error: 'query must be a string' }
-    if (args.date != null && !/^\d{4}-\d{2}-\d{2}$/.test(String(args.date))) return { valid: false, error: 'date must be YYYY-MM-DD' }
-  }
-  if (toolName === 'flux_script' && !(args.code as string).trim()) {
-    return { valid: false, error: 'code must not be blank' }
-  }
   if (toolName === 'code_navigation') {
     const posOps = ['definition', 'references', 'hover', 'implementations']
     if (posOps.includes(String(args.operation)) && (args.line == null || args.column == null)) return { valid: false, error: 'Position operations require line and column' }
@@ -1174,10 +1101,6 @@ export function validateToolArgs(toolName: string, rawArgs: Record<string, unkno
     if (byteMode && (args.offset != null || args.limit != null)) return { valid: false, error: 'Do not mix byte_offset with line offset/limit' }
     if (!byteMode && (args.byte_limit != null || args.source_version != null)) return { valid: false, error: 'byte_limit/source_version require byte_offset' }
     if (byteMode && Number(args.byte_offset) > 0 && args.source_version == null) return { valid: false, error: 'Nonzero byte_offset requires source_version' }
-  }
-  if (toolName === 'run_command') {
-    if (args.verification_paths != null && args.verification == null) return { valid: false, error: 'verification_paths requires verification' }
-    if (args.verification != null && args.run_in_background === true) return { valid: false, error: 'Structured verification requires foreground execution' }
   }
   return { valid: true }
 }

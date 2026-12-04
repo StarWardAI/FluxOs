@@ -30,7 +30,7 @@ interface MockStreamReply {
   beforeComplete?: (signal?: AbortSignal) => Promise<void>
 }
 
-describe('FluxOs Programmable SDK (SPEC-28)', () => {
+describe('FluxOs Programmable SDK', () => {
   let scratchDir: string
   let workspaceDir: string
   let storageDir: string

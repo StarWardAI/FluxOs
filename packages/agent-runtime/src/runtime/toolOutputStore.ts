@@ -236,7 +236,7 @@ const DEFAULT_STORE_LIMITS: ToolOutputStoreLimits = {
 }
 
 /**
- * Bounded in-memory LRU cache with real atomic `.log` disk spill (`SPEC-20`)
+ * Bounded in-memory LRU cache with real atomic `.log` disk spill
  * under `<os.tmpdir()>/fluxos-spill/session-<hash>/<callId>-<safeTool>.log`
  * (up to 64 MiB per output, `0o700` dir / `0o600` file, async >7-day GC).
  */

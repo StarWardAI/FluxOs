@@ -6,7 +6,6 @@ export interface SentModelCacheRequest {
   provider: string
   serializedBody: string
   headers?: Record<string, string>
-  strategy?: string | null
   requestStartedAt?: number
   responseReceivedAt?: number
 }
@@ -40,7 +39,6 @@ export function modelCacheSnapshot(request: SentModelCacheRequest): PromptStateS
     systemPrompt: typeof system === 'string' ? system : JSON.stringify(system),
     model: typeof body.model === 'string' ? body.model : '',
     provider: request.provider,
-    strategy: request.strategy,
     toolCount: tools.length,
     toolNames: tools.map(tool => {
       const name = tool?.function?.name ?? tool?.name

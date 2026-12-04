@@ -13,7 +13,7 @@ import {
 import { exchangeModelRequest, getModelProviderAdapter } from './modelProvider'
 import type { ModelProtocol } from './modelProtocol'
 
-describe('endpointCapabilityCache (SPEC-17)', () => {
+describe('endpointCapabilityCache', () => {
   afterEach(() => {
     clearEndpointCapabilityCache()
     vi.useRealTimers()
@@ -177,7 +177,7 @@ describe('endpointCapabilityCache (SPEC-17)', () => {
     ).toEqual(['openai_chat', 'anthropic_messages'])
   })
 
-  it('learns accepted downgraded reasoning effort ceiling after 400 retry and proactively clamps subsequent turns (SPEC-23)', async () => {
+  it('learns accepted downgraded reasoning effort ceiling after 400 retry and proactively clamps subsequent turns', async () => {
     const config = {
       provider: 'custom' as const,
       apiKey: 'sk-test',

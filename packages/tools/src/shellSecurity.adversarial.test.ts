@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { PermissionPipeline } from './permissions'
 import { analyzeShellCommandSecurity } from './shellSecurity'
 
-describe('SPEC-25 Red-Team Shell Security & AST Gate Adversarial Suite', () => {
+describe('Red-Team Shell Security & AST Gate Adversarial Suite', () => {
   it('Bypass #1: blocks unquoted brace-expanded destructive, network, git, and protected-path commands', () => {
     const fullPipeline = new PermissionPipeline('full')
 

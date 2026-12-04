@@ -21,7 +21,7 @@ afterEach(async () => {
   for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
 
-describe('SYSTEM_STATIC_BOUNDARY, Zero-Break Subagent Prefix Forking & Cache-Aware Compaction (SPEC-02 & SPEC-04 §2.4)', () => {
+describe('SYSTEM_STATIC_BOUNDARY, Zero-Break Subagent Prefix Forking & Cache-Aware Compaction', () => {
   it('places SYSTEM_STATIC_BOUNDARY between universal static rules and dynamic workspace/profile sections', () => {
     const promptA = buildSystemPrompt('vibe', {
       workspacePath: '/workspace/alpha',
@@ -321,12 +321,12 @@ describe('SYSTEM_STATIC_BOUNDARY, Zero-Break Subagent Prefix Forking & Cache-Awa
     const beforeDefault = bodies[0]!
     const beforeNames = beforeDefault.tools.map(t => t.function!.name)
     expect(beforeNames).not.toContain('git_commit')
-    expect(beforeNames).not.toContain('repo_map')
+    expect(beforeNames).not.toContain('list_memories')
 
     const [searchDefault] = await defaultInternal.executeToolCalls([{
       id: 'ts-default',
       name: 'tool_search',
-      arguments: { query: 'select:git_commit,repo_map' },
+      arguments: { query: 'select:git_commit,list_memories' },
     }])
     expect(searchDefault.isError).toBe(false)
     expect(defaultEngine.getPromotedToolNames()).toEqual([])
@@ -338,12 +338,12 @@ describe('SYSTEM_STATIC_BOUNDARY, Zero-Break Subagent Prefix Forking & Cache-Awa
 
     // Invoke discovered deferred tool through structured call_tool({ name, arguments })
     const [invokedDeferred] = await defaultInternal.executeToolCalls([{
-      id: 'ct-repo-map',
+      id: 'ct-list-memories',
       name: 'call_tool',
-      arguments: { name: 'repo_map', arguments: { path: '.' } },
+      arguments: { name: 'list_memories', arguments: {} },
     }])
     expect(invokedDeferred.isError).toBe(false)
-    expect(invokedDeferred.name).toBe('repo_map')
+    expect(invokedDeferred.name).toBe('list_memories')
 
     // 2. Explicit opt-in (promoteDiscoveredToolsToTopLevel: true): appends discovered tools after resident prefix
     const optInEngine = new AgentEngine(

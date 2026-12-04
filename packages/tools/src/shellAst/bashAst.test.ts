@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { decodeAnsiCString, deobfuscateShellCommand } from './deobfuscate'
 import { parseBashAst } from './bashAst'
 
-describe('bashAst & deobfuscate (SPEC-25 §2.1)', () => {
+describe('bashAst & deobfuscate', () => {
   it('expands static unquoted POSIX/Zsh brace expressions while preserving quoted braces and JSON', () => {
     const rmBrace = parseBashAst('{rm,-rf,/}')
     expect(rmBrace.kind).toBe('ok')

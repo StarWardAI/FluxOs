@@ -56,7 +56,6 @@ import {
 import { planContextCompaction, projectTurnsForModelContext } from '../contextCompactionBoundary'
 import type { ContextManager } from '../contextManager'
 import { autoCompactThreshold, resolveContextPolicyProfile, speculativeCompactThreshold } from '../contextPolicy'
-import { renderFactLedgerSnapshot, type FactLedgerSnapshot } from '../factLedger'
 import type { TaskManager } from '../taskManager'
 import {
   MICRO_COMPACT_HIGH_WATER_RATIO,
@@ -105,7 +104,6 @@ export interface CompactionEngineHost {
   maybeRefreshWorkspaceMemory(signal?: AbortSignal): Promise<void>
   getWorkspaceMemoryText(): string | null
   countTurnChars(turn: AgentTurn): number
-  getFactLedgerSnapshot(): FactLedgerSnapshot
   buildWorkExecutionContext(): string
   resolveToolDefinition(name: string): AgentTool | undefined
   validateToolCall(toolCall: ToolCall, tool: AgentTool): ToolResult | undefined
@@ -628,11 +626,7 @@ export class CompactionEngine {
         }
       : facts
     const deterministic = (): { text: string; source: 'deterministic' } => ({
-      text: buildDeterministicContinuationSummary(effectiveFacts, previousHandoff?.modelSummary, {
-        turns: [...oldTurns, ...recentTurns],
-        previousHandoff,
-        currentRunId: this.host.getCurrentRunId(),
-      }),
+      text: buildDeterministicContinuationSummary(effectiveFacts, previousHandoff?.modelSummary),
       source: 'deterministic',
     })
 
@@ -871,15 +865,10 @@ export class CompactionEngine {
       ? measuredTokens
       : session.turns.reduce((sum, turn) => sum + this.estimateTurnFastTokens(turn), 0)
     const highWaterMicroCompact = estimatedTokens >= highWaterMark
-    const hasCompactedHistory = this.host.getStateProvider().getContextSegments().some(segment => segment.isValid)
-    const factLedgerContext = renderFactLedgerSnapshot(this.host.getFactLedgerSnapshot(), { hasCompactedHistory })
     const prepared = coord.prepareModelSurface({
       modelSurface,
       candidateTurns: session.turns,
       workExecutionContext: this.host.buildWorkExecutionContext(),
-      ...(factLedgerContext || modelSurface.getSnapshotSources().includes('fact_ledger')
-        ? { factLedgerContext }
-        : {}),
       activatedSkills,
       preservedFilesContext,
       currentRunId: this.host.getCurrentRunId() || undefined,

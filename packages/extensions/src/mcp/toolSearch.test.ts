@@ -14,15 +14,13 @@ describe('MCP lexical discovery corpus', () => {
     expect(searchMcpTools(corpus.tools, sample.query, 3)[0]?.name).toBe(sample.expected)
   })
 
-  it.each(corpus.queries.filter(q => !q.expected && q.kind !== 'unsupported_intent_with_lexical_overlap'))('returns no substitute for $query', sample => {
+  it.each(corpus.queries.filter(q => !q.expected))('returns no substitute for $query', sample => {
     expect(searchMcpTools(corpus.tools, sample.query)).toEqual([])
   })
 
-  it('records lexical overlap as an unresolved semantic limitation', () => {
-    // The catalog has create_event, not a cost calculator. Retrieval returns a
-    // candidate; Engine output must instruct the model to verify its semantics.
+  it('does not translate arbitrary natural-language synonyms without shared tokens or substrings', () => {
+    expect(searchMcpTools(corpus.tools, 'agenda')).toEqual([])
     expect(searchMcpTools(corpus.tools, 'calculate calendar cost')[0]?.name).toBe('calendar__create_event')
-    expect(searchMcpTools(corpus.tools, '请查一下我的日程')[0]?.name).toBe('calendar__create_event')
   })
 
   it('is stable under registration reorder and bounds finite or invalid top-k', () => {
@@ -31,7 +29,6 @@ describe('MCP lexical discovery corpus', () => {
     expect(searchMcpTools(reversed, 'search', 3).map(t => t.name)).toEqual(expected)
     expect(searchMcpTools(corpus.tools, 'search', -1)).toHaveLength(1)
     expect(searchMcpTools(corpus.tools, 'search', Number.NaN)).toEqual(searchMcpTools(corpus.tools, 'search', 8))
-    expect(searchMcpTools(corpus.tools, 'please you my me')).toEqual([])
   })
 
   it('filters policy before top-k so denied tools cannot hide an allowed match', () => {

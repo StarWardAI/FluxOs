@@ -247,7 +247,7 @@ describe('PluginService', () => {
     await service.destroy()
   })
 
-  it('installs the bundled local office plugin disabled by default and projects skills only when enabled', async () => {
+  it('starts with no pre-installed bundled plugins when initialized on a clean store', async () => {
     const root = mkdtempSync(join(tmpdir(), 'fluxagent-plugin-'))
     directories.push(root)
     const workspace = join(root, 'workspace')
@@ -255,41 +255,7 @@ describe('PluginService', () => {
     const service = new PluginService(join(root, 'plugins.json'), join(root, 'plugins'), workspace)
     await service.initialize(new McpClient())
 
-    const skillPath = join(workspace, '.fluxagent', 'skills', 'plugin-43eff68c1b-office-workagent', 'SKILL.md')
-    const plugin = service.list().plugins.find(candidate => candidate.id === 'fluxagent.office-workagent')
-    expect(plugin).toMatchObject({ source: 'bundled', enabled: false, state: 'disabled' })
-    expect(plugin?.manifest.contributes?.skills).toHaveLength(7)
-    expect(() => readFileSync(skillPath, 'utf8')).toThrow()
-
-    await service.setEnabled('fluxagent.office-workagent', true)
-    expect(service.list().plugins.find(candidate => candidate.id === 'fluxagent.office-workagent')).toMatchObject({
-      source: 'bundled',
-      enabled: true,
-      state: 'enabled',
-    })
-    expect(readFileSync(skillPath, 'utf8')).toContain('办公任务总控')
-    await expect(service.uninstall('fluxagent.office-workagent')).rejects.toThrow('Bundled plugins cannot be uninstalled')
-  })
-
-  it('adopts an existing office installation without overriding its enabled state', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'fluxagent-plugin-'))
-    directories.push(root)
-    const workspace = join(root, 'workspace')
-    mkdirSync(workspace)
-    const store = join(root, 'plugins.json')
-    const pluginsRoot = join(root, 'plugins')
-    const service = new PluginService(store, pluginsRoot, workspace)
-    await service.initialize(new McpClient())
-    await service.setEnabled('fluxagent.office-workagent', true)
-
-    const restored = new PluginService(store, pluginsRoot, workspace)
-    await restored.initialize(new McpClient())
-
-    expect(restored.list().plugins.find(candidate => candidate.id === 'fluxagent.office-workagent')).toMatchObject({
-      source: 'bundled',
-      enabled: true,
-      state: 'enabled',
-    })
+    expect(service.list().plugins).toEqual([])
   })
 
   it('keeps earlier imported plugins locally without replacing their files or enabled state', async () => {
@@ -297,16 +263,16 @@ describe('PluginService', () => {
     directories.push(root)
     const workspace = join(root, 'workspace')
     mkdirSync(workspace)
-    const path = fixture(root, { id: 'fluxagent.design-atlas', name: 'Customized Atlas', description: 'Local copy', version: '0.9.0', author: { name: 'User' } })
+    const path = fixture(root, { id: 'example.local-plugin', name: 'Customized Plugin', description: 'Local copy', version: '0.9.0', author: { name: 'User' } })
     const store = join(root, 'plugins.json')
     writeFileSync(store, JSON.stringify({ schemaVersion: 1, plugins: [{
-      id: 'fluxagent.design-atlas', path, source: 'marketplace', enabled: false,
+      id: 'example.local-plugin', path, source: 'marketplace', enabled: false,
       approvedPermissions: [], installedAt: 10, updatedAt: 10,
     }] }))
     const service = new PluginService(store, join(root, 'plugins'), workspace)
     await service.initialize(new McpClient())
-    expect(service.list().plugins.find(plugin => plugin.id === 'fluxagent.design-atlas')).toMatchObject({
-      source: 'local', enabled: false, manifest: { name: 'Customized Atlas', version: '0.9.0' },
+    expect(service.list().plugins.find(plugin => plugin.id === 'example.local-plugin')).toMatchObject({
+      source: 'local', enabled: false, manifest: { name: 'Customized Plugin', version: '0.9.0' },
     })
     expect(JSON.parse(readFileSync(join(path, 'plugin.json'), 'utf8')).version).toBe('0.9.0')
   })
@@ -323,21 +289,5 @@ describe('PluginService', () => {
     await service.detachMcpClient(client)
 
     expect((service as unknown as { mcpClients: Set<McpClient> }).mcpClients.has(client)).toBe(false)
-  })
-
-  it('keeps the optional design plugin disabled until explicitly enabled', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'fluxagent-plugin-'))
-    directories.push(root)
-    const workspace = join(root, 'workspace')
-    mkdirSync(workspace)
-    const service = new PluginService(join(root, 'plugins.json'), join(root, 'plugins'), workspace)
-    await service.initialize(new McpClient())
-    expect(service.list().plugins.find(plugin => plugin.id === 'fluxagent.design-atlas')).toMatchObject({ enabled: false, source: 'bundled' })
-    await service.setEnabled('fluxagent.design-atlas', true)
-
-    const updated = service.list()
-    const atlas = updated.plugins.find(plugin => plugin.id === 'fluxagent.design-atlas')
-    expect(atlas).toMatchObject({ enabled: true, state: 'enabled', source: 'bundled', manifest: { version: '1.3.2' } })
-    expect(readFileSync(join(workspace, '.fluxagent', 'skills', 'plugin-d77d31db1f-design-atlas', 'SKILL.md'), 'utf8')).toContain('宿主不会替插件自动弹出入口')
   })
 })

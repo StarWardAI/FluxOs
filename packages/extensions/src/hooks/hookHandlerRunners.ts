@@ -202,7 +202,7 @@ export async function runCommandHook(
       }
       finalizeSandbox = prepared.finalize
     } catch (error) {
-      // SPEC-27 §2.2: On Windows / hosts without an OS kernel sandbox (`SandboxUnavailableError`),
+      // On Windows / hosts without an OS kernel sandbox (`SandboxUnavailableError`),
       // execute trusted user / approved-project / plugin hooks with `buildSanitizedChildEnv`
       // unless `handler.sandboxed === true` or `sandboxConfig.failIfUnavailable === true`!
       const canFallbackToSanitizedHostExec =

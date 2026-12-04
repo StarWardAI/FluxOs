@@ -326,7 +326,7 @@ export function createAgentRuntime(options: CreateAgentRuntimeOptions): AgentRun
     launch => {
       let currentWorktree = launch.worktree
       const childWorkspacePath = currentWorktree?.worktreePath ?? options.workspacePath
-      // Keep surfaceSystemPrompt byte-identical to parent (`SPEC-02` §2.2);
+      // Keep surfaceSystemPrompt byte-identical to parent;
       // ChildAgentController injects `<subagent_directive>` into the child's initial user prompt.
       const child = createAgentRuntime({
         ...options,

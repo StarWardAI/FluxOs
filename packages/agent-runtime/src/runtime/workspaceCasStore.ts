@@ -178,7 +178,7 @@ function collectMissingParentDirs(canonicalWorkspace: string, targetAbsPath: str
 
 /**
  * Content-addressable filesystem time machine (`<casRoot>/blobs/<sha[0..2]>/<sha>` + `checkpoints.jsonl`)
- * matching `WorkspaceCasHistory` wire format 1:1 (`SPEC-03` §2.1).
+ * matching `WorkspaceCasHistory` wire format 1:1.
  */
 export class WorkspaceCasStore implements WorkspaceCasStoreLike {
   readonly casRoot: string

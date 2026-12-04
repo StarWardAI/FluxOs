@@ -1,26 +1,26 @@
 # FluxOs package architecture
 
-FluxOs is the independent MIT kernel. Its nine public packages use `@fluxos/*` declared exports. The sibling Apache-2.0 FluxAgent products own workbench assembly, DOM/terminal rendering, remote control and native adapters; no core package depends on a product package. The assistant's public name is FluxAgent.
+FluxOs is organized as nine MIT-licensed TypeScript workspace libraries published under `@fluxos/*` with explicit `exports` maps. Host applications (such as CLI/TUI or desktop clients) own UI rendering, native OS integrations, and session hosting; none of the `@fluxos/*` packages depend on a host application.
 
 ## Ownership
 
 | Package | Responsibility |
 | --- | --- |
-| `contracts` | Shared types, events, current tool/execution/model contracts and browser-safe pure rules |
-| `platform` | Node files, processes, OS kernel sandbox (`Seatbelt`/`bwrap`), DNS-pinned sandbox proxy, environment scrubbing, user paths, locks, atomic publication and host model-configuration storage |
-| `models` | Model configuration rules, discovery, provider requests and streaming protocol adapters |
-| `tools` | Tool registry, argument validation, shell parser-differential analyzer, capability boundary, permissions, executor, file/search/memory/process implementations |
-| `extensions` | MCP connections, Skills and sandboxed plugin lifecycle through kernel interfaces |
-| `agent-runtime` | AgentEngine, turn execution, context, child sessions, tool scheduling and run state |
-| `conversations` | Canonical event normalization, durable journals, replay and conversation repositories |
-| `profiles` | Profile isolation, workspace bindings and archive/import transactions |
-| `presentation` | Deterministic projections of current events and snapshots, without DOM ownership |
+| `contracts` | Shared types, event schemas, tool/execution/model contracts, and browser-safe pure helpers |
+| `platform` | File I/O, child processes, OS sandbox (`Seatbelt`/`bwrap`), DNS-pinned sandbox proxy, environment scrubbing, profile paths, file locks, atomic writes, and configuration storage |
+| `models` | Model configuration, capability discovery, provider request builders, and streaming protocol adapters |
+| `tools` | Tool registry, argument validation, shell command safety checks, capability boundaries, permissions, and file/search/memory/process executors |
+| `extensions` | MCP client/OAuth/tool search, Skills loader, lifecycle hooks, and sandboxed local plugins |
+| `agent-runtime` | `AgentEngine`, turn execution, context compaction, child agent sessions, tool scheduling, and run state |
+| `conversations` | Event normalization, durable journals, replay, history indexing, and conversation repositories |
+| `profiles` | Profile isolation, workspace bindings, and archive export/import transactions |
+| `presentation` | Browser-safe projections of conversation events, diffs, and task flow state |
 
-`contracts` and `presentation` are browser-safe; Node and native implementations stay behind the appropriate runtime interfaces. Cross-package imports, including type-only imports, use declared exports. Sibling `src`/`dist` deep imports and dependency cycles are rejected by `npm run verify`.
+`contracts` and `presentation` are browser-safe and free of Node built-in imports. Cross-package imports, including type-only imports, must go through declared `package.json#exports`. Deep imports into sibling `src/` or `dist/` directories and circular package dependencies are rejected by `npm run verify`.
 
 ## Direct domain dependencies
 
-The following table reflects package manifests. It excludes external npm dependencies; implementation imports are independently checked by `scripts/verify-architecture.mjs`.
+The table below lists internal `@fluxos/*` dependencies declared in each package manifest and verified by `scripts/verify-architecture.mjs`.
 
 | Package | Direct domain dependencies |
 | --- | --- |
@@ -36,14 +36,21 @@ The following table reflects package manifests. It excludes external npm depende
 
 ## Runtime and persistence boundaries
 
-The consumer assembles an Agent runtime and injects tool/native adapters. AgentEngine prepares context and provider requests, validates and dispatches tools, receives model/tool results and emits current execution facts. Tool return, process exit and semantic task acceptance are separate states. Provider protocol adaptation is current interoperability, not an old application-schema migration.
+Host applications assemble a runtime instance and inject filesystem, process, browser, or computer adapters. `AgentEngine` builds model requests, validates and dispatches tool calls, processes streaming responses, and emits structured conversation events. Tool transport success, subprocess exit status, and overall task completion are tracked separately.
 
-The conversation layer normalizes and durably commits canonical facts before advancing committed projections. A persistence failure is not a successful commit. Consumers project current events through `presentation`; UI and host lifecycle ownership remain outside the kernel. Patch operations expose committed, pending and unknown effects rather than pretending that a multi-file operation is a filesystem transaction. Crash recovery and transaction integrity continue to be tested even while old format readers are removed.
+The `conversations` package appends normalized events to durable journals before advancing persisted projections. Host UIs derive view state from `presentation` projections without coupling `conversations` or `agent-runtime` to a renderer. Multi-file `apply_patch` calls report `committed`, `pending`, and `unknown` per-file effects rather than claiming cross-file filesystem atomicity.
 
-## Versions and validation
+## Validation
 
-The root and nine public manifests currently use `1.0.1`; package versions describe APIs, while a consumer's pinned Git revision describes its source baseline. A dirty working tree can build different code at the same HEAD and version. Record HEAD, dirty state and source/build digests with validation; package metadata alone is not release provenance.
+Run the full check suite from the workspace root:
 
-Run `npm ci`, `npm run verify`, `npm run build`, `npm run type-check`, `npm test` from the core repository. Build cleans package output, so do not run it concurrently with tests that consume `dist`. `npm run pack:core` verifies dry-run packaging. Kernel tests and compiled API checks do not certify a desktop product installation or real external services.
+```sh
+npm ci
+npm run verify
+npm run build
+npm run type-check
+npm test
+npm run pack:core
+```
 
-Before product launch, update current APIs, data and fixtures directly; do not add development-era aliases, fallback readers, dual writes, compatibility facades or runtime migrations. The kernel repository can be cloned, documented, built and checked without product source. See the [repository README](../../README.md) and [contribution policy](../../CONTRIBUTING.md).
+`npm run build` cleans `dist/` directories before compiling, so do not run `build` concurrently with test runs that import built package outputs. See [README.md](../../README.md) and [CONTRIBUTING.md](../../CONTRIBUTING.md).

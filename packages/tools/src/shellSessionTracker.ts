@@ -433,7 +433,7 @@ export class ShellSessionTracker {
 
   /**
    * Strictly validates whether a newly exported/updated environment variable may be
-   * persisted across shell invocations for this session (SPEC-24 §2.3).
+   * persisted across shell invocations for this session.
    */
   isAllowedEnvDelta(
     key: string,

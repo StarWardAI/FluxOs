@@ -128,7 +128,7 @@ describe('request compatibility', () => {
     expect(body).toEqual({ reasoning: { effort: 'xhigh' } })
   })
 
-  it('uses max_completion_tokens for Kimi, o-series, GPT >= 5, and Codex while keeping max_tokens for legacy/other models (SPEC-23)', () => {
+  it('uses max_completion_tokens for Kimi, o-series, GPT >= 5, and Codex while keeping max_tokens for legacy/other models', () => {
     const body: Record<string, unknown> = {}
     expect(setOpenAIChatMaxTokens(body, 8192, 'kimi', 'kimi-k3')).toBe('max_completion_tokens')
     expect(body).toEqual({ max_completion_tokens: 8192 })
@@ -157,7 +157,7 @@ describe('request compatibility', () => {
       .toBeNull()
   })
 
-  it('omits default sampling temperature when reasoning is enabled unless explicitly configured on APIConfig, and heals thinking.signature / eager_input_streaming errors (SPEC-18)', () => {
+  it('omits default sampling temperature when reasoning is enabled unless explicitly configured on APIConfig, and heals thinking.signature / eager_input_streaming errors', () => {
     expect(shouldOmitSamplingTemperature({
       provider: 'deepseek',
       apiKey: 'k',
@@ -203,7 +203,7 @@ describe('request compatibility', () => {
     expect(bodyWithSig.tools).toEqual([{ name: 'read_file' }])
   })
 
-  it('returns false from supportsSamplingTemperature when temperatureSupported: false or supportedParameters omits temperature, and omits default temperature on unlisted gpt >= 5 / codex (SPEC-23)', () => {
+  it('returns false from supportsSamplingTemperature when temperatureSupported: false or supportedParameters omits temperature, and omits default temperature on unlisted gpt >= 5 / codex', () => {
     expect(supportsSamplingTemperature({
       provider: 'custom',
       apiKey: 'k',
@@ -245,7 +245,7 @@ describe('request compatibility', () => {
     })).toBe(true)
   })
 
-  it('clamps rejected out-of-range max_tokens and distinguishes model_limit vs context_overflow (SPEC-23)', () => {
+  it('clamps rejected out-of-range max_tokens and distinguishes model_limit vs context_overflow', () => {
     const deepseekBody: Record<string, unknown> = { max_tokens: 256_000 }
     expect(clampRejectedMaxTokens(
       deepseekBody,

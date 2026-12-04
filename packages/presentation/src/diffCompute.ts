@@ -7,8 +7,7 @@
 //   - CodeEditor (Monaco): convert hunks to line-level decoration spans.
 //   - editorStore: centralized cache of AI-touched paths and their hunks.
 //
-// Size discipline (DeepSeek-style "FP8 mixed precision" — keep the cheap path
-// always available, only commit memory when the input is small enough):
+// Size limits:
 //   - canComputeDiff() gates input size at 128 KB and 2,500 lines per side. Bigger files fall
 //     back to existing oldPreview/preview heuristics elsewhere; they never
 //     get a full diff card.

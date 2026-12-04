@@ -617,7 +617,7 @@ export class CodeNavigationService {
   }
 
   /**
-   * Non-blocking passive post-edit diagnostics collector (`SPEC-07` §2.2 / `SPEC-15` §3.2).
+   * Non-blocking passive post-edit diagnostics collector.
    * Queries fresh `Error`-severity diagnostics from the warm TypeScript worker
    * or active/available Polyglot LSP servers within `timeoutMs` (default 450ms),
    * deduplicating by `(file, line, col, code, message)` fingerprint and capping
@@ -857,7 +857,7 @@ export class CodeNavigationService {
   }
 
   /**
-   * Non-blocking background external LSP warmup (`SPEC-19` §3.2).
+   * Non-blocking background external LSP warmup.
    * If any file maps to an external LSP language (`python`, `rust`, `go`, `cpp`)
    * and no session is currently active or warming, starts the language server
    * asynchronously in the background without blocking Turn 1.

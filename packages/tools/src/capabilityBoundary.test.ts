@@ -2,13 +2,13 @@ import { createHash } from 'node:crypto'
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import { DEFAULT_SANDBOX_CONFIG } from '@fluxos/contracts/sandboxTypes'
 import { configureActiveProfilePaths, getActiveProfilePaths } from '@fluxos/platform/profilePaths'
 import { CapabilityBoundary, CapabilityViolationError } from './capabilityBoundary'
 import { NodeToolExecutor } from './nodeToolExecutor'
 import { PermissionPipeline } from './permissions'
-import { getToolByName, validateToolArgs } from './toolRegistry'
+import { validateToolArgs } from './toolRegistry'
 
 function withDirectories(run: (workspace: string, outside: string) => void): void {
   const workspace = mkdtempSync(join(tmpdir(), 'fluxagent-capability-workspace-'))
@@ -130,7 +130,7 @@ describe('CapabilityBoundary', () => {
       expect(() => strictDisabled.assertCommandAllowed()).toThrow(CapabilityViolationError)
       expect(() => strictDisabled.assertCommandAllowed()).toThrow(/failIfUnavailable=false/i)
 
-      // SPEC-26 §2.4: When host lacks kernel sandbox (`sandboxAvailable: false`) and `failIfUnavailable: false` (with `denyRead: []`):
+      // When host lacks kernel sandbox (`sandboxAvailable: false`) and `failIfUnavailable: false` (with `denyRead: []`):
       // 1) `workspace-write` downgrades cleanly to `unsandboxed`
       const wsFallback = new CapabilityBoundary(workspace, 'workspace-write', {
         ...DEFAULT_SANDBOX_CONFIG,
@@ -193,18 +193,6 @@ describe('CapabilityBoundary', () => {
       expect(
         pipeline.check('write_terminal', { terminal_id: 't1', data: 'y\n' }, { sandboxAvailable: true }).verdict,
       ).toBe('allow')
-
-      // memoryMaintainContinuum prefers non-empty sessionTurns over internal activity turns
-      const memoryService = (executor as unknown as { memoryService: { maintainContinuum: (...a: unknown[]) => Promise<boolean> } }).memoryService
-      const spy = vi.spyOn(memoryService, 'maintainContinuum').mockResolvedValue(true)
-      const realTurns = [{ id: 'u1', role: 'user' as const, content: 'Always keep strict mode enabled', timestamp: 1 }]
-      await executor.memoryMaintainContinuum(async () => '{}', new AbortController().signal, realTurns)
-      expect(spy).toHaveBeenCalledWith(
-        expect.any(Function),
-        expect.any(AbortSignal),
-        expect.objectContaining({ turns: realTurns }),
-      )
-      spy.mockRestore()
     } finally {
       rmSync(workspace, { recursive: true, force: true })
     }
@@ -271,9 +259,7 @@ describe('CapabilityBoundary', () => {
       writeFileSync(foreignWorktree, 'secret', 'utf-8')
       expect((await executor.readFile(foreignWorktree)).success).toBe(false)
 
-      // Validate updated toolRegistry descriptions and swarm_plan optional parameters
-      expect(getToolByName('repo_map')?.description).toContain('PageRank')
-      expect(getToolByName('repo_map')?.description).toContain('37')
+      // Validate toolRegistry swarm_plan optional parameters
       expect(
         validateToolArgs('swarm_plan', {
           tasks: [{ title: 'Wave 1 worker', mode: 'workspace-write', isolation: 'worktree' }],

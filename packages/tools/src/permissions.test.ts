@@ -336,7 +336,7 @@ describe('PermissionPipeline', () => {
       expect(pipeline.check('computer__click', { x: 20, y: 30, safety_class: 'routine' }, { trustedHostTool: true }).verdict).toBe('ask')
       expect(pipeline.check('computer__press', { keys: ['ENTER'], safety_class: 'routine' }, { trustedHostTool: true }).verdict).toBe('ask')
       expect(pipeline.check('computer__type_text', { text: 'one\ntwo', safety_class: 'routine' }, { trustedHostTool: true }).verdict).toBe('ask')
-      expect(pipeline.check('computer__click', { description: '确认付款', safety_class: 'routine' }, { trustedHostTool: true }).verdict).toBe('deny')
+      expect(pipeline.check('computer__click', { description: '确认付款', safety_class: 'routine' }, { trustedHostTool: true }).verdict).toBe('ask')
     })
 
     it('blocks credential entry and unknown computer operations under full policy', () => {

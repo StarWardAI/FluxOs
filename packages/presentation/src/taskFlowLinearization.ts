@@ -177,21 +177,28 @@ export function groupedToolStatus(item: Extract<LinearTaskFlowItem, { kind: 'too
   return 'completed'
 }
 
-export function phaseTitle(node: Pick<TaskFlowNode, 'content' | 'status'>): string {
+const STRUCTURED_PHASE_TITLES: Record<string, string> = {
+  idle: '正在请求中',
+  thinking: '正在请求中',
+  tool_running: '正在请求中',
+  compacting: '正在压缩上下文',
+  awaiting_approval: '正在等待确认',
+  awaiting_input: '正在等待补充信息',
+  paused: '工作已暂停',
+  aborting: '正在停止任务',
+  recoverable_error: '任务需要处理',
+  completed: '任务已完成',
+}
+
+export function phaseTitle(node: Pick<TaskFlowNode, 'content' | 'status'> & Partial<Pick<TaskFlowNode, 'phase'>>): string {
   if (node.status === 'paused') return '工作已暂停'
   if (node.status === 'failed') return '任务需要处理'
   if (node.status === 'cancelled' || node.status === 'interrupted') return '任务已停止'
   if (node.status === 'completed') return '任务已完成'
-  const normalized = node.content.trim().toLowerCase()
-  if (normalized.includes('paused by user') || normalized === 'paused') return '工作已暂停'
-  if (normalized.includes('resuming')) return '正在继续工作'
-  if (normalized.includes('planning') || normalized.includes('next step')) return '正在请求中'
-  // Concrete tools have their own rows. Internal dispatch must not change the waiting label.
-  if (/^running\s+/.test(normalized) || normalized.includes('tool_running')) return '正在请求中'
-  if (normalized.includes('thinking')) return '正在请求中'
-  if (normalized.includes('compact')) return '正在压缩上下文'
-  if (normalized.includes('approval')) return '正在等待确认'
-  if (normalized.includes('input')) return '正在等待补充信息'
-  if (normalized.includes('abort')) return '正在停止任务'
-  return node.content.trim() || '正在请求中'
+  const content = node.content.trim()
+  if (STRUCTURED_PHASE_TITLES[content]) return STRUCTURED_PHASE_TITLES[content]
+  if (content && content.length <= 48) return content
+  if (node.phase === 'control') return '正在等待确认'
+  if (node.phase === 'delivery') return '正在生成回复'
+  return '正在请求中'
 }

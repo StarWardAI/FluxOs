@@ -163,12 +163,6 @@ export interface MemoryPolicy {
   referenceHistory: boolean
   crossProjectHistory: boolean
   backgroundConsolidation: boolean
-  /** Continuum daily rollups and entity dossiers. */
-  continuumEnabled: boolean
-  /** Allow model-written day narratives in daily rollups (costs budget). */
-  continuumNarrative: boolean
-  /** Model-call budget for entity synthesis and narratives per day. */
-  maxContinuumCallsPerDay: number
   maxCallsPerDay: number
   maxInputCharacters: number
   maxOutputTokens: number
@@ -210,48 +204,4 @@ export interface MemoryMaintenanceStatus {
   callsToday: number
   lastCompletedAt?: number
   lastError?: string
-}
-
-export interface SessionVerifiedCommand {
-  command: string
-  cwd?: string
-  runner?: string
-  turnId: string
-  timestamp: number
-}
-
-export interface SessionResolvedFailure {
-  failedTool: string
-  failedCommand?: string
-  failureSummary: string
-  fixingFiles: string[]
-  verifiedByCommand?: string
-  failedTurnId: string
-  resolvedTurnId: string
-}
-
-export type SessionActiveFileAction = 'read' | 'edited' | 'created' | 'deleted'
-
-export interface SessionActiveFile {
-  path: string
-  action: SessionActiveFileAction
-  sourceVersion?: string
-  touchCount: number
-  lastTurnId: string
-  lastTimestamp: number
-}
-
-export interface SessionPinnedDecision {
-  text: string
-  turnId: string
-  timestamp: number
-}
-
-export interface SessionWorkingMemorySnapshot {
-  verifiedCommands: SessionVerifiedCommand[]
-  resolvedFailures: SessionResolvedFailure[]
-  activeFiles: SessionActiveFile[]
-  pinnedDecisions: SessionPinnedDecision[]
-  turnCount: number
-  updatedAt: number
 }

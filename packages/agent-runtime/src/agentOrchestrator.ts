@@ -217,8 +217,6 @@ export class AgentOrchestrator {
       )
       if (receipt) {
         lines.push(
-          '  verificationStatus: ' + receipt.verificationStatus
-            + (receipt.verificationSummary ? ' (' + receipt.verificationSummary + ')' : ''),
           '  changedFiles: ' + (receipt.changedFiles.length > 0 ? receipt.changedFiles.join(', ') : '(none)'),
         )
         if (receipt.worktree?.branchName) lines.push('  worktreeBranch: ' + receipt.worktree.branchName)

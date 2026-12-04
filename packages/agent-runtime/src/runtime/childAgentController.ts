@@ -12,7 +12,6 @@ import type { APIConfig, ContextSegment, ContextReservoirEntry } from '@fluxos/c
 import type { HookEngine } from '@fluxos/extensions/hooks/hookEngine'
 import type { AgentEventType, AgentEngine } from '../agentEngine'
 import type { SubAgentEvidence, SubAgentHandoffReceipt, SubAgentResult } from '@fluxos/contracts/subAgentTypes'
-import { compileFactLedger } from '../factLedger'
 import { childMessageBatch, enqueueChildMessage, messageReceipt, reconcileChildMessages, type ChildMessageOptions, type StoredChildMessage } from './childAgentMailbox'
 import type { ChildAgentMessageReceipt } from '@fluxos/contracts/childAgentTypes'
 
@@ -115,13 +114,10 @@ function formatSubAgentReceiptFooter(
 ): string {
   const changedAttr = escapeReceiptAttr(receipt.changedFiles.slice(0, 20).join(','))
   const lines = [
-    `<subagent_receipt status="${status}" verified="${receipt.verificationStatus}" changed_files="${changedAttr}" count="${receipt.changedFiles.length}" dead_ends="${receipt.deadEndsCount}">`,
+    `<subagent_receipt status="${status}" changed_files="${changedAttr}" count="${receipt.changedFiles.length}">`,
   ]
   if (receipt.changedFiles.length > 0) {
     lines.push(`  files: ${receipt.changedFiles.slice(0, 40).join(', ')}`)
-  }
-  if (receipt.verificationSummary) {
-    lines.push(`  verification: ${receipt.verificationSummary.replace(/[\r\n]+/g, ' ').trim()}`)
   }
   if (receipt.worktree) {
     lines.push(`  worktree: branch=${receipt.worktree.branchName} head=${receipt.worktree.headSha} clean=${receipt.worktree.clean}`)
@@ -407,7 +403,7 @@ export class ChildAgentController {
               truncated: true,
               error: blockReason,
               evidence: [],
-              receipt: { changedFiles: [], verificationStatus: 'none', deadEndsCount: 0 },
+              receipt: { changedFiles: [] },
             }
           }
           if (subStartHook.additionalContext?.trim()) {
@@ -482,11 +478,6 @@ export class ChildAgentController {
         }
         break
       }
-      const sessionLedger = typeof child.getFactLedgerSnapshot === 'function'
-        ? child.getFactLedgerSnapshot()
-        : undefined
-      const runLedger = compileFactLedger(turns, undefined, launch.executionId)
-      const ledger = sessionLedger ?? runLedger
       const evidence = collectChildRunEvidence(turns)
       const assistantText = [...turns].reverse().find(turn => turn.role === 'assistant' && !turn.metadata?.internal)?.content || ''
       let text = assistantText
@@ -518,23 +509,14 @@ export class ChildAgentController {
       const workspaceRoot = launch.worktree?.worktreePath || launch.parentConfig.workspacePath
       const changedSet = new Set<string>()
       for (const candidatePath of [
-        ...(ledger.mutatedCodeFilesInRun ?? []),
-        ...runLedger.mutatedCodeFilesInRun,
-        ...runLedger.files.filter(f => f.operations.some(op => op !== 'read')).map(f => f.path),
+        ...collectChangedFilesFromTurns(turns),
         ...(wt && !wt.clean ? wt.changedFiles : []),
       ]) {
         const normalized = normalizeWorkspaceRelativePath(candidatePath, workspaceRoot)
         if (normalized) changedSet.add(normalized)
       }
-      const verification = ledger.verification ?? runLedger.verification
-      const verificationSummary = verification.status === 'failed' && verification.failureSummary
-        ? (verification.lastCommand ? `${verification.lastCommand}: ${verification.failureSummary}` : verification.failureSummary)
-        : verification.lastCommand
       const receipt: SubAgentHandoffReceipt = {
         changedFiles: [...changedSet],
-        verificationStatus: verification.status,
-        ...(verificationSummary ? { verificationSummary } : {}),
-        deadEndsCount: ledger.deadEnds?.length ?? runLedger.deadEnds.length,
         ...(launch.worktree && wt
           ? {
               worktree: {
@@ -720,6 +702,25 @@ export class ChildAgentController {
       this.records.set(record.snapshot.agentId, record)
     }
   }
+}
+
+function collectChangedFilesFromTurns(turns: readonly AgentTurn[]): string[] {
+  const paths: string[] = []
+  for (const turn of turns) {
+    if (turn.role !== 'tool_result' || !turn.toolResults) continue
+    for (const result of turn.toolResults) {
+      if (result.isError || toolResultExecutionStatus(result) === 'failed') continue
+      if (result.changeSummary?.path) {
+        paths.push(result.changeSummary.path)
+      }
+      if (result.data?.kind === 'patch') {
+        for (const effect of result.data.committed) {
+          paths.push(effect.displayPath || effect.path)
+        }
+      }
+    }
+  }
+  return paths
 }
 
 function collectChildRunEvidence(turns: readonly AgentTurn[]): SubAgentEvidence[] {

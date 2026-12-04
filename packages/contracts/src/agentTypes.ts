@@ -241,12 +241,6 @@ export interface AnthropicThinkingBlock {
   data?: string
 }
 
-export type ThinkingStage = 'problem_framing' | 'evidence_gathering' | 'hypothesis_testing' | 'verification' | 'conclusion'
-
-export type ThinkingEvidenceLevel = 'none' | 'broad' | 'strong' | 'multi_source'
-
-export type ThinkingVerificationStatus = 'unverified' | 'partial' | 'verified' | 'contested'
-
 export interface ThinkingTrace {
   content: string
   isStreaming?: boolean
@@ -255,11 +249,6 @@ export interface ThinkingTrace {
   tokenCount?: number
   startedAt?: number
   effort?: ReasoningEffort
-  stage?: ThinkingStage
-  evidenceLevel?: ThinkingEvidenceLevel
-  verificationStatus?: ThinkingVerificationStatus
-  hadAlternatives?: boolean
-  hasToolBackedVerification?: boolean
   /**
    * Wall-clock interval from the first reasoning chunk to this turn's stream
    * finalization. Excludes the wait before reasoning arrives. Missing means

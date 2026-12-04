@@ -402,7 +402,6 @@ describe('named shared-runtime children', () => {
     expect(child.finalText).toContain('isolated.ts')
     expect(child.receipt).toMatchObject({
       changedFiles: ['isolated.ts'],
-      verificationStatus: 'none',
       worktree: {
         branchName: expect.stringMatching(/^flux\/worktree-/),
         worktreePath: child.worktreePath,
@@ -415,7 +414,6 @@ describe('named shared-runtime children', () => {
         encoding: 'utf8',
       }).trim(),
     ).toMatch(/^[0-9a-f]{40}$/)
-    expect(waitOutput).toContain('verificationStatus: none')
     expect(waitOutput).toContain('changedFiles: isolated.ts')
     expect(waitOutput).toContain(`worktreeBranch: ${child.receipt!.worktree!.branchName}`)
     expect(waitOutput).toContain(`worktreePath: ${child.worktreePath}`)
@@ -423,7 +421,7 @@ describe('named shared-runtime children', () => {
     workspaces.push(child.worktreePath!)
   })
 
-  it('recreates resident child runtime and preserves turn history when followup_agent runs after a clean worktree was deleted (SPEC-24)', async () => {
+  it('recreates resident child runtime and preserves turn history when followup_agent runs after a clean worktree was deleted', async () => {
     const repo = mkdtempSync(join(tmpdir(), 'tf-child-wt-followup-'))
     workspaces.push(repo)
     execFileSync('git', ['init', '-q'], { cwd: repo })
@@ -515,34 +513,21 @@ describe('named shared-runtime children', () => {
     expect(f.engine.getChildAgentController().get(id, 'root-session').lastOutcome).toBe('failed')
   })
 
-  it('populates SubAgentHandoffReceipt from FactLedger with verified and stale_after_edit states', async () => {
+  it('populates SubAgentHandoffReceipt mechanically from child tool mutations across initial and follow-up turns', async () => {
     const f = fixture()
     let step = 0
     streamModel(() => {
       step += 1
       if (step === 1) {
-        // Trigger a non-existent file read dead-end first
-        return { tools: [{ name: 'read_file', args: { path: 'missing-file.ts' } }] }
-      }
-      if (step === 2) {
         return { tools: [{ name: 'write_file', args: { path: 'feature.ts', content: 'export const ok = true\n' } }] }
       }
+      if (step === 2) {
+        return { text: 'Implemented feature.ts.' }
+      }
       if (step === 3) {
-        return {
-          tools: [{
-            name: 'run_command',
-            args: { command: 'node -e "process.exit(0)" # vitest', display_kind: 'check', display_title: 'Run vitest check' },
-          }],
-        }
-      }
-      if (step === 4) {
-        return { text: 'Implemented feature.ts and verified.' }
-      }
-      // Follow-up mutates feature.ts without re-running tests -> stale_after_edit
-      if (step === 5) {
         return { tools: [{ name: 'read_file', args: { path: 'feature.ts' } }] }
       }
-      if (step === 6) {
+      if (step === 4) {
         return {
           tools: [{
             name: 'edit_file',
@@ -550,36 +535,31 @@ describe('named shared-runtime children', () => {
           }],
         }
       }
-      return { text: 'Updated feature.ts without re-running tests.' }
+      return { text: 'Updated feature.ts.' }
     })
 
-    const id = await spawn(f, '核验工兵', 'full', 'Implement feature.ts and verify')
+    const id = await spawn(f, '核验工兵', 'full', 'Implement feature.ts')
     const controller = f.engine.getChildAgentController()
     const firstSnap = controller.get(id, 'root-session')
     const firstTask = f.runtime.subAgentTaskManager.getTask(firstSnap.executionId)
     const firstResult = firstTask?.result as { receipt?: any; finalText?: string }
 
-    expect(firstResult?.receipt).toMatchObject({
+    expect(firstResult?.receipt).toEqual({
       changedFiles: ['feature.ts'],
-      verificationStatus: 'verified',
     })
-    expect(firstResult?.receipt?.verificationSummary).toContain('vitest')
-    expect(firstResult?.receipt?.deadEndsCount).toBeGreaterThanOrEqual(1)
-    expect(firstSnap.finalText).toContain('<subagent_receipt status="completed" verified="verified" changed_files="feature.ts"')
+    expect(firstSnap.finalText).toContain('<subagent_receipt status="completed" changed_files="feature.ts" count="1">')
 
-    // Follow-up edits feature.ts without re-verifying -> receipt reports stale_after_edit
     const followup = f.engine.followupChildAgent(id, 'Flip ok to false')
     const execId = followup.match(/Execution ID: ([\w-]+)/)![1]
     await f.runtime.subAgentTaskManager.waitForTasks({ agentIds: [execId], mode: 'all', timeoutMs: 3000 })
     const secondSnap = controller.get(id, 'root-session')
-    expect(secondSnap.receipt).toMatchObject({
+    expect(secondSnap.receipt).toEqual({
       changedFiles: ['feature.ts'],
-      verificationStatus: 'stale_after_edit',
     })
-    expect(secondSnap.finalText).toContain('verified="stale_after_edit"')
+    expect(secondSnap.finalText).toContain('<subagent_receipt status="completed" changed_files="feature.ts" count="1">')
   })
 
-  it('defaults reviewer to read_only without receipt noise, inherits parentModel without catalog, and routes verifier via discovered catalog', async () => {
+  it('defaults reviewer to read_only without receipt noise, inherits parentModel by default, and honors explicit model overrides', async () => {
     const ws = mkdtempSync(join(tmpdir(), 'tf-openai-routing-'))
     workspaces.push(ws)
     writeFileSync(join(ws, 'target.ts'), 'export const value = 1\n')
@@ -632,6 +612,7 @@ describe('named shared-runtime children', () => {
     const verifierSpawn = await engine.dispatchTool('spawn_agent', {
       name: '快检员',
       agent_type: 'verifier',
+      model: 'gpt-6.2-astra-mini',
       objective: 'Check target.ts',
     })
     const verifierId = String(verifierSpawn).match(/Agent ID: ([\w-]+)/)![1]
@@ -641,7 +622,7 @@ describe('named shared-runtime children', () => {
     const reviewerSnap = controller.get(reviewerId, 'openai-root')
     expect(reviewerSnap.mode).toBe('read_only')
     expect(reviewerSnap.effectiveCapabilityProfile).toBe('read-only')
-    expect(reviewerSnap.receipt).toMatchObject({ changedFiles: [], verificationStatus: 'none' })
+    expect(reviewerSnap.receipt).toEqual({ changedFiles: [] })
     expect(reviewerSnap.finalText).not.toContain('<subagent_receipt')
     expect(observedModels.get(reviewerId)).toBe('gpt-6.2-astra')
     expect(observedModels.get(verifierId)).toBe('gpt-6.2-astra-mini')

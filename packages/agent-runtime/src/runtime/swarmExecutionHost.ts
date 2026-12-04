@@ -7,7 +7,7 @@ import {
   type ChildWorkspaceIsolation,
 } from '@fluxos/contracts/childAgentTypes'
 import type { RuntimeTask } from '@fluxos/contracts/runtimeTaskTypes'
-import type { SubAgentDefinition, SubAgentHandoffReceipt, SubAgentResult } from '@fluxos/contracts/subAgentTypes'
+import type { SubAgentDefinition, SubAgentResult } from '@fluxos/contracts/subAgentTypes'
 import { toolRecovery } from '@fluxos/contracts/toolResultData'
 import {
   checkWorktreePatchThreeWay,
@@ -52,16 +52,6 @@ function stripTrailingReceiptTags(text: string): string {
     .replace(/\n*<worktree_isolation\b[\s\S]*?<\/worktree_isolation>\s*/g, '')
     .replace(/\n*<subagent_receipt\b[\s\S]*?<\/subagent_receipt>\s*/g, '')
     .trim()
-}
-
-function toSwarmVerificationStatus(
-  receipt: SubAgentHandoffReceipt | undefined,
-  ok: boolean,
-): SwarmVerificationStatus {
-  if (!receipt) return ok ? 'unverified' : 'failed'
-  if (receipt.verificationStatus === 'verified') return 'verified'
-  if (receipt.verificationStatus === 'failed') return 'failed'
-  return ok ? 'unverified' : 'failed'
 }
 
 export interface SwarmChildSpawnResult {
@@ -327,7 +317,7 @@ export class SwarmExecutionHost {
         const error = !ok
           ? (rawResult?.error || taskSnapshot?.runtimeTask.error || waitSnap?.error || 'Swarm worker failed')
           : undefined
-        const verificationStatus = toSwarmVerificationStatus(handoffReceipt, ok)
+        const verificationStatus: SwarmVerificationStatus = ok ? 'unverified' : 'failed'
         const dirtyWorktree = handoffReceipt?.worktree && !handoffReceipt.worktree.clean
           ? handoffReceipt.worktree
           : undefined

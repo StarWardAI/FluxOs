@@ -5,8 +5,8 @@ import type { RuntimeTaskPresentation } from './runtimeTaskTypes'
 import type { SandboxConfig, SandboxExecutionReceipt, SandboxRuntimeStatus } from './sandboxTypes'
 import type { ToolResult } from './agentTypes'
 import type { ToolRecovery } from './toolResultData'
-import type { CodeNavigationRequest, CodeNavigationResult, RepoMapRequest, RepoMapResult } from './codeNavigation'
-export type { CodeNavigationRequest, CodeNavigationResult, CodeLocation, SupportedNavigationLanguage, RepoMapRequest, RepoMapResult } from './codeNavigation'
+import type { CodeNavigationRequest, CodeNavigationResult } from './codeNavigation'
+export type { CodeNavigationRequest, CodeNavigationResult, CodeLocation, SupportedNavigationLanguage } from './codeNavigation'
 
 export interface Result<T = any> {
   success: boolean
@@ -195,10 +195,6 @@ export interface WebFetchResponse {
   warnings: string[]
 }
 
-export type PytestCommandReport =
-  | { status: 'captured'; xml: string }
-  | { status: 'missing' | 'invalid' | 'too_large' }
-
 export interface CommandOutput {
   stdout: string
   stderr: string
@@ -215,8 +211,6 @@ export interface CommandOutput {
   logPath?: string
   runtimeTaskId?: string
   outputBytes?: number
-  /** Host-private reporter capture, omitted from model messages and session storage. */
-  pytestReport?: PytestCommandReport
   /** Local termination evidence only; command/remote side effects remain unknown. */
   termination?: {
     status: 'confirmed' | 'unknown'
@@ -295,7 +289,6 @@ export interface ToolExecutor {
   searchContentBatch?(requests: SearchContentBatchRequest[]): Promise<Array<Result<SearchContentPage>>>
   navigateCode?(request: CodeNavigationRequest): Promise<Result<CodeNavigationResult>>
   collectPostEditDiagnostics?(filePaths: readonly string[], timeoutMs?: number): Promise<{ formatted: string }>
-  buildRepoMap?(request: RepoMapRequest): Promise<Result<RepoMapResult>>
   captureWorkspaceCheckpoint?(): Promise<{ treeHash: string; capturedAt: number } | null>
   webSearch?(query: Record<string, any>): Promise<Result<WebSearchResponse>>
   readWebSource?(query: { source_id: string; offset?: number; limit?: number; query?: string }): Promise<Result<Record<string, unknown>>>
@@ -305,10 +298,7 @@ export interface ToolExecutor {
   memorySearchHistory?(query: { query: string; limit?: number; from?: number; to?: number }, signal?: AbortSignal): Promise<Result<any>>
   memoryReadHistory?(query: { conversationId: string; messageId: string; offset?: number }): Promise<Result<any>>
   memoryConsolidate?(generate: (prompt: string, maxTokens: number, signal: AbortSignal) => Promise<string>, signal: AbortSignal): Promise<boolean>
-  memoryMaintainContinuum?(generate: (prompt: string, maxTokens: number, signal: AbortSignal) => Promise<string>, signal: AbortSignal, sessionTurns?: readonly unknown[]): Promise<boolean>
   addAllowedReadRoot?(dirPath: string): void
-  memoryContinuumStatus?(): Promise<Result<any>>
-  memoryRecall?(query: { depth: 'recent' | 'topic' | 'deep'; query?: string; entity?: string; date?: string; limit?: number }, signal?: AbortSignal): Promise<Result<any>>
   memoryQuery(query: Record<string, any>): Promise<Result<any>>
   memoryRemember(data: Record<string, any>): Promise<Result<any>>
   memoryForget(data: Record<string, any>): Promise<Result<void>>
@@ -320,7 +310,7 @@ export interface ToolExecutor {
   getSandboxStatus?(): SandboxRuntimeStatus
   setSandboxConfig?(config: SandboxConfig): void
   getSandboxConfig?(): SandboxConfig
-  runCommand(command: string, cwd: string, env?: Record<string, string>, timeout?: number, approved?: boolean, signal?: AbortSignal, expectedExitCodes?: number[], presentation?: RuntimeTaskPresentation, reporter?: 'pytest' | 'auto-pytest', options?: RunCommandOptions): Promise<Result<CommandOutput>>
+  runCommand(command: string, cwd: string, env?: Record<string, string>, timeout?: number, approved?: boolean, signal?: AbortSignal, expectedExitCodes?: number[], presentation?: RuntimeTaskPresentation, options?: RunCommandOptions): Promise<Result<CommandOutput>>
   readCommandLog?(taskId: string, conversationId: string, offset: number, maxBytes: number,
     authorize: (command: string, cwd: string) => void): Result<{ content: string; offset: number; nextOffset: number; eof: boolean; omittedBytes: number }>
   /** Execute a process while resolving its working directory through read access. */

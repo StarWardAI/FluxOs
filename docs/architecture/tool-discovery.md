@@ -22,7 +22,7 @@ This reduces a known source of prefix changes; it does not guarantee a cache hit
 
 ## Retrieval boundary
 
-Search uses inspectable lexical metadata matching with curated terminology aliases, not a vector index or an additional model call. Results are candidates rather than semantic confidence scores. Inspect the description and required parameters; refine weak matches with an exact tool name, provider terminology or another query. An empty result does not prove that a capability is unavailable.
+Search uses direct token and substring matching over tool names and descriptions, not a vector index or an additional model call. Results are candidates rather than semantic confidence scores. Inspect the description and required parameters; refine weak matches with an exact tool name, provider terminology or another query. An empty result does not prove that a capability is unavailable.
 
 The complete catalog and execution admission remain separate from model exposure. Deferring a schema does not disable its host implementation, and knowing a tool name does not authorize its effects. See [tool access](tool-access.md) and [MCP discovery](mcp-discovery.md).
 

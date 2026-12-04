@@ -739,7 +739,7 @@ describe('Linux bwrap Ubuntu 24.04+ AppArmor userns runtime probe', () => {
   })
 })
 
-describe('SPEC-26 Toolchain caches, nested carveouts, and Linux bwrap host-pollution & .fluxagent fixes', () => {
+describe('Toolchain caches, nested carveouts, and Linux bwrap host-pollution & .fluxagent fixes', () => {
   it('discovers toolchain writable caches safely while rejecting symlinks and executable bin directories', () => {
     const workspace = makeTempDir('fluxsbx-tc-ws-')
     const fakeHome = makeTempDir('fluxsbx-tc-home-')

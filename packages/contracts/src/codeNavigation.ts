@@ -72,24 +72,3 @@ export interface CodeNavigationResult {
   warning: string
   fallback?: { tool: 'search_content'; path: string; semantic: false }
 }
-
-export interface RepoMapRequest {
-  path?: string
-  focusFiles?: string[]
-  query?: string
-  maxTokens?: number
-  maxChars?: number
-  signal?: AbortSignal
-}
-
-export interface RepoMapResult {
-  scope: string
-  filesScanned: number
-  filesIncluded: number
-  symbolsExtracted: number
-  graphEdges: number
-  tokenEstimate: number
-  maxTokens: number
-  truncated: boolean
-  rendered: string
-}

@@ -1,6 +1,4 @@
 import { existsSync } from 'node:fs'
-import { realpath } from 'node:fs/promises'
-import { isAbsolute } from 'node:path'
 import type { AgentConfig, AgentSession, ToolResult } from '@fluxos/contracts/agentTypes'
 import type { HookEventName } from '@fluxos/contracts/hookTypes'
 import type { RuntimeTaskPresentation, RuntimeTaskPresentationKind } from '@fluxos/contracts/runtimeTaskTypes'
@@ -9,21 +7,15 @@ import type { TerminalSessionInfo } from '@fluxos/contracts/terminalTypes'
 import type { Result, RunCommandOptions, ToolExecutor } from '@fluxos/contracts/toolExecutor'
 import { commandProcessOutcome, toolRecovery, type CommandProcessOutcome, type ToolResultData } from '@fluxos/contracts/toolResultData'
 import type { HookEngine } from '@fluxos/extensions/hooks/hookEngine'
-import { hashText } from '@fluxos/platform/fileIO'
-import { resolvePath, toWorkspaceRelative } from '@fluxos/platform/pathUtils'
+import { resolvePath } from '@fluxos/platform/pathUtils'
 import { inspectGitCommitCommand } from '@fluxos/tools/permissions'
 import { analyzeShellCommandSecurity } from '@fluxos/tools/shellSecurity'
 import { formatCwdNotice } from '@fluxos/tools/shellSessionTracker'
-import { isAutomaticPytestCommand } from '@fluxos/tools/pytestCommand'
 import type { ObservedFileRegistry } from './observedFileRegistry'
-import { pytestVerification } from './pytestVerification'
 import type { AgentRunControl } from './runControl'
-import { inferNodeTestReportCommand, isNodeTestReportCommand } from './testDiscovery'
-import { nodeTestVerification, verificationSources, vitestVerification } from './testVerification'
 import { toolFailure, type ToolDispatchOutput, type ToolDispatchResult } from './toolDispatchResult'
 import { isFluxOsSpillPath } from './toolOutputStore'
 import type { WorkspaceCasStoreLike } from './workspaceCasStore'
-import { observeWorkspaceFileVersions } from './workspaceFileVersions'
 
 const COMMAND_TERMINAL_TOOL_NAMES = new Set([
   'run_command',
@@ -146,36 +138,19 @@ export class CommandTerminalTools {
         const timeout = args.timeout as number | undefined
         const approved = args.approved === true
         const runInBackground = args.run_in_background === true
-        const requestedCommand = args.command as string
-        const requestedRunner = args.verification === 'vitest' || args.verification === 'node-test' || args.verification === 'pytest'
-          ? args.verification
-          : undefined
-        const hasVerificationPaths = Array.isArray(args.verification_paths)
+        const foregroundCommand = args.command as string
         const useBackground = runInBackground
-        const optedInPytest = hasVerificationPaths && !requestedRunner && !useBackground && isAutomaticPytestCommand(requestedCommand)
-        const inferredCommand = hasVerificationPaths && (!requestedRunner || requestedRunner === 'node-test') && !env && !useBackground
-          ? await inferNodeTestReportCommand(executor, basePath, cwd, requestedCommand)
-          : undefined
-        const foregroundCommand = inferredCommand ?? requestedCommand
-        const testRunner = hasVerificationPaths
-          ? (requestedRunner ?? (optedInPytest ? 'pytest' : inferredCommand ? 'node-test' : undefined))
-          : undefined
-        const verifyTests = testRunner !== undefined
         const commandFailure = (output: string, errorKind: NonNullable<ToolResult['errorKind']> = 'execution'): ToolDispatchResult => ({
           ...toolFailure(output, errorKind, errorKind === 'validation' ? 'none' : 'unknown'),
           data: { kind: 'command', command: foregroundCommand, cwd, stdout: '', process: { state: 'execution_failed' }, expectedExitCodes },
         })
-        if (requestedRunner && runInBackground) {
-          return commandFailure('Explicit test reporter verification requires a foreground command.', 'validation')
-        }
         const displayTitle = typeof args.display_title === 'string' ? args.display_title.trim() : ''
         const displayDetail = typeof args.display_detail === 'string' ? args.display_detail.trim() : undefined
         const previewUrl = typeof args.preview_url === 'string' ? normalizeLocalPreviewUrl(args.preview_url) : undefined
         if (args.preview_url && !previewUrl) {
           return commandFailure('Error: preview_url must be an http(s) localhost URL.', 'validation')
         }
-        const displayKind = verifyTests ? 'check'
-          : (args.display_kind as RuntimeTaskPresentationKind | undefined) || (previewUrl ? 'service' : 'work')
+        const displayKind = (args.display_kind as RuntimeTaskPresentationKind | undefined) || (previewUrl ? 'service' : 'work')
         const defaultTitles: Record<RuntimeTaskPresentationKind, string> = {
           work: '执行工作步骤',
           install: '安装项目依赖',
@@ -292,9 +267,6 @@ export class CommandTerminalTools {
 
         try {
           this.capturePreCommandCasCheckpoint(basePath, foregroundCommand)
-          const paths = verifyTests && Array.isArray(args.verification_paths) ? args.verification_paths as string[] : []
-          const before = paths.length ? await observeWorkspaceFileVersions(executor, basePath, paths, operationSignal) : undefined
-          const commandArgs = [foregroundCommand, cwd, env, timeout, approved, operationSignal, expectedExitCodes, presentation] as const
           const runOpts: RunCommandOptions = {
             ...(args.unsandboxed === true ? { unsandboxed: true } : {}),
             ...(explicitCwd ? { explicitCwd: true } : {}),
@@ -303,30 +275,19 @@ export class CommandTerminalTools {
             sessionKey: this.host.getSession().id,
           }
           const result = await executor.runCommand(
-            ...commandArgs,
-            testRunner === 'pytest' ? 'pytest' : undefined,
+            foregroundCommand,
+            cwd,
+            env,
+            timeout,
+            approved,
+            operationSignal,
+            expectedExitCodes,
+            presentation,
             runOpts,
           )
           const commandOutput = result.data
           const effectiveCwd = commandOutput?.cwd || cwd
           const process = commandProcessOutcome(result)
-          const reportWorkspace = verifyTests ? await realpath(basePath).catch(() => basePath) : basePath
-          const reportCwd = effectiveCwd === basePath ? reportWorkspace : verifyTests ? await realpath(effectiveCwd).catch(() => effectiveCwd) : effectiveCwd
-          const parseVerification = testRunner === 'node-test' ? nodeTestVerification : vitestVerification
-          const displayPath = (path: string) => toWorkspaceRelative(reportWorkspace, resolvePath(reportCwd, path))
-          const verification = testRunner === 'pytest'
-            ? pytestVerification(commandOutput?.pytestReport, process, path => isAbsolute(path) ? displayPath(path) : path.replaceAll('\\', '/'))
-            : verifyTests
-              ? parseVerification(commandOutput?.stdout || '', process, commandOutput?.truncated === true, displayPath)
-              : undefined
-          if (verification && commandOutput?.logPath && commandOutput.runtimeTaskId && this.host.getConversationId() && executor.readCommandLog) {
-            verification.logSource = `command-log/${commandOutput.runtimeTaskId}`
-          }
-          if (verification && before && !operationSignal?.aborted) {
-            const after = await observeWorkspaceFileVersions(executor, basePath, paths)
-            verification.sources = verificationSources(before, after)
-            verification.observationRoot = hashText(reportWorkspace)
-          }
           const data: ToolResultData = {
             kind: 'command',
             command: foregroundCommand,
@@ -337,7 +298,6 @@ export class CommandTerminalTools {
             process,
             expectedExitCodes,
             truncated: commandOutput?.truncated,
-            ...(verification ? { verification } : {}),
           }
           const outputSections: string[] = []
           if (commandOutput?.stdout) outputSections.push(`stdout:\n${commandOutput.stdout}`)
@@ -404,15 +364,6 @@ export class CommandTerminalTools {
               output: `Error (${statusDetails})${result.error ? `: ${result.error}` : ''}\n${formattedOutput}`,
             }
           }
-          if (verification && verification.status !== 'passed') {
-            const runnerLabel = { 'node-test': 'Node test', vitest: 'Vitest', pytest: 'pytest' }[verification.runner]
-            return {
-              data,
-              isError: true,
-              errorKind: 'execution' as const,
-              output: `${runnerLabel} verification: ${verification.status}\n${formattedOutput}`,
-            }
-          }
           const exitStatus = typeof commandOutput?.exitCode === 'number'
             ? `Process exited with code ${commandOutput.exitCode}`
             : commandOutput?.exitSignal ? `Process exited with signal ${commandOutput.exitSignal}`
@@ -476,27 +427,9 @@ export class CommandTerminalTools {
         const expectedExitCodes = background?.expectedExitCodes
           ?? (launchData?.kind === 'command' ? launchData.expectedExitCodes : session?.expectedExitCodes ?? [0])
         const command = background?.command ?? session?.command ?? (launchData?.kind === 'command' ? launchData.command : undefined)
-        let verification
-        if (session?.isAgentSession && command && isNodeTestReportCommand(command) && process.state !== 'running') {
-          const report = sinceSeq > 0 && process.state === 'exited' ? await executor.ptyGetBuffer?.(sessionId, 0) : result
-          const stdout = report?.chunks?.filter(chunk => chunk.channel === 'stdout').map(chunk => chunk.data).join('') ?? ''
-          const reportWorkspace = await realpath(basePath).catch(() => basePath)
-          verification = nodeTestVerification(
-            stdout,
-            process,
-            Boolean(!report?.success || report.omittedBytes || report.session?.omittedBytes),
-            path => toWorkspaceRelative(reportWorkspace, resolvePath(session.cwd, path)),
-          )
-          if (session.logPath && session.runtimeTaskId && this.host.getConversationId() && executor.readCommandLog) {
-            verification.logSource = `command-log/${session.runtimeTaskId}`
-          }
-        }
-        const testStatus = verification
-          ? `\n[Node test ${verification.status}${verification.counts ? ` • ${verification.counts.passed}/${verification.counts.total} passed • ${verification.counts.failed} failed` : ''}]`
-          : ''
         return {
           isError: false,
-          output: `${statusLine}${testStatus}\n${body}`,
+          output: `${statusLine}\n${body}`,
           data: {
             kind: 'command',
             sessionId,
@@ -506,7 +439,6 @@ export class CommandTerminalTools {
             process,
             expectedExitCodes,
             truncated: Boolean(truncatedNotice || omittedNotice),
-            ...(verification ? { verification } : {}),
           },
         }
       }

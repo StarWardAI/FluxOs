@@ -108,15 +108,6 @@ export interface PluginContributes {
   /** 配置项 */
   configuration?: PluginConfiguration[];
 
-  /** 菜单项 */
-  menus?: PluginMenus;
-
-  /** 快捷键 */
-  keybindings?: PluginKeybinding[];
-
-  /** 主题 */
-  themes?: PluginTheme[];
-
   /** AI 工具 */
   tools?: PluginTool[];
 
@@ -134,9 +125,6 @@ export interface PluginContributes {
 
   /** 视图 */
   views?: PluginView[];
-
-  /** 侧边栏面板 */
-  viewsContainers?: PluginViewsContainer[];
 }
 
 // 命令
@@ -163,39 +151,6 @@ export interface ConfigProperty {
   enumDescriptions?: string[];
   minimum?: number;
   maximum?: number;
-}
-
-// 菜单
-export interface PluginMenus {
-  'commandPalette'?: MenuItem[];
-  'editor/context'?: MenuItem[];
-  'explorer/context'?: MenuItem[];
-  'sidebar/activity'?: MenuItem[];
-  'statusBar'?: MenuItem[];
-}
-
-export interface MenuItem {
-  command: string;
-  when?: string;
-  group?: string;
-}
-
-// 快捷键
-export interface PluginKeybinding {
-  command: string;
-  key: string;
-  when?: string;
-  mac?: string;
-  linux?: string;
-  win?: string;
-}
-
-// 主题
-export interface PluginTheme {
-  id: string;
-  label: string;
-  uiTheme: 'vs' | 'vs-dark' | 'hc-black';
-  path: string;
 }
 
 // AI 工具
@@ -334,13 +289,6 @@ export interface PluginView {
   icon?: string;
 }
 
-// 视图容器
-export interface PluginViewsContainer {
-  id: string;
-  title: string;
-  icon: string;
-}
-
 // ==================== 权限 ====================
 
 export const PLUGIN_PERMISSIONS = [
@@ -425,25 +373,6 @@ export interface PluginAPI {
   tools: {
     registerTool(tool: PluginTool, handler: (params: Record<string, unknown>) => unknown | Promise<unknown>): void;
   };
-}
-
-// Sharp 实例接口
-export interface SharpInstance {
-  metadata(): Promise<{ width: number; height: number; format: string }>;
-  resize(width: number, height: number, options?: { fit?: string; withoutEnlargement?: boolean }): SharpInstance;
-  jpeg(options?: { quality?: number }): SharpInstance;
-  png(options?: { compressionLevel?: number; palette?: boolean; colors?: number }): SharpInstance;
-  webp(options?: { quality?: number }): SharpInstance;
-  toBuffer(): Promise<Buffer>;
-}
-
-// 剪贴板图片结果
-export interface ClipboardImageResult {
-  png: Buffer;
-  originalWidth: number;
-  originalHeight: number;
-  width: number;
-  height: number;
 }
 
 // ==================== 插件上下文 ====================

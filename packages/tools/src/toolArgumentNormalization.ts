@@ -17,8 +17,6 @@ const FILE_PATH_SYNONYM_TOOLS = new Set([
   'search_files',
   'search_content',
   'code_navigation',
-  'repo_map',
-  'discover_tests',
 ])
 
 const TERMINAL_ID_TOOLS = new Set([
@@ -200,8 +198,7 @@ export function canonicalizeToolArguments(
       break
     }
 
-    case 'wait_agents':
-    case 'flux_script': {
+    case 'wait_agents': {
       mapSynonym(normalized, 'timeout_ms', ['timeout'])
       break
     }

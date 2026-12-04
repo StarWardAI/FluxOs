@@ -40,7 +40,7 @@ function readTurnPair(
   ]
 }
 
-describe('ModelSurface micro-compaction & superseded read_file deduplication (SPEC-02 §2.3)', () => {
+describe('ModelSurface micro-compaction & superseded read_file deduplication', () => {
   it('folds older full-file read_file results into a compact superseded stub while preserving the newest read and 100% tool pairing', () => {
     const fileBodyV1 = 'export function alpha() {\n  return 1\n}\n'.repeat(25)
     const fileBodyV2 = 'export function alpha() {\n  return 2\n}\n'.repeat(25)

@@ -14,7 +14,7 @@ function harness(executor: Partial<ToolExecutor> = {}) {
   const engine = new AgentEngine({ mode: 'vibe', approvalPolicy: 'full', workspacePath: '/fixture' }, executor as ToolExecutor,
     new DefaultAgentStateProvider({ provider: 'custom', apiKey: 'fixture', baseUrl: 'http://fixture.invalid', model: 'fixture', contextWindow: 100_000, maxTokens: 4096 }, '/fixture'))
   engines.push(engine)
-  const internal = engine as unknown as { executeSingleTool(call: ToolCall): Promise<ToolResult>; currentRunSuccessfulReadFiles: Set<string> }
+  const internal = engine as unknown as { executeSingleTool(call: ToolCall): Promise<ToolResult> }
   return { engine, internal, call: (name: string, args: Record<string, unknown> = {}) => internal.executeSingleTool({ id: 'call', name, arguments: args }) }
 }
 
@@ -37,7 +37,6 @@ describe('tool result status independent of text', () => {
     expect(result.output).toBe(`     1→${content}`)
     expect(result.isError).toBe(false)
     expect(toolResultExecutionStatus(result)).toBe('completed')
-    expect(h.internal.currentRunSuccessfulReadFiles.has('example.txt')).toBe(true)
   })
 
   it('preserves an explicitly successful MCP payload beginning with Error', async () => {

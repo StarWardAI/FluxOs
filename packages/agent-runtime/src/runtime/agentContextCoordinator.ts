@@ -73,7 +73,6 @@ interface PrepareModelSurfaceOptions {
   modelSurface: ModelSurface
   candidateTurns: AgentTurn[]
   workExecutionContext: string
-  factLedgerContext?: string
   activatedSkills?: Array<{ id: string; content: string }>
   preservedFilesContext?: string
   currentRunId?: string
@@ -196,7 +195,7 @@ export class AgentContextCoordinator {
 
   prepareModelSurface(options: PrepareModelSurfaceOptions): PreparedModelSurface {
     options.modelSurface.syncTurns(options.candidateTurns)
-    // Cache-safe micro-compaction (`SPEC-02` §2.3): only mutate historical tool outputs
+    // Cache-safe micro-compaction: only mutate historical tool outputs
     // when the provider's prompt cache has already expired (>= TTL idle) OR when context
     // occupancy exceeds the 85% high-water mark before full summarization.
     const hasLiveReadDedupStub = options.candidateTurns.some(turn =>
@@ -224,9 +223,6 @@ export class AgentContextCoordinator {
       }
     }
     options.modelSurface.appendSnapshot('work_execution', options.workExecutionContext)
-    if (options.factLedgerContext !== undefined) {
-      options.modelSurface.appendSnapshot('fact_ledger', options.factLedgerContext || null)
-    }
     const activeSkillSources = new Set((options.activatedSkills ?? []).map(skill => `activated_skill:${skill.id}`))
     for (const source of options.modelSurface.getSnapshotSources()) {
       if (source.startsWith('activated_skill:') && !activeSkillSources.has(source)) {

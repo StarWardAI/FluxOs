@@ -31,7 +31,7 @@ describe('profile persistence', () => {
 
     const profile = loadProfile()
 
-    expect(profile.defaultPersonaId).toBe('engineer-professional')
+    expect(profile.defaultPersonaId).toBe('')
     expect(profile.interfaceLanguage).toBe('zh-CN')
     expect(JSON.parse(readFileSync(join(directory, 'profile.json'), 'utf-8')).version).toBe(1)
     const backup = readdirSync(directory).find(name => name.startsWith('profile.json.corrupt-'))

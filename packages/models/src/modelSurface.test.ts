@@ -147,7 +147,7 @@ describe('ModelSurface', () => {
     expect(restored.firstDifference(surface.projectTurns())).toBeNull()
   })
 
-  it('marks snapshot turns with isSyntheticContext, preserves sent prefix before lastAssistantIndex by default, and deduplicates history when explicitly requested (SPEC-18 / SPEC-23)', () => {
+  it('marks snapshot turns with isSyntheticContext, preserves sent prefix before lastAssistantIndex by default, and deduplicates history when explicitly requested', () => {
     const surface = new ModelSurface(undefined, [turn('user-1', 'user', 'implement feature', 1)])
     surface.appendSnapshot('work_execution', '<work>rev 1</work>', 2)
     surface.appendSnapshot('activated_skill:lint', '<skill>lint v1</skill>', 3)
@@ -180,7 +180,7 @@ describe('ModelSurface', () => {
     expect(JSON.stringify(deduplicatedHistory)).not.toContain('<skill>lint v1</skill>')
   })
 
-  it('keeps 0..lastAssistantIndex turn IDs and indices 100% invariant when appending new fact_ledger snapshots in the tail (SPEC-23)', () => {
+  it('keeps 0..lastAssistantIndex turn IDs and indices 100% invariant when appending new fact_ledger snapshots in the tail', () => {
     const surface = new ModelSurface(undefined, [turn('user-1', 'user', 'audit engine', 1)])
     surface.appendSnapshot('fact_ledger', '<ledger>v1</ledger>', 2)
     const sentTurns: AgentTurn[] = [

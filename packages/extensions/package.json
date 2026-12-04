@@ -51,10 +51,6 @@
       "types": "./dist/plugins/bundledPlugins.d.ts",
       "import": "./dist/plugins/bundledPlugins.js"
     },
-    "./plugins/designAtlasPrompts": {
-      "types": "./dist/plugins/designAtlasPrompts.d.ts",
-      "import": "./dist/plugins/designAtlasPrompts.js"
-    },
     "./plugins/pluginHost": {
       "types": "./dist/plugins/pluginHost.d.ts",
       "import": "./dist/plugins/pluginHost.js"

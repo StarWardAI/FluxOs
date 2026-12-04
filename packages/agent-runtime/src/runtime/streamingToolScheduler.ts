@@ -54,7 +54,7 @@ export interface StreamingToolSchedulerStats {
 }
 
 /**
- * Mid-stream speculative read-only tool scheduler (`SPEC-01` §2.2).
+ * Mid-stream speculative read-only tool scheduler.
  *
  * Launches concurrency-safe, pre-authorized read-only tools as soon as their
  * individual tool block closes on the wire (`onToolCallReady`) while the model

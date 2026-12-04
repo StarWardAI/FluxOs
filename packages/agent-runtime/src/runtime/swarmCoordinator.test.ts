@@ -27,7 +27,7 @@ import {
   type SwarmWave,
 } from './swarmTaskBoard'
 
-describe('SwarmCoordinator & executeSwarmRun (SPEC-11)', () => {
+describe('SwarmCoordinator & executeSwarmRun', () => {
   it('executes a diamond DAG across topological waves, auto-promotes >=2 writers to worktree isolation, and injects <upstream_receipts>', async () => {
     const board = new SwarmTaskBoard()
     await board.createTasksBatch([
@@ -379,7 +379,7 @@ describe('SwarmCoordinator & executeSwarmRun (SPEC-11)', () => {
   })
 })
 
-describe('AgentOrchestrator SwarmCoordinator auto_execute & formatBoardBriefing wiring (SPEC-18)', () => {
+describe('AgentOrchestrator SwarmCoordinator auto_execute & formatBoardBriefing wiring', () => {
   const tempDirs: string[] = []
   const runtimes: AgentRuntime[] = []
 
@@ -572,7 +572,7 @@ describe('AgentOrchestrator SwarmCoordinator auto_execute & formatBoardBriefing 
     expect(statusJson.briefing.length).toBeLessThanOrEqual(4_000)
   }, 20_000)
 
-  it('auto-integrates non-conflicting Wave 0 worktree files into repoRoot before Wave 1 starts, propagates AbortSignal to stopTask, and clears observedSwarmRecipients on board swap (SPEC-24)', { timeout: 20_000 }, async () => {
+  it('auto-integrates non-conflicting Wave 0 worktree files into repoRoot before Wave 1 starts, propagates AbortSignal to stopTask, and clears observedSwarmRecipients on board swap', { timeout: 20_000 }, async () => {
     const repo = initGitRepo()
     const storageRoot = mkdtempSync(join(tmpdir(), 'flux-spec24-rt-'))
     tempDirs.push(storageRoot)

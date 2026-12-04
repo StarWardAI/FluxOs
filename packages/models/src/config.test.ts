@@ -21,7 +21,7 @@ const baseConfig: FluxAgentConfig = {
 }
 
 describe('setConfigValue', () => {
-  it('uses a 200K compatibility default context window and 65,536 default maxTokens (SPEC-23)', () => {
+  it('uses a 200K compatibility default context window and 65,536 default maxTokens', () => {
     expect(DEFAULT_CONTEXT_WINDOW).toBe(200_000)
     expect(DEFAULT_MAX_TOKENS).toBe(65_536)
     expect(createEmptyConfig().contextWindow).toBe(200_000)

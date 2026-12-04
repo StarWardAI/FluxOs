@@ -1972,7 +1972,7 @@ describe('AgentEngine command output', () => {
     }
   })
 
-  it('runs npm test / npm install in the foreground unless run_in_background=true is explicitly passed (SPEC-21)', async () => {
+  it('runs npm test / npm install in the foreground unless run_in_background=true is explicitly passed', async () => {
     const workspace = process.cwd()
     const stateProvider = new DefaultAgentStateProvider({
       provider: 'custom',
@@ -2264,9 +2264,7 @@ describe('AgentEngine repeated tool failure loop breaker', () => {
       const toolResultOutputs = turns
         .filter(t => t.role === 'tool_result')
         .map(t => t.toolResults?.[0]?.output || '')
-      expect(toolResultOutputs[2]).toContain('repeated 3 times')
-      expect(toolResultOutputs[4]).toContain('repeated 5 times')
-      expect(toolResultOutputs[7]).toContain('repeated 8 times')
+      expect(toolResultOutputs.every(out => out === '1→export const x = 1')).toBe(true)
       expect(turns.at(-1)).toMatchObject({
         role: 'assistant',
         content: expect.stringContaining('Stopped a repeated read-only tool loop after 12 identical calls'),
@@ -2924,7 +2922,7 @@ describe('AgentEngine interrupted streams', () => {
     } finally { engine.destroy() }
   })
 
-  it('recovers from truncated tool-call JSON on finish_reason=length without executing partial arguments, bounded to 2 continuations (SPEC-22)', async () => {
+  it('recovers from truncated tool-call JSON on finish_reason=length without executing partial arguments, bounded to 2 continuations', async () => {
     const writeFile = vi.fn(async () => ({ success: true, data: undefined }))
     const sentBodies: Array<Record<string, unknown>> = []
     let attempt = 0
@@ -4592,7 +4590,7 @@ it('counts the exact deferred wire invocation once when budgeting compaction', (
   })).toBe(invocation.name.length + 2 + JSON.stringify(invocation.arguments).length)
 })
 
-describe('SPEC-20 & SPEC-21 integration invariants', () => {
+describe('WorldStateDelta and tool output spill integration invariants', () => {
   it('injects <system-reminder> once on Turn 1, 0 bytes on Turns 2..5, keeps user messages 100% pure, and emits minimal delta on mode switch', async () => {
     const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'flux-ws-delta-5turns-')))
     writeFileSync(join(root, 'AGENTS.md'), '# Project Rules\n- Keep everything deterministic.\n')
@@ -4731,7 +4729,7 @@ describe('SPEC-20 & SPEC-21 integration invariants', () => {
     }
   })
 
-  it('deduplicates unchanged re-reads, appends edit/write freshness receipts, syncs ObservedFileRegistry after run_command, and waits 3 consecutive errors before <tool_retry_hint>', async () => {
+  it('deduplicates unchanged re-reads, appends edit/write freshness receipts, and syncs ObservedFileRegistry after run_command without injecting synthetic retry hints', async () => {
     const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'flux-dedup-sync-')))
     mkdirSync(join(root, 'src'), { recursive: true })
     const appPath = join(root, 'src', 'app.ts')
@@ -4793,7 +4791,7 @@ describe('SPEC-20 & SPEC-21 integration invariants', () => {
       expect(writeRes.isError).toBe(false)
       expect(writeRes.output).toContain('(File state is current in context — no need to re-read.)')
 
-      // 3. MAX_CONSECUTIVE_ERRORS = 3 before <tool_retry_hint>
+      // 3. Consecutive errors do not inject synthetic <tool_retry_hint> prompt nudges
       let round = 0
       vi.spyOn(engine as any, 'initializeGit').mockResolvedValue(false)
       vi.spyOn(engine as any, 'prepareContextWindow').mockResolvedValue(undefined)
@@ -4810,12 +4808,12 @@ describe('SPEC-20 & SPEC-21 integration invariants', () => {
         }
         return { id: 'a-done', role: 'assistant', content: 'Recovered.', timestamp: 20 } satisfies AgentTurn
       })
-      const newTurns = await engine.run('test retry hint threshold')
+      const newTurns = await engine.run('test consecutive errors without retry hint')
       const errResults = newTurns.filter(t => t.role === 'tool_result').map(t => t.toolResults![0]!)
       expect(errResults).toHaveLength(3)
       expect(errResults[0]!.recovery?.guidance).toBeUndefined()
       expect(errResults[1]!.recovery?.guidance).toBeUndefined()
-      expect(errResults[2]!.recovery?.guidance).toContain('<tool_retry_hint>')
+      expect(errResults[2]!.recovery?.guidance).toBeUndefined()
     } finally {
       engine.destroy()
       rmSync(root, { recursive: true, force: true })

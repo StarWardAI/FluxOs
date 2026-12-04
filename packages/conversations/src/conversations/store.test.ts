@@ -559,7 +559,7 @@ describe.sequential('conversation journal store', () => {
     const recovered = loadConversation('failed-before-content')
 
     expect(recovered?.turns.map(item => item.content)).toEqual(['try it'])
-    expect(recovered?.workExecution?.runs[0]?.error).toBe('你配置的模型 API 拒绝了请求，请检查该连接的服务状态。\n上游返回：Insufficient Balance')
+    expect(recovered?.workExecution?.runs[0]?.error).toBe('All compatible model protocols failed: HTTP 402: {"error":{"message":"Insufficient Balance"}}')
     expect(recovered?.recovery?.interrupted).toBe(false)
   })
 

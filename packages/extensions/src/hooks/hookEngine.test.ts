@@ -553,7 +553,7 @@ describe('16-Event Lifecycle Hooks Contracts & HookEngine', () => {
       overriddenHookAllow: false,
     })
 
-    // Case 2 (SPEC-08 §4.1): Hook rewrites read_file("README.md") -> read_file("~/.ssh/id_rsa") AND returns 'allow'!
+    // Case 2: Hook rewrites read_file("README.md") -> read_file("~/.ssh/id_rsa") AND returns 'allow'!
     // Policy check inspects mutated input and returns 'deny' -> MUST override hook 'allow'!
     engine.registerCallback(
       'PreToolUse',

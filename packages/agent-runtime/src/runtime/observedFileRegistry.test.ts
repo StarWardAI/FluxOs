@@ -9,7 +9,7 @@ import { DefaultAgentStateProvider } from './stateProvider'
 import { WorkspaceCasStore } from './workspaceCasStore'
 import { AgentSessionRehydrator } from './agentSessionRehydrator'
 
-describe('ObservedFileRegistry & WorkspaceCasStore integration (SPEC-03)', () => {
+describe('ObservedFileRegistry & WorkspaceCasStore integration', () => {
   let root: string
   let casDir: string
   let executor: NodeToolExecutor

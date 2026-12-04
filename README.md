@@ -1,10 +1,10 @@
 # FluxOs
 
-FluxOs is the MIT-licensed Agent execution infrastructure powering the independent [FluxAgent-TUI](https://github.com/StarWardAI/FluxAgent-TUI) Apache-2.0 terminal coding agent. It is an independent npm workspace, with no host UI application, workbench assembly, DOM renderer, remote-control product or product Git history.
+FluxOs is a modular TypeScript workspace of nine MIT-licensed agent runtime libraries used by [FluxAgent-TUI](https://github.com/StarWardAI/FluxAgent-TUI) and other host applications. It contains no UI application, DOM renderer, or product-specific host shell; terminal, browser, and desktop integrations are supplied through typed interfaces.
 
 ## Quick start
 
-Node.js 22.12+, npm and ripgrep are required.
+Requires Node.js 22.12+, npm, and ripgrep (`rg`).
 
 ```sh
 git clone https://github.com/StarWardAI/FluxOs.git
@@ -17,27 +17,21 @@ npm test
 npm run pack:core
 ```
 
-Consumers import declared `@fluxos/*` entrypoints, such as `@fluxos/agent-runtime`. Inject browser, computer and terminal adapters through the core interfaces.
+Import packages through their declared `@fluxos/*` entrypoints (for example, `@fluxos/agent-runtime`) and pass host adapters via the exported runtime interfaces. See [package architecture](docs/architecture/packages.md) for package responsibilities and dependency boundaries.
 
-See [package architecture](docs/architecture/packages.md) for package ownership, the direct dependency graph and lifecycle boundaries. This documentation is part of the independent core repository and does not require a product checkout.
+## Workspace packages
 
-## Product boundary
+| Layer | Packages | Scope |
+| --- | --- | --- |
+| Core runtime libraries | `contracts`, `platform`, `models`, `tools`, `extensions`, `agent-runtime` | Types, OS/file helpers, model protocol adapters, built-in tools, MCP/Skills/hooks/plugins, and turn execution |
+| Session & projection libraries | `conversations`, `profiles`, `presentation` | Event journals, conversation persistence, profile isolation/archives, and UI-independent state projections |
 
-| MIT FluxOs kernel | Apache-2.0 FluxAgent product |
-| --- | --- |
-| contracts, platform, models, tools, extensions, agent-runtime | standalone TUI/CLI client and native terminal/host adapters |
-| conversations, profiles, presentation | host UI, session orchestration and product services |
+All nine workspace packages are MIT-licensed and built and tested independently. The workspace root is private so consumers depend on explicit `@fluxos/*` package exports rather than internal source paths.
 
-All nine core packages are MIT licensed, publishable, independently built and tested. The workspace root is private to npm so consumers use the domain package APIs. FluxAgent-TUI is maintained in a separate public Apache-2.0 repository and depends on these packages; this repository does not depend on FluxAgent-TUI.
+## Configuration
 
-## Compatibility
+Runtime configuration reads `FLUXAGENT_*` environment variables and `.fluxagent` workspace/profile directories. Profile archives use the `.fluxagent-profile` container and manifest format with integrity checks and transactional import recovery.
 
-Runtime configuration uses `FLUXAGENT_*` and `.fluxagent` only. Before launch, code and development data move directly to the current format, without old aliases, fallback readers or runtime migration layers. The assistant identifies itself as FluxAgent; FluxOs is its execution kernel.
+## License
 
-Profile archives use the current `.fluxagent-profile` extension and current container/manifest contract. Corruption checks and transactional recovery remain current functionality; development-era aliases and runtime migrations are not maintained.
-
-Runtime response mode begins as chat and promotes to task when actual tools are dispatched. No extra model classification round is required.
-
-## License and contribution
-
-[MIT](LICENSE). Existing notices and author attribution are preserved. See [contribution policy](CONTRIBUTING.md). Product integration tests remain in the separate FluxAgent repository. [Migration origin](docs/migration-origin.json) records the source baseline used to create this independent repository.
+[MIT](LICENSE). See [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/migration-origin.json](docs/migration-origin.json).

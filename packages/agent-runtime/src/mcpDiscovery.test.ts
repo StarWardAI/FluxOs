@@ -59,7 +59,7 @@ function harness(protocol = 'chat/completions', mode: 'plan' | 'vibe' = 'vibe') 
 }
 
 describe('cache-stable built-in and MCP discovery', () => {
-  it.each(['chat/completions', 'responses', 'messages'])('keeps 100%% identical tools[] array length and order after discovery on %s (SPEC-21 zero-cache-break)', async protocol => {
+  it.each(['chat/completions', 'responses', 'messages'])('keeps 100%% identical tools[] array length and order after discovery on %s', async protocol => {
     const h = harness(protocol)
     const before = await h.wire()
     const names = before.tools.map(tool => tool.function?.name ?? tool.name!)

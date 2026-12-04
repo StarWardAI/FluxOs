@@ -119,7 +119,7 @@ describe('normalizeOpenAIToolMessages', () => {
     })
   })
 
-  it('writes back assistant tool-turn reasoning under any declared non-empty interleavedReasoningField while stripping historical turns (SPEC-23)', () => {
+  it('writes back assistant tool-turn reasoning under any declared non-empty interleavedReasoningField while stripping historical turns', () => {
     for (const field of ['reasoning_content', 'reasoning', 'reasoning_details'] as const) {
       const messages = normalizeOpenAIToolMessages([
         { role: 'user', content: 'first prompt' },
@@ -170,7 +170,7 @@ describe('normalizeOpenAIToolMessages', () => {
   })
 })
 
-describe('formatToolResultForModel raw UTF-8 wire contract (SPEC-18)', () => {
+describe('formatToolResultForModel raw UTF-8 wire contract', () => {
   it('emits clean unescaped UTF-8 text without JSON wrapper or 64-char sourceVersion hash leakage', () => {
     const sourceHash = 'a1b2c3d4'.repeat(8)
     const sourceCode = 'export function greet(name: string): string {\n  return `Hello, "${name}"!`\n}\n'
@@ -269,7 +269,7 @@ describe('formatToolResultForModel raw UTF-8 wire contract (SPEC-18)', () => {
   })
 })
 
-describe('isGenuineOpenAIUserMessage synthetic context detection (SPEC-18)', () => {
+describe('isGenuineOpenAIUserMessage synthetic context detection', () => {
   it('excludes synthetic context envelopes while keeping genuine human prompts', () => {
     expect(isGenuineOpenAIUserMessage({ role: 'user', content: 'Fix the failing test', isSyntheticContext: true })).toBe(false)
     expect(isGenuineOpenAIUserMessage({
@@ -298,7 +298,7 @@ describe('isGenuineOpenAIUserMessage synthetic context detection (SPEC-18)', () 
     })).toBe(false)
 
     // Genuine human inputs remain true even when paired with context tags
-    expect(isGenuineOpenAIUserMessage({ role: 'user', content: 'Implement SPEC-18' })).toBe(true)
+    expect(isGenuineOpenAIUserMessage({ role: 'user', content: 'Implement feature' })).toBe(true)
     expect(isGenuineOpenAIUserMessage({
       role: 'user',
       content: '<system-reminder>context</system-reminder>\n\nNow explain why the build failed.',

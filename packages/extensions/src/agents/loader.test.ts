@@ -29,7 +29,7 @@ afterEach(() => {
   configureActiveProfilePaths(undefined)
 })
 
-describe('subagent config normalization & fault-tolerant loading (SPEC-24)', () => {
+describe('subagent config normalization & fault-tolerant loading', () => {
   it('allows any valid built-in tool identifier and MCP server__tool format, defaults maxTurns to 16, and removes ghost tools from DEFAULT_SUB_AGENT_TOOL_NAMES', () => {
     expect(DEFAULT_SUB_AGENT_MAX_TURNS).toBe(16)
     expect(DEFAULT_SUB_AGENT_TOOL_NAMES.has('write_research_report')).toBe(false)
@@ -45,7 +45,6 @@ describe('subagent config normalization & fault-tolerant loading (SPEC-24)', () 
         'write_file',
         'run_command',
         'code_navigation',
-        'repo_map',
         'apply_patch',
         'github__search_code',
         'my-mcp.v1__fetch-item_2',

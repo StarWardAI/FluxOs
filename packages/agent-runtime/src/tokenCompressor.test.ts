@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import { compressToolResult, truncateHeadTailUtf16 } from './tokenCompressor'
 
-describe('tokenCompressor (SPEC-20 50/50 Head+Tail & Dual-Format Search Aggregation)', () => {
+describe('tokenCompressor (50/50 Head+Tail UTF-16 truncation)', () => {
   it('skips small outputs and outputs already within maxChars', () => {
     const r = compressToolResult('read_file', 'short content')
     expect(r.method).toBe('skipped')
@@ -28,24 +28,14 @@ describe('tokenCompressor (SPEC-20 50/50 Head+Tail & Dual-Format Search Aggregat
     expect(r.compressed).toMatch(/\[\.\.\. omitted \d+ chars \(\d+ lines\) \.\.\.\]/)
   })
 
-  it('aggregates search_content in both path:line: text and retrievalResults path:line\\ntext formats', () => {
-    const inlineHits = Array.from({ length: 50 }, (_, i) => `src/foo/bar${i % 5}.ts:${10 + i}: match content ${i}`).join('\n')
-    const inlineRes = compressToolResult('search_content', inlineHits)
-    expect(inlineRes.method).toBe('search_aggregate')
-    expect(inlineRes.compressed).toContain('<search_summary>50 matches across 5 files</search_summary>')
-    expect(inlineRes.compressed).toMatch(/more matches in src\/foo\/bar0\.ts/)
-
-    const multilineHits = [
-      'Scope: .; query: "AssertionError"; mode: content',
-      'Returned 40 of 40 matching lines/blocks.',
-      ...Array.from({ length: 40 }, (_, i) => `tests/test_suite_${i % 4}.py:${100 + i}\n    assert result == expected_${i}  # AssertionError`),
-      'More captured results available. Keep query, scope, mode and filters unchanged.',
-    ].join('\n')
-    const multiRes = compressToolResult('search_content', multilineHits)
-    expect(multiRes.method).toBe('search_aggregate')
-    expect(multiRes.compressed).toContain('<search_summary>40 matches across 4 files</search_summary>')
-    expect(multiRes.compressed).toContain('tests/test_suite_0.py:100\n    assert result == expected_0  # AssertionError')
-    expect(multiRes.compressed).toContain('… 7 more matches in tests/test_suite_0.py')
+  it('truncates oversized search_content output via clean 50/50 head+tail without regex re-parsing', () => {
+    const hits = Array.from({ length: 60 }, (_, i) => `src/foo/bar${i % 5}.ts:${10 + i}: match content ${i}`).join('\n')
+    const res = compressToolResult('search_content', hits, { maxChars: 1000 })
+    expect(res.method).toBe('line_prune')
+    expect(res.compressed.length).toBeLessThanOrEqual(1000)
+    expect(res.compressed).toContain('src/foo/bar0.ts:10: match content 0')
+    expect(res.compressed).toContain('src/foo/bar4.ts:69: match content 59')
+    expect(res.compressed).not.toContain('<search_summary>')
   })
 
   it('keeps head compilation header and tail pytest/cargo summary 100% intact for non-JS outputs', () => {
@@ -75,12 +65,11 @@ describe('tokenCompressor (SPEC-20 50/50 Head+Tail & Dual-Format Search Aggregat
   })
 
   it('never produces lone UTF-16 surrogates when slicing emoji and CJK boundaries', () => {
-    const emojiStream = '🚀🧪中文测试🙂🔥'.repeat(500) // single long line with surrogate pairs
+    const emojiStream = '🚀🧪中文测试🙂🔥'.repeat(500)
     for (const budget of [90, 121, 255, 513, 1025]) {
       const res = truncateHeadTailUtf16(emojiStream, budget)
       expect(res.truncated).toBe(true)
       expect(res.text.length).toBeLessThanOrEqual(budget)
-      // Verify zero lone high or low surrogates anywhere in output
       for (let i = 0; i < res.text.length; i += 1) {
         const code = res.text.charCodeAt(i)
         if (code >= 0xd800 && code <= 0xdbff) {

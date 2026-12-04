@@ -128,13 +128,6 @@ function readMemoizedSha256(realFilePath: string, stat: fs.Stats): string {
   return sha256
 }
 
-const IMPLICIT_FILE_PATH_PATTERN = /(?:^|[\s`'"([{<])((?:\.\/)?(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]+\.[A-Za-z0-9]{1,12}|[A-Za-z0-9._-]+\.(?:ts|tsx|js|jsx|mjs|cjs|py|rs|go|java|kt|c|cc|cpp|h|hpp|cs|rb|php|swift|json|yaml|yml|toml|sql|sh|zsh|css|scss|html|vue|svelte))(?:(?::|#L)(\d+))?(?=$|[\s`'")\]}>.,;!?])/g
-
-function isInternalMetadataPath(relPath: string): boolean {
-  const lower = relPath.toLowerCase()
-  return lower.startsWith('.fluxagent/') || lower.startsWith('.git/')
-}
-
 export function resolveMemoryAnchorForWrite(
   workspacePath: string,
   options: {
@@ -144,118 +137,43 @@ export function resolveMemoryAnchorForWrite(
     scope?: MemoryScope
   },
 ): { ok: true; anchor?: MemoryFileAnchor } | { ok: false; error: string } {
-  if (options.anchor !== undefined) {
-    const normalizedRelPath = normalizeRelativeWorkspacePath(options.anchor.path)
-    if (!normalizedRelPath) {
-      return { ok: false, error: 'Memory anchor path must be a safe workspace-relative file path' }
-    }
-    let realWorkspace: string
-    try {
-      realWorkspace = fs.realpathSync(path.resolve(workspacePath))
-    } catch {
-      return { ok: false, error: 'Workspace root does not exist for anchored memory' }
-    }
-    const resolved = resolveContainedFile(realWorkspace, normalizedRelPath)
-    if (resolved.status === 'unsafe') {
-      return { ok: false, error: resolved.reason }
-    }
-    let sourceSha256 = options.anchor.sourceSha256?.trim() || undefined
-    if (!sourceSha256 && resolved.status === 'regular_file' && resolved.stat.size <= MAX_MEMORY_ANCHOR_BYTES) {
-      sourceSha256 = readMemoizedSha256(resolved.realFilePath, resolved.stat)
-    }
-    const symbol = options.anchor.symbol?.trim()
-      ? sanitizeMemoryText(options.anchor.symbol.trim(), { maxLength: 160 })
-      : undefined
-    const line = typeof options.anchor.line === 'number' && Number.isFinite(options.anchor.line) && options.anchor.line >= 1
-      ? Math.floor(options.anchor.line)
-      : undefined
-    return {
-      ok: true,
-      anchor: {
-        path: normalizedRelPath,
-        ...(symbol ? { symbol } : {}),
-        ...(sourceSha256 ? { sourceSha256 } : {}),
-        ...(line !== undefined ? { line } : {}),
-      },
-    }
-  }
-
-  if (options.scope === 'global') {
+  if (options.anchor === undefined) {
     return { ok: true, anchor: undefined }
   }
 
+  const normalizedRelPath = normalizeRelativeWorkspacePath(options.anchor.path)
+  if (!normalizedRelPath) {
+    return { ok: false, error: 'Memory anchor path must be a safe workspace-relative file path' }
+  }
   let realWorkspace: string
   try {
     realWorkspace = fs.realpathSync(path.resolve(workspacePath))
   } catch {
-    return { ok: true, anchor: undefined }
+    return { ok: false, error: 'Workspace root does not exist for anchored memory' }
   }
-
-  // 1) Check explicit file evidence references if they point to a single existing workspace file.
-  if (options.evidence && options.evidence.length > 0) {
-    const candidates = new Map<string, { relPath: string; realFilePath: string; stat: fs.Stats; line?: number }>()
-    for (const ev of options.evidence) {
-      if (ev.kind !== 'file' || typeof ev.path !== 'string') continue
-      const normalized = normalizeRelativeWorkspacePath(ev.path)
-      if (!normalized || isInternalMetadataPath(normalized)) continue
-      const resolved = resolveContainedFile(realWorkspace, normalized)
-      if (resolved.status === 'regular_file') {
-        candidates.set(normalized, {
-          relPath: normalized,
-          realFilePath: resolved.realFilePath,
-          stat: resolved.stat,
-          line: ev.lines?.[0],
-        })
-      }
-    }
-    if (candidates.size === 1) {
-      const [only] = candidates.values()
-      const sourceSha256 = only.stat.size <= MAX_MEMORY_ANCHOR_BYTES
-        ? readMemoizedSha256(only.realFilePath, only.stat)
-        : undefined
-      return {
-        ok: true,
-        anchor: {
-          path: only.relPath,
-          ...(sourceSha256 ? { sourceSha256 } : {}),
-          ...(only.line && only.line >= 1 ? { line: Math.floor(only.line) } : {}),
-        },
-      }
-    }
+  const resolved = resolveContainedFile(realWorkspace, normalizedRelPath)
+  if (resolved.status === 'unsafe') {
+    return { ok: false, error: resolved.reason }
   }
-
-  // 2) Check memory text for a single workspace-relative existing file mention.
-  const textCandidates = new Map<string, { relPath: string; realFilePath: string; stat: fs.Stats; line?: number }>()
-  for (const match of options.text.matchAll(IMPLICIT_FILE_PATH_PATTERN)) {
-    const normalized = normalizeRelativeWorkspacePath(match[1])
-    if (!normalized || isInternalMetadataPath(normalized)) continue
-    const resolved = resolveContainedFile(realWorkspace, normalized)
-    if (resolved.status === 'regular_file') {
-      const parsedLine = match[2] ? Number(match[2]) : undefined
-      textCandidates.set(normalized, {
-        relPath: normalized,
-        realFilePath: resolved.realFilePath,
-        stat: resolved.stat,
-        line: parsedLine && Number.isFinite(parsedLine) && parsedLine >= 1 ? parsedLine : undefined,
-      })
-    }
+  let sourceSha256 = options.anchor.sourceSha256?.trim() || undefined
+  if (!sourceSha256 && resolved.status === 'regular_file' && resolved.stat.size <= MAX_MEMORY_ANCHOR_BYTES) {
+    sourceSha256 = readMemoizedSha256(resolved.realFilePath, resolved.stat)
   }
-  if (textCandidates.size === 1) {
-    const [only] = textCandidates.values()
-    const sourceSha256 = only.stat.size <= MAX_MEMORY_ANCHOR_BYTES
-      ? readMemoizedSha256(only.realFilePath, only.stat)
-      : undefined
-    return {
-      ok: true,
-      anchor: {
-        path: only.relPath,
-        ...(sourceSha256 ? { sourceSha256 } : {}),
-        ...(only.line !== undefined ? { line: only.line } : {}),
-      },
-    }
+  const symbol = options.anchor.symbol?.trim()
+    ? sanitizeMemoryText(options.anchor.symbol.trim(), { maxLength: 160 })
+    : undefined
+  const line = typeof options.anchor.line === 'number' && Number.isFinite(options.anchor.line) && options.anchor.line >= 1
+    ? Math.floor(options.anchor.line)
+    : undefined
+  return {
+    ok: true,
+    anchor: {
+      path: normalizedRelPath,
+      ...(symbol ? { symbol } : {}),
+      ...(sourceSha256 ? { sourceSha256 } : {}),
+      ...(line !== undefined ? { line } : {}),
+    },
   }
-
-  return { ok: true, anchor: undefined }
 }
 
 export function verifyMemoryAnchorFreshness(workspacePath: string, anchor: MemoryFileAnchor): MemoryFreshness

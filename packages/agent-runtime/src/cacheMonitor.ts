@@ -86,7 +86,6 @@ export interface PromptStateSnapshot {
   toolSchemas?: unknown[]
   model: string
   provider: string
-  strategy?: string | null
   cacheControl?: unknown
   extraBodyParams?: unknown
   messages?: unknown[]
@@ -121,7 +120,6 @@ interface TrackedState {
   perToolHashes: Record<string, number>
   model: string
   provider: string
-  strategy: string | null
   systemCharCount: number
   prevCacheReadTokens: number | null
   lastTurnAt: number
@@ -139,7 +137,6 @@ interface PendingChanges {
   extraBodyChanged: boolean
   modelChanged: boolean
   providerChanged: boolean
-  strategyChanged: boolean
   addedTools: string[]
   removedTools: string[]
   changedToolSchemas: string[]
@@ -214,7 +211,6 @@ export class CacheMonitor {
         perToolHashes,
         model: snapshot.model,
         provider: snapshot.provider,
-        strategy: snapshot.strategy ?? null,
         systemCharCount,
         prevCacheReadTokens: null,
         lastTurnAt: Date.now(),
@@ -234,7 +230,6 @@ export class CacheMonitor {
     const extraBodyChanged = extraBodyHash !== prev.extraBodyHash
     const modelChanged = snapshot.model !== prev.model
     const providerChanged = snapshot.provider !== prev.provider
-    const strategyChanged = (snapshot.strategy ?? null) !== prev.strategy
     const messageDifference = firstMessageDifference(prev.messageHashes, messageHashes, prev.messageRoles, messageRoles)
     const messagePrefixChanged = Boolean(messageDifference && (
       messageDifference.index < Math.min(prev.messageHashes.length, messageHashes.length)
@@ -263,8 +258,7 @@ export class CacheMonitor {
       extraBodyChanged ||
       modelChanged ||
       providerChanged ||
-      strategyChanged
-      || messagePrefixChanged
+      messagePrefixChanged
     ) {
       prev.pendingChanges = {
         systemPromptChanged,
@@ -273,7 +267,6 @@ export class CacheMonitor {
         extraBodyChanged,
         modelChanged,
         providerChanged,
-        strategyChanged,
         addedTools,
         removedTools,
         changedToolSchemas,
@@ -296,7 +289,6 @@ export class CacheMonitor {
     prev.perToolHashes = perToolHashes
     prev.model = snapshot.model
     prev.provider = snapshot.provider
-    prev.strategy = snapshot.strategy ?? null
     prev.systemCharCount = systemCharCount
     prev.messageHashes = messageHashes
     prev.messageRoles = messageRoles
@@ -399,9 +391,6 @@ export class CacheMonitor {
       }
       if (changes.extraBodyChanged) {
         parts.push('request params changed')
-      }
-      if (changes.strategyChanged) {
-        parts.push('strategy changed')
       }
       if (changes.messagePrefixChanged && changes.firstMessageDifference) {
         const difference = changes.firstMessageDifference

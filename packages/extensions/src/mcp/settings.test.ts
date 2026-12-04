@@ -73,7 +73,7 @@ describe('project MCP trust', () => {
   })
 })
 
-describe('Cryptographic Project Execution Bundle Trust (SPEC-27 §2.1)', () => {
+describe('Cryptographic Project Execution Bundle Trust', () => {
   it('supports hooks-only and execpolicy-only projects and invalidates trust on single-character edits', () => {
     const workspacePath = fixture()
 

@@ -336,8 +336,17 @@ export function planConversationRuntimeEvents(
       if (toolCall.name.startsWith('browser__')) semantic = { schemaVersion: 1, id: stableId('item', conversation.id, turn.id, 'browser', toolCall.id), conversationId: conversation.id, runId, turnId, kind: 'browser_activity', status: 'completed', createdAt: turn.timestamp, updatedAt: turn.timestamp, payload: { action: toolCall.name.slice('browser__'.length), url: typeof toolCall.arguments.url === 'string' ? toolCall.arguments.url : undefined } }
       else if (toolCall.name.startsWith('computer__')) semantic = { schemaVersion: 1, id: stableId('item', conversation.id, turn.id, 'computer', toolCall.id), conversationId: conversation.id, runId, turnId, kind: 'computer_activity', status: 'completed', createdAt: turn.timestamp, updatedAt: turn.timestamp, payload: { action: toolCall.name.slice('computer__'.length), application: typeof toolCall.arguments.application === 'string' ? toolCall.arguments.application : typeof toolCall.arguments.app === 'string' ? toolCall.arguments.app : undefined } }
       else {
-        const command = typeof toolCall.arguments.command === 'string' ? toolCall.arguments.command : typeof toolCall.arguments.cmd === 'string' ? toolCall.arguments.cmd : undefined
-        if (command && /(?:command|shell|terminal|exec|bash)/iu.test(toolCall.name)) semantic = { schemaVersion: 1, id: stableId('item', conversation.id, turn.id, 'command', toolCall.id), conversationId: conversation.id, runId, turnId, kind: 'command_execution', status: 'completed', createdAt: turn.timestamp, updatedAt: turn.timestamp, payload: { command, cwd: portablePathRefsForToolValue(conversation.workspacePath, workspaceId, { cwd: toolCall.arguments.cwd })[0], requiresReview: true } }
+        const result = turn.toolResults?.find(candidate => candidate.toolCallId === toolCall.id)
+        const command = typeof toolCall.arguments.command === 'string'
+          ? toolCall.arguments.command
+          : typeof toolCall.arguments.cmd === 'string'
+            ? toolCall.arguments.cmd
+            : result?.data?.kind === 'command' && typeof result.data.command === 'string'
+              ? result.data.command
+              : undefined
+        if (command && (toolCall.name === 'run_command' || toolCall.name === 'write_stdin' || toolCall.name === 'read_terminal' || result?.data?.kind === 'command')) {
+          semantic = { schemaVersion: 1, id: stableId('item', conversation.id, turn.id, 'command', toolCall.id), conversationId: conversation.id, runId, turnId, kind: 'command_execution', status: 'completed', createdAt: turn.timestamp, updatedAt: turn.timestamp, payload: { command, cwd: portablePathRefsForToolValue(conversation.workspacePath, workspaceId, { cwd: toolCall.arguments.cwd })[0], requiresReview: true } }
+        }
       }
       if (semantic) {
         events.push({ eventId: stableId('projection', conversation.id, semantic.id, 'created'), profileId, conversationId: conversation.id, workspaceId, runId, turnId, itemId: semantic.id, source, provenance, type: 'item.created', at: turn.timestamp, payload: { item: semantic } })

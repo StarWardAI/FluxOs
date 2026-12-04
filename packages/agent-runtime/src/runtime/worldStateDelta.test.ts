@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { normalizeWorldStateSectionContent, WorldStateDeltaTracker } from './worldStateDelta'
 
-describe('WorldStateDeltaTracker (SPEC-21)', () => {
+describe('WorldStateDeltaTracker', () => {
   it('emits <system-reminder> once on Turn 1 and 0 bytes on Turns 2..5 when state is unchanged', () => {
     const tracker = new WorldStateDeltaTracker()
     const baseInput = {

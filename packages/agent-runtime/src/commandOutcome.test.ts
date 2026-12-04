@@ -21,7 +21,6 @@ function harness(executor: Partial<ToolExecutor>) {
     }, workspace))
   const internals = engine as unknown as {
     executeSingleTool(call: ToolCall): Promise<ToolResult>
-    buildToolRetryHint(calls: ToolCall[], results: ToolResult[]): string | null
     linkToolCallToActiveTask(call: ToolCall): void
     updateTaskToolCallStatus(result: ToolResult): void
     taskManager: TaskManager
@@ -57,10 +56,9 @@ describe('command outcomes across dispatch, retry, progress and replay', () => {
       expect(settled.isError).toBe(!output.success)
       expect(settled.data).toMatchObject({ process, expectedExitCodes })
       expect(toolResultExecutionStatus(settled)).toBe(status)
-      expect(runCommand.mock.calls[0]).toHaveLength(10)
+      expect(runCommand.mock.calls[0]).toHaveLength(9)
       expect(runCommand.mock.calls[0][6]).toEqual(expectedExitCodes)
-      expect(runCommand.mock.calls[0][9]).toMatchObject({ tty: false, sessionKey: expect.any(String) })
-      expect(Boolean(internals.buildToolRetryHint([command], [settled]))).toBe(status === 'failed')
+      expect(runCommand.mock.calls[0][8]).toMatchObject({ tty: false, sessionKey: expect.any(String) })
       const run = engine.getWorkExecutionSnapshot().runs[0]!
       expect(run.activities['activity-command']).toMatchObject({ status, process })
       expect(run.status).toBe('running')

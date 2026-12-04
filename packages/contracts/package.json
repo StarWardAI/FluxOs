@@ -51,14 +51,6 @@
       "types": "./dist/conversationEvent.d.ts",
       "import": "./dist/conversationEvent.js"
     },
-    "./continuumTypes": {
-      "types": "./dist/continuumTypes.d.ts",
-      "import": "./dist/continuumTypes.js"
-    },
-    "./flowEvents": {
-      "types": "./dist/flowEvents.d.ts",
-      "import": "./dist/flowEvents.js"
-    },
     "./gitTypes": {
       "types": "./dist/gitTypes.d.ts",
       "import": "./dist/gitTypes.js"

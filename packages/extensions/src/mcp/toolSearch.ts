@@ -1,48 +1,78 @@
 import type { McpToolInfo } from './types'
 
-// Deliberately small, inspectable vocabulary. These are lexical aliases, not
-// translations of arbitrary intent or a promise that a tool can do the task.
-const aliasGroups = [
-  ['search', 'find', 'lookup', '搜索', '检索', '查找'],
-  ['email', 'emails', 'mail', 'inbox', '邮件', '邮箱', '收件箱'],
-  ['calendar', 'calendars', 'agenda', '日历', '日程'],
-  ['screenshot', 'screenshots', '截屏', '截图'],
-  ['browser', 'webpage', 'webpages', '浏览器', '网页'],
-  ['repository', 'repositories', 'repo', 'codebase', '仓库', '代码库'],
-  ['issue', 'issues', 'ticket', 'tickets', '工单', '问题单'],
-  ['security', 'sec', 'audit', 'vuln', 'vulnerability', '安全', '审计', '漏洞'],
-  ['codec', 'decode', 'encode', 'crypto', 'jwt', 'hash', '编码', '解码', '加密', '令牌'],
-  ['log', 'diagnostics', 'trace', '日志', '诊断', '追踪'],
-] as const
-const aliases = new Map<string, string>(aliasGroups.flatMap(group => group.map(term => [term, group[0]] as const)))
-// ICU word segmentation can split domain words such as 工单 or 截屏. Match
-// only the explicit Han vocabulary first, longest phrase first.
-const hanAliases = new RegExp([...aliases.keys()].filter(term => /\p{Script=Han}/u.test(term)).sort((a, b) => b.length - a.length).join('|'), 'gu')
-const stopwords = new Set(['a', 'an', 'the', 'please', 'could', 'would', 'can', 'you', 'my', 'me', 'for', 'to', 'of', 'in', 'on', 'and', 'with', '帮', '帮我', '请', '一下', '一个', '我的', '我', '给'])
-const segmenter = new Intl.Segmenter('en', { granularity: 'word' })
-function terms(text: string): Set<string> {
-  const normalized = text.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/_/g, ' ').normalize('NFKC').toLowerCase()
-    .replace(hanAliases, term => ` ${aliases.get(term)} `)
-  return new Set([...segmenter.segment(normalized)]
-    .filter(segment => segment.isWordLike && !stopwords.has(segment.segment))
-    .map(segment => aliases.get(segment.segment) ?? segment.segment))
+const TOKEN_PATTERN = /\p{Script=Han}|(?:(?![_\p{Script=Han}])[\p{L}\p{N}])+/gu
+
+function normalizeText(text: string): string {
+  return text.normalize('NFKC').toLowerCase()
+}
+
+function tokenize(text: string): Set<string> {
+  const expanded = text
+    .normalize('NFKC')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .toLowerCase()
+  const out = new Set<string>()
+  for (const match of expanded.matchAll(TOKEN_PATTERN)) {
+    if (match[0]) out.add(match[0])
+  }
+  return out
 }
 
 export function searchMcpTools(tools: readonly McpToolInfo[], query: string, limit = 8): McpToolInfo[] {
-  const queryTerms = [...terms(query)]
+  const queryTerms = [...tokenize(query)]
   if (queryTerms.length === 0) return []
+  const normalizedQuery = normalizeText(query).trim()
   const cap = Number.isFinite(limit) ? Math.max(1, Math.min(20, Math.floor(limit))) : 8
-  const documents = tools.map(tool => ({ tool,
-    name: terms(`${tool.serverName} ${tool.name}`),
-    body: terms(`${tool.description} ${tool.instructions || ''} ${JSON.stringify(tool.inputSchema || {})}`),
-  }))
+
+  const documents = tools.map(tool => {
+    const nameRaw = `${tool.serverName} ${tool.name}`
+    const schemaProps = tool.inputSchema && typeof tool.inputSchema.properties === 'object' && tool.inputSchema.properties !== null
+      ? Object.keys(tool.inputSchema.properties as Record<string, unknown>).join(' ')
+      : ''
+    const descRaw = [tool.description, tool.instructions, schemaProps].filter(Boolean).join(' ')
+    return {
+      tool,
+      nameText: normalizeText(nameRaw),
+      descText: normalizeText(descRaw),
+      nameTokens: tokenize(nameRaw),
+      descTokens: tokenize(descRaw),
+    }
+  })
+
   const weights = new Map(queryTerms.map(term => {
-    const frequency = documents.filter(document => document.name.has(term) || document.body.has(term)).length
+    const allowSubstring = term.length >= 2
+    const frequency = documents.filter(doc => (
+      doc.nameTokens.has(term)
+      || doc.descTokens.has(term)
+      || (allowSubstring && (doc.nameText.includes(term) || doc.descText.includes(term)))
+    )).length
     return [term, Math.log(1 + (documents.length + 0.5) / (frequency + 0.5))]
   }))
-  return documents.map(document => ({ tool: document.tool,
-    score: queryTerms.reduce((total, term) => total + (document.name.has(term) ? 3 : document.body.has(term) ? 1 : 0) * weights.get(term)!, 0),
-  })).filter(entry => entry.score > 0)
+
+  return documents.map(doc => {
+    let score = 0
+    for (const term of queryTerms) {
+      const idf = weights.get(term)!
+      const allowSubstring = term.length >= 2
+      const termScore = doc.nameTokens.has(term)
+        ? 3
+        : allowSubstring && doc.nameText.includes(term)
+          ? 1.5
+          : doc.descTokens.has(term)
+            ? 1
+            : allowSubstring && doc.descText.includes(term)
+              ? 0.5
+              : 0
+      score += termScore * idf
+    }
+    if (normalizedQuery.length >= 2 && score > 0) {
+      if (doc.nameText.includes(normalizedQuery)) score += 2
+      else if (doc.descText.includes(normalizedQuery)) score += 0.5
+    }
+    return { tool: doc.tool, score }
+  }).filter(entry => entry.score > 0)
     .sort((a, b) => b.score - a.score || (a.tool.name < b.tool.name ? -1 : a.tool.name > b.tool.name ? 1 : 0))
-    .slice(0, cap).map(entry => entry.tool)
+    .slice(0, cap)
+    .map(entry => entry.tool)
 }

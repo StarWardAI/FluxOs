@@ -7,30 +7,22 @@
     { "name": "repo__search_code", "serverName": "repo", "description": "Search repository source code by symbol or pattern", "inputSchema": { "type": "object", "properties": { "pattern": { "type": "string" } } } },
     { "name": "issues__list_tickets", "serverName": "issues", "description": "List issue tracker tickets", "inputSchema": { "type": "object", "properties": {} } },
     { "name": "docs__fetch_document", "serverName": "docs", "description": "Read document content by URL", "inputSchema": { "type": "object", "properties": { "url": { "type": "string" } } } },
-    { "name": "drive__list_files", "serverName": "drive", "description": "List files in a folder", "inputSchema": { "type": "object", "properties": { "folder": { "type": "string" } } } }
+    { "name": "feishu__list_events", "serverName": "feishu", "description": "查询飞书日历会议安排", "inputSchema": { "type": "object", "properties": {} } }
   ],
   "queries": [
-    { "query": "search email inbox", "expected": "mail__search_messages", "kind": "english" },
-    { "query": "帮我查找邮件", "expected": "mail__search_messages", "kind": "chinese" },
-    { "query": "find emails by sender", "expected": "mail__search_messages", "kind": "synonym" },
-    { "query": "lookup inbox subject", "expected": "mail__search_messages", "kind": "synonym" },
-    { "query": "create calendar event", "expected": "calendar__create_event", "kind": "english" },
-    { "query": "请查一下我的日程", "expected": null, "kind": "unsupported_intent_with_lexical_overlap" },
-    { "query": "日历活动", "expected": "calendar__create_event", "kind": "chinese" },
-    { "query": "agenda event", "expected": "calendar__create_event", "kind": "synonym" },
-    { "query": "浏览器截图", "expected": "browser__take_screenshot", "kind": "chinese" },
-    { "query": "请截屏", "expected": "browser__take_screenshot", "kind": "synonym" },
-    { "query": "capture webpage", "expected": "browser__take_screenshot", "kind": "english" },
-    { "query": "search codebase", "expected": "repo__search_code", "kind": "synonym" },
-    { "query": "仓库代码检索", "expected": "repo__search_code", "kind": "chinese" },
-    { "query": "repository symbol", "expected": "repo__search_code", "kind": "english" },
-    { "query": "工单", "expected": "issues__list_tickets", "kind": "chinese" },
-    { "query": "ticket tracker", "expected": "issues__list_tickets", "kind": "synonym" },
-    { "query": "read document", "expected": "docs__fetch_document", "kind": "english" },
-    { "query": "list folder files", "expected": "drive__list_files", "kind": "english" },
+    { "query": "search email inbox", "expected": "mail__search_messages", "kind": "token_match" },
+    { "query": "searchMessages", "expected": "mail__search_messages", "kind": "camel_case" },
+    { "query": "take-screenshot", "expected": "browser__take_screenshot", "kind": "kebab_case" },
+    { "query": "browser__take_screenshot", "expected": "browser__take_screenshot", "kind": "snake_case" },
+    { "query": "screen", "expected": "browser__take_screenshot", "kind": "substring" },
+    { "query": "create calendar event", "expected": "calendar__create_event", "kind": "token_match" },
+    { "query": "repository symbol", "expected": "repo__search_code", "kind": "description_match" },
+    { "query": "listTickets", "expected": "issues__list_tickets", "kind": "camel_case" },
+    { "query": "fetch_document", "expected": "docs__fetch_document", "kind": "identifier" },
+    { "query": "飞书日历", "expected": "feishu__list_events", "kind": "cjk" },
+    { "query": "会议安排", "expected": "feishu__list_events", "kind": "cjk_substring" },
     { "query": "帮我冲一杯咖啡", "expected": null, "kind": "out_of_domain" },
     { "query": "weather forecast", "expected": null, "kind": "out_of_domain" },
-    { "query": "!!!", "expected": null, "kind": "empty_terms" },
-    { "query": "calculate calendar cost", "expected": null, "kind": "unsupported_intent_with_lexical_overlap" }
+    { "query": "!!!", "expected": null, "kind": "empty_terms" }
   ]
 }

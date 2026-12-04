@@ -43,18 +43,6 @@
       "types": "./dist/contextPolicy.d.ts",
       "import": "./dist/contextPolicy.js"
     },
-    "./factLedger": {
-      "types": "./dist/factLedger.d.ts",
-      "import": "./dist/factLedger.js"
-    },
-    "./loopDetector": {
-      "types": "./dist/loopDetector.d.ts",
-      "import": "./dist/loopDetector.js"
-    },
-    "./persona/voiceProfile": {
-      "types": "./dist/persona/voiceProfile.d.ts",
-      "import": "./dist/persona/voiceProfile.js"
-    },
     "./runtime/agentContextCoordinator": {
       "types": "./dist/runtime/agentContextCoordinator.d.ts",
       "import": "./dist/runtime/agentContextCoordinator.js"
@@ -163,10 +151,6 @@
       "types": "./dist/toolExecutionLedger.d.ts",
       "import": "./dist/toolExecutionLedger.js"
     },
-    "./turnStrategy": {
-      "types": "./dist/turnStrategy.d.ts",
-      "import": "./dist/turnStrategy.js"
-    },
     "./workExecutionTracker": {
       "types": "./dist/workExecutionTracker.d.ts",
       "import": "./dist/workExecutionTracker.js"
@@ -194,7 +178,6 @@
     "@fluxos/models": "*",
     "@fluxos/platform": "*",
     "@fluxos/presentation": "*",
-    "@fluxos/tools": "*",
-    "saxes": "6.0.0"
+    "@fluxos/tools": "*"
   }
 }

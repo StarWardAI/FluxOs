@@ -13,7 +13,7 @@ function initTempGitRepo(): string {
   return dir
 }
 
-describe('Live git commit Staged Credential Firewall (SPEC-25 §2.4)', () => {
+describe('Live git commit Staged Credential Firewall', () => {
   it('ignores git commit substrings inside echo / grep strings without spawning blocking checks', () => {
     const dir = initTempGitRepo()
     try {

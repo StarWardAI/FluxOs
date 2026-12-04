@@ -8,7 +8,7 @@ function makeTempHome(prefix: string): string {
   return realpathSync.native(mkdtempSync(join(tmpdir(), prefix)))
 }
 
-describe('ShellSnapshotManager (SPEC-24 §2.2)', () => {
+describe('ShellSnapshotManager', () => {
   it(' builds fast non-login shell args when snapshot is available and falls back to -lc otherwise', () => {
     expect(getFastShellExecutionArgs('/bin/zsh', 'echo hi', true, 'darwin')).toEqual({
       shell: '/bin/zsh',

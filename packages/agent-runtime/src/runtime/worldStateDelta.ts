@@ -35,7 +35,7 @@ function sha256(text: string): string {
 /**
  * Strips redundant outer XML wrappers (such as `<workspace_memory>...</workspace_memory>`
  * or `<workspace_instructions>...</workspace_instructions>`) so sections inside
- * `<system-reminder>` never suffer from double tag nesting (`SPEC-21` §1.1 & §2.1).
+ * `<system-reminder>` never suffer from double tag nesting.
  */
 export function normalizeWorldStateSectionContent(
   section: WorldStateSectionKey,
@@ -68,7 +68,7 @@ export function normalizeWorldStateSectionContent(
 }
 
 /**
- * Incremental SHA-256 environment state machine (`SPEC-21` §2.1).
+ * Incremental SHA-256 environment state machine.
  *
  * Emits a clean `<system-reminder>` synthetic block on Turn 1 and **0 bytes**
  * on subsequent turns unless one or more tracked dimensions actually changed,

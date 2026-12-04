@@ -27,7 +27,7 @@ afterEach(() => {
   }
 })
 
-describe('ToolOutputStore real disk spill & >7-day async GC (SPEC-20)', () => {
+describe('ToolOutputStore real disk spill & >7-day async GC', () => {
   it('writes full multi-MB outputs atomically to session-<hash>/<callId>-<safeTool>.log with 0o700/0o600 permissions', () => {
     const customSpillRoot = mkdtempSync(join(tmpdir(), 'fluxos-spill-unit-'))
     tempDirs.push(customSpillRoot)

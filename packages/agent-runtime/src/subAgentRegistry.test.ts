@@ -63,7 +63,7 @@ describe('subagent registry isolation', () => {
       label: 'Reviewer',
       modelTier: 'balanced',
       thinking: 'high',
-      allowedTools: ['read_file', 'search_content', 'search_files', 'list_directory', 'code_navigation', 'repo_map'],
+      allowedTools: ['read_file', 'search_content', 'search_files', 'list_directory', 'code_navigation'],
     })
     expect(reviewer.systemPrompt).toMatch(/line/i)
 
@@ -75,7 +75,7 @@ describe('subagent registry isolation', () => {
       thinking: 'disabled',
     })
     expect(verifier.allowedTools).toContain('run_command')
-    expect(verifier.allowedTools).toContain('discover_tests')
+    expect(verifier.allowedTools).not.toContain('discover_tests')
     expect(verifier.allowedTools).not.toContain('write_file')
     expect(verifier.allowedTools).not.toContain('edit_file')
 
@@ -95,7 +95,7 @@ describe('subagent registry isolation', () => {
   })
 })
 
-describe('zero-hardcoded-ID dynamic subagent model routing (SPEC-12)', () => {
+describe('subagent model routing', () => {
   it('inherits parentModel by default when no catalog or subAgentModels override is configured (100% KV-cache safe)', () => {
     const explorer = getSubAgentDefinition('explorer')!
     const verifier = getSubAgentDefinition('verifier')!
@@ -162,12 +162,11 @@ describe('zero-hardcoded-ID dynamic subagent model routing (SPEC-12)', () => {
     ).toEqual({ model: 'gpt-6.2-astra', tier: 'balanced', inheritedParentModel: true })
   })
 
-  it('dynamically selects same-or-newer generation siblings from live availablePresets and strictly rejects older generations', () => {
+  it('inherits parentModel when availablePresets are present without explicit subAgentModels overrides, and attaches catalog metadata when configured', () => {
     const explorer = getSubAgentDefinition('explorer')!
     const reviewer = getSubAgentDefinition('reviewer')!
     const verifier = getSubAgentDefinition('verifier')!
 
-    // Exact generation + variant stem match (`gpt-6.2-astra` -> `gpt-6.2-astra-mini`)
     expect(
       resolveSubAgentModel({
         definition: explorer,
@@ -175,19 +174,8 @@ describe('zero-hardcoded-ID dynamic subagent model routing (SPEC-12)', () => {
         parentModel: 'gpt-6.2-astra',
         availablePresets: ['gpt-6.2-astra', 'gpt-6.2-mini', 'gpt-6.2-astra-mini', 'gpt-5-mini'],
       }),
-    ).toEqual({ model: 'gpt-6.2-astra-mini', tier: 'fast', inheritedParentModel: false })
-
-    // Cross-generation guard: NEVER downgrades `gpt-6.2-astra` to legacy `gpt-5-mini` or `gpt-4o-mini`
-    expect(
-      resolveSubAgentModel({
-        definition: explorer,
-        parentProvider: 'openai',
-        parentModel: 'gpt-6.2-astra',
-        availablePresets: ['gpt-6.2-astra', 'gpt-6.0-mini', 'gpt-5-mini', 'gpt-4o-mini'],
-      }),
     ).toEqual({ model: 'gpt-6.2-astra', tier: 'fast', inheritedParentModel: true })
 
-    // Anthropic generation-aware balanced + fast selection (`5-5` ignores legacy `4-x` siblings)
     const claudeCatalog = ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-haiku-4-5']
     expect(
       resolveSubAgentModel({
@@ -196,7 +184,7 @@ describe('zero-hardcoded-ID dynamic subagent model routing (SPEC-12)', () => {
         parentModel: 'claude-opus-5-5',
         availablePresets: claudeCatalog,
       }),
-    ).toEqual({ model: 'claude-sonnet-5-5', tier: 'balanced', inheritedParentModel: false })
+    ).toEqual({ model: 'claude-opus-5-5', tier: 'balanced', inheritedParentModel: true })
 
     expect(
       resolveSubAgentModel({
@@ -205,16 +193,16 @@ describe('zero-hardcoded-ID dynamic subagent model routing (SPEC-12)', () => {
         parentModel: 'claude-opus-5-5',
         availablePresets: claudeCatalog,
       }),
-    ).toEqual({ model: 'claude-haiku-5-5', tier: 'fast', inheritedParentModel: false })
+    ).toEqual({ model: 'claude-opus-5-5', tier: 'fast', inheritedParentModel: true })
 
-    // Propagates catalog capabilities & limits when switching models, skipping tool-less models
+    // Propagates catalog capabilities & limits when switching models via subAgentModels
     expect(
       resolveSubAgentModel({
         definition: explorer,
         parentProvider: 'deepseek',
         parentModel: 'deepseek-v5-pro',
+        subAgentModels: { fast: 'deepseek-v5-flash' },
         availablePresets: [
-          { model: 'deepseek-v5-lite-notools', capabilities: { tools: false } },
           {
             model: 'deepseek-v5-flash',
             capabilities: { tools: true, reasoning: false },
@@ -244,6 +232,7 @@ describe('zero-hardcoded-ID dynamic subagent model routing (SPEC-12)', () => {
         parentProvider: 'openai',
         parentModel: 'gpt-6.2-astra',
         explicitModelTier: 'fast',
+        subAgentModels: { fast: 'gpt-6.2-astra-mini' },
         availablePresets: ['gpt-6.2-astra', 'gpt-6.2-astra-mini'],
       }),
     ).toEqual({ model: 'gpt-6.2-astra-mini', tier: 'fast', inheritedParentModel: false })

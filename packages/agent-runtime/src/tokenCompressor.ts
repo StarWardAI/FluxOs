@@ -1,13 +1,11 @@
 /**
- * Non-destructive tool_result compression & 50/50 Head+Tail preservation (`SPEC-20`).
+ * Non-destructive tool_result compression & 50/50 Head+Tail preservation.
  *
  * Design invariants:
  * - Zero middle keyword-selective deletion: never strip middle Python/Rust/Go/C++
  *   test assertions, compiler frames, or tracebacks based on JS syntax heuristics.
  * - Deterministic UTF-16 surrogate-safe, line-aligned 50% head + 50% tail budget
  *   with an explicit `\n\n[... omitted N chars (M lines) ...]\n\n` marker.
- * - `search_content` aggregation supports both `path:line: text` and `path:line\ntext`
- *   formats (`retrievalResults.ts`) and falls back to 50/50 head+tail when needed.
  */
 
 const MIN_TEXT_FOR_COMPRESSION = 800
@@ -26,7 +24,7 @@ export interface CompressionReport {
   originalLength: number
   compressedLength: number
   ratio: number
-  method: 'skipped' | 'line_prune' | 'span_fold' | 'search_aggregate'
+  method: 'skipped' | 'line_prune' | 'span_fold'
 }
 
 export interface HeadTailTruncationResult {
@@ -180,9 +178,6 @@ export function compressToolResult(
   }
 
   switch (toolName) {
-    case 'search_content':
-    case 'grep':
-      return searchAggregateCompress(output, options)
     case 'read_file':
     case 'read_file_range':
       return headTailCompress(output, options, 'span_fold')
@@ -216,123 +211,6 @@ function headTailCompress(
     }
   }
   return buildReport(text, truncated.text, method)
-}
-
-const METADATA_LINE_PREFIX_RE = /^(?:Scope:|Returned \d+|No results in this page\.|Capture started:|More captured results available\.|Results are incomplete\.|\[Text preview shortened)/
-const INLINE_HIT_RE = /^([^\s:][^:\r\n]*?):(\d+):(.*)$/
-const DOT_HIT_RE = /^([^\s·][^·\r\n]*?)\s*·\s*L(\d+)\b/
-const MULTILINE_HIT_HEADER_RE = /^([^\s:][^:\r\n]*?):(\d+)$/
-const URL_SCHEME_RE = /^(?:https?|ftp|file|ws|wss)$/i
-
-function isLikelyPathToken(candidate: string): boolean {
-  if (!candidate || URL_SCHEME_RE.test(candidate)) return false
-  return candidate.includes('/') || candidate.includes('\\') || candidate.includes('.')
-}
-
-/**
- * Aggregates `search_content` results across both `path:line: text` and
- * `path:line\ntext` (`retrievalResults.ts`) formats, keeping up to K hits per file
- * and applying 50/50 head+tail preservation if the summary still exceeds `maxChars`.
- */
-function searchAggregateCompress(text: string, options: CompressOptions): CompressionReport {
-  const lines = text.split(/\r?\n/)
-  const byFile = new Map<string, string[]>()
-  const headerLines: string[] = []
-  const footerLines: string[] = []
-  let seenAnyHit = false
-
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i]!
-    if (METADATA_LINE_PREFIX_RE.test(line)) {
-      if (!seenAnyHit) headerLines.push(line)
-      else footerLines.push(line)
-      continue
-    }
-
-    const inlineMatch = INLINE_HIT_RE.exec(line)
-    if (inlineMatch && isLikelyPathToken(inlineMatch[1]!)) {
-      seenAnyHit = true
-      const file = inlineMatch[1]!
-      const list = byFile.get(file) ?? []
-      list.push(line)
-      byFile.set(file, list)
-      continue
-    }
-
-    const dotMatch = DOT_HIT_RE.exec(line)
-    if (dotMatch && isLikelyPathToken(dotMatch[1]!.trim())) {
-      seenAnyHit = true
-      const file = dotMatch[1]!.trim()
-      const list = byFile.get(file) ?? []
-      list.push(line)
-      byFile.set(file, list)
-      continue
-    }
-
-    const multiHeader = MULTILINE_HIT_HEADER_RE.exec(line)
-    if (multiHeader && isLikelyPathToken(multiHeader[1]!) && i + 1 < lines.length) {
-      seenAnyHit = true
-      const file = multiHeader[1]!
-      const blockLines = [line]
-      while (i + 1 < lines.length) {
-        const nextLine = lines[i + 1]!
-        if (METADATA_LINE_PREFIX_RE.test(nextLine)) break
-        const nextInline = INLINE_HIT_RE.exec(nextLine)
-        if (nextInline && isLikelyPathToken(nextInline[1]!)) break
-        const nextDot = DOT_HIT_RE.exec(nextLine)
-        if (nextDot && isLikelyPathToken(nextDot[1]!.trim())) break
-        const nextMulti = MULTILINE_HIT_HEADER_RE.exec(nextLine)
-        if (nextMulti && isLikelyPathToken(nextMulti[1]!)) break
-        blockLines.push(nextLine)
-        i += 1
-      }
-      const list = byFile.get(file) ?? []
-      list.push(blockLines.join('\n'))
-      byFile.set(file, list)
-      continue
-    }
-
-    if (!seenAnyHit) headerLines.push(line)
-    else footerLines.push(line)
-  }
-
-  if (byFile.size === 0) {
-    return headTailCompress(text, options, 'line_prune')
-  }
-
-  const maxPerFile = 3
-  const keptBlocks: string[] = []
-  const filesCount = byFile.size
-  const hitsCount = Array.from(byFile.values()).reduce((sum, arr) => sum + arr.length, 0)
-  keptBlocks.push(`<search_summary>${hitsCount} matches across ${filesCount} file${filesCount === 1 ? '' : 's'}</search_summary>`)
-  if (headerLines.length > 0) {
-    keptBlocks.push(...headerLines.filter(Boolean).slice(0, 2))
-  }
-  for (const [file, hits] of byFile) {
-    keptBlocks.push(...hits.slice(0, maxPerFile))
-    if (hits.length > maxPerFile) {
-      const remaining = hits.length - maxPerFile
-      keptBlocks.push(`  … ${remaining} more match${remaining === 1 ? '' : 'es'} in ${file}`)
-    }
-  }
-  if (footerLines.length > 0) {
-    keptBlocks.push(...footerLines.filter(Boolean).slice(-3))
-  }
-
-  let compressed = keptBlocks.join('\n')
-  if (options.maxChars && compressed.length > options.maxChars) {
-    compressed = truncateHeadTailUtf16(compressed, options.maxChars).text
-  }
-  if (compressed.length >= text.length && (!options.maxChars || text.length <= options.maxChars)) {
-    return {
-      compressed: text,
-      originalLength: text.length,
-      compressedLength: text.length,
-      ratio: 1,
-      method: 'skipped',
-    }
-  }
-  return buildReport(text, compressed, 'search_aggregate')
 }
 
 function buildReport(

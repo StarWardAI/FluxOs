@@ -9,7 +9,7 @@ import { anthropicAdapter, resetAnthropicThinkingPrefixBindings } from './anthro
 import { openAIChatAdapter } from './openAIChatAdapter'
 import { openAIResponsesAdapter } from './openAIResponsesAdapter'
 
-describe('DeepSeek multi-step reasoning_content preservation and historical stripping (SPEC-10)', () => {
+describe('DeepSeek multi-step reasoning_content preservation and historical stripping', () => {
   it('strips reasoning_content before the last genuine user message while preserving it across active multi-step tool loops', () => {
     const messages = normalizeOpenAIToolMessages([
       { role: 'system', content: 'You are FluxAgent.' },
@@ -223,7 +223,7 @@ describe('DeepSeek multi-step reasoning_content preservation and historical stri
     expect(prepared.body.prompt_cache_retention).toBe('24h')
   })
 
-  it('retains active-run reasoning_content across mid-run <model_context>, <system-reminder>, <fact_ledger_gate>, and <subagent_completions> synthetic turns while stripping isSyntheticContext from the wire (SPEC-18)', () => {
+  it('retains active-run reasoning_content across mid-run <model_context>, <system-reminder>, <fact_ledger_gate>, and <subagent_completions> synthetic turns while stripping isSyntheticContext from the wire', () => {
     const baseTurns: AgentTurn[] = [
       { id: 'u_hist', role: 'user', content: 'Summarize README', timestamp: 1 },
       {
@@ -343,7 +343,7 @@ describe('DeepSeek multi-step reasoning_content preservation and historical stri
     expect(assistants[2]).toMatchObject({ role: 'assistant', reasoning_content: '' })
   })
 
-  it('prepares DeepSeek /anthropic endpoint with x-api-key, thinking enabled + output_config effort, no eager_input_streaming, and stale signature self-healing (SPEC-18)', async () => {
+  it('prepares DeepSeek /anthropic endpoint with x-api-key, thinking enabled + output_config effort, no eager_input_streaming, and stale signature self-healing', async () => {
     resetAnthropicThinkingPrefixBindings()
 
     const externalTool = {
@@ -492,7 +492,7 @@ describe('DeepSeek multi-step reasoning_content preservation and historical stri
     expect(JSON.stringify(sentPayloads[1]?.messages)).toContain('"type":"tool_use"')
   })
 
-  it('preserves active-run reasoning_content across tool loops for custom models advertising interleavedReasoningField: reasoning_content (SPEC-23)', () => {
+  it('preserves active-run reasoning_content across tool loops for custom models advertising interleavedReasoningField: reasoning_content', () => {
     const turns: AgentTurn[] = [
       { id: 'u1', role: 'user', content: 'Previous turn', timestamp: 1 },
       {

@@ -68,8 +68,6 @@ export interface ToolPermissionAndHookGateHost {
   resolveToolDefinition(name: string): AgentTool | undefined
   workflowBlockedToolMessage(toolCall: ToolCall): string | undefined
   outputSourceScope(): string
-  recordToolUsage(name: string, args: Record<string, unknown>): void
-  recordSuccessfulToolUsage(name: string, args: Record<string, unknown>, output: string): void
   buildDiffSnapshot(before: string, after: string): Partial<ChangeSummary>
   dispatchTool(name: string, args: Record<string, unknown>, toolCallId: string, operationSignal?: AbortSignal): Promise<ToolDispatchOutput>
   setRunState(phase: AgentRunPhase, options?: Pick<AgentRunState, 'detail' | 'activeTool' | 'recoverable'>): void
@@ -284,8 +282,7 @@ export class ToolPermissionAndHookGate {
     if (output.length <= maxResultChars) return result
 
     const privateComputerOutput = isBuiltInComputerTool(toolCall.name)
-    const logSource = data?.kind === 'command' ? data.verification?.logSource : undefined
-    const storedSource = !privateComputerOutput && !logSource
+    const storedSource = !privateComputerOutput
       ? this.host.getToolOutputStore().save(output, toolCall, this.host.outputSourceScope())
       : undefined
     if (storedSource) {
@@ -295,7 +292,6 @@ export class ToolPermissionAndHookGate {
     if (privateComputerOutput || data?.kind === 'patch') {
       const legacySourceNotice = storedSource
         ? ` Read the immutable original using read_tool_result(source_id="${storedSource.id}", offset=0); expiresAt=${storedSource.expiresAt}.`
-        : logSource ? ` Read the retained command log using read_tool_result(source_id="${logSource}", offset=0).`
         : privateComputerOutput ? ' Computer evidence is ephemeral and is not retained by the generic source reader. Observe the application again.'
         : ' No full output snapshot was retained within the source budget. Use a narrower query or the original file/log reader.'
       const specialNotice = data?.kind === 'patch'
@@ -345,11 +341,9 @@ export class ToolPermissionAndHookGate {
     const omittedTotal = Math.max(1, output.length - bodyText.length)
     const spillFooter = storedSource?.spillPath
       ? `\n\n(Omitted ${omittedTotal} chars. Full output saved to: ${storedSource.spillPath}. Use search_content or read_file with offset/limit on this path to inspect.)`
-      : logSource
-        ? `\n\n(Omitted ${omittedTotal} chars. Read the retained command log using read_tool_result(source_id="${logSource}", offset=0).)`
-        : storedSource
-          ? `\n\n(Omitted ${omittedTotal} chars. Read the immutable original using read_tool_result(source_id="${storedSource.id}", offset=0).)`
-          : `\n\n(Omitted ${omittedTotal} chars. No full output snapshot was retained within the source budget.)`
+      : storedSource
+        ? `\n\n(Omitted ${omittedTotal} chars. Read the immutable original using read_tool_result(source_id="${storedSource.id}", offset=0).)`
+        : `\n\n(Omitted ${omittedTotal} chars. No full output snapshot was retained within the source budget.)`
 
     if (bodyText.length + spillFooter.length > maxResultChars) {
       let trimTo = Math.max(1, maxResultChars - spillFooter.length)
@@ -409,8 +403,6 @@ export class ToolPermissionAndHookGate {
   }
 
   async dispatchValidatedTool(toolCall: ToolCall, tool: AgentTool, operationSignal?: AbortSignal): Promise<ToolResult> {
-    this.host.recordToolUsage(toolCall.name, toolCall.arguments)
-
     const sanitizedArgs = this.stripNullOptionalToolArguments(tool, toolCall.arguments)
     const executionArgs = toolCall.name === 'run_command'
       ? { ...sanitizedArgs, approved: true }
@@ -989,10 +981,6 @@ export class ToolPermissionAndHookGate {
       }
     }
     const rawResult = await this.dispatchValidatedTool(toolCall, resolvedTool, signal)
-    const bounded = this.boundToolResult(toolCall, rawResult)
-    if (toolResultExecutionStatus(bounded) === 'completed') {
-      this.host.recordSuccessfulToolUsage(toolCall.name, toolCall.arguments, bounded.output)
-    }
-    return bounded
+    return this.boundToolResult(toolCall, rawResult)
   }
 }

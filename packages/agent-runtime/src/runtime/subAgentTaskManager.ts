@@ -152,12 +152,6 @@ export interface SubAgentTaskManagerOptions {
 const TERMINAL_STATUSES = new Set<RuntimeTaskStatus>(['completed', 'failed', 'stopped', 'interrupted', 'orphaned'])
 const DEFAULT_MAX_TRANSCRIPT_EVENT_BYTES = 512 * 1024
 const DEFAULT_MAX_RETAINED_TASKS = 128
-const VALID_RECEIPT_VERIFICATION_STATUSES = new Set<SubAgentHandoffReceipt['verificationStatus']>([
-  'verified',
-  'stale_after_edit',
-  'failed',
-  'none',
-])
 
 function normalizeHandoffReceipt(raw: unknown): SubAgentHandoffReceipt | undefined {
   if (!raw || typeof raw !== 'object') return undefined
@@ -165,17 +159,6 @@ function normalizeHandoffReceipt(raw: unknown): SubAgentHandoffReceipt | undefin
   const changedFiles = Array.isArray(value.changedFiles)
     ? value.changedFiles.filter((file): file is string => typeof file === 'string')
     : []
-  const rawStatus = value.verificationStatus
-  const verificationStatus: SubAgentHandoffReceipt['verificationStatus'] =
-    typeof rawStatus === 'string' && VALID_RECEIPT_VERIFICATION_STATUSES.has(rawStatus as SubAgentHandoffReceipt['verificationStatus'])
-      ? (rawStatus as SubAgentHandoffReceipt['verificationStatus'])
-      : 'none'
-  const verificationSummary = typeof value.verificationSummary === 'string' && value.verificationSummary.length > 0
-    ? value.verificationSummary
-    : undefined
-  const deadEndsCount = Number.isFinite(Number(value.deadEndsCount))
-    ? Math.max(0, Math.floor(Number(value.deadEndsCount)))
-    : 0
   let worktree: SubAgentHandoffReceipt['worktree']
   if (value.worktree && typeof value.worktree === 'object') {
     const wt = value.worktree as Record<string, unknown>
@@ -189,9 +172,6 @@ function normalizeHandoffReceipt(raw: unknown): SubAgentHandoffReceipt | undefin
   }
   return {
     changedFiles,
-    verificationStatus,
-    ...(verificationSummary !== undefined ? { verificationSummary } : {}),
-    deadEndsCount,
     ...(worktree ? { worktree } : {}),
   }
 }

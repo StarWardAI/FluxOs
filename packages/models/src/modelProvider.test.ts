@@ -285,7 +285,7 @@ describe('independent model provider adapters', () => {
     }
   })
 
-  it.each(protocols)('%s clamps out-of-range max_tokens on HTTP 400 instead of deleting the token limit field (SPEC-22)', async protocol => {
+  it.each(protocols)('%s clamps out-of-range max_tokens on HTTP 400 instead of deleting the token limit field', async protocol => {
     const adapter = getModelProviderAdapter(protocol)
     const input = fixture()
     input.settings.maxTokens = 65_536
@@ -322,7 +322,7 @@ describe('independent model provider adapters', () => {
     expect(turn2Request.body[field]).toBe(expectedLearned)
   })
 
-  it('does not cache transient context-window overflow clamps as permanent model output limits (SPEC-23)', async () => {
+  it('does not cache transient context-window overflow clamps as permanent model output limits', async () => {
     const adapter = getModelProviderAdapter('openai_chat')
     const input = fixture()
     input.config.defaultModel = 'acme-stranger-64k'
@@ -346,7 +346,7 @@ describe('independent model provider adapters', () => {
     expect(getLearnedMaxOutputTokens(request.url, 'acme-stranger-64k')).toBeUndefined()
   })
 
-  it.each(protocols)('%s memoizes 400 unsupported optional parameters and proactively strips them on subsequent turns (SPEC-17)', async protocol => {
+  it.each(protocols)('%s memoizes 400 unsupported optional parameters and proactively strips them on subsequent turns', async protocol => {
     const adapter = getModelProviderAdapter(protocol)
     const input = fixture()
     input.config.defaultModel = `memoized-${protocol}-model`
@@ -377,7 +377,7 @@ describe('independent model provider adapters', () => {
     expect(turn2Bodies[0]?.temperature).toBeUndefined()
   })
 
-  it('does not permanently strip valid Anthropic thinking blocks after a single transient thinking.signature error (SPEC-17)', async () => {
+  it('does not permanently strip valid Anthropic thinking blocks after a single transient thinking.signature error', async () => {
     const adapter = getModelProviderAdapter('anthropic_messages')
     const input = fixture()
     input.config.provider = 'anthropic'
@@ -425,7 +425,7 @@ describe('independent model provider adapters', () => {
     expect(turn2Sent[0]).toContain('sig_turn_2_valid')
   })
 
-  it('preserves array items, enums, and OpenAI strict schema compliance in externalToolSchema for promoted built-in tools (SPEC-17)', () => {
+  it('preserves array items, enums, and OpenAI strict schema compliance in externalToolSchema for promoted built-in tools', () => {
     function assertValidArrayItems(node: unknown, path = 'root'): void {
       if (!node || typeof node !== 'object' || Array.isArray(node)) return
       const schema = node as Record<string, unknown>

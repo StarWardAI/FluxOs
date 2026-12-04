@@ -27,7 +27,7 @@ function makeTempDir(prefix: string): string {
   return dir
 }
 
-describe('SPEC-26 Windows Restricted Sandbox (windowsSandbox.ts)', () => {
+describe('Windows Restricted Sandbox (windowsSandbox.ts)', () => {
   it('detects PowerShell + icacls.exe on win32 and reports unavailable when missing or on non-win32', () => {
     expect(detectWindowsSandboxSupport({ platform: 'darwin' }).available).toBe(false)
 

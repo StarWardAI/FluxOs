@@ -34,7 +34,7 @@ function initGitRepo(): string {
   return repo
 }
 
-describe('SwarmTaskBoard, Heterogeneous Model Routing, Worktree Isolation & Child LRU Residency (SPEC-06)', () => {
+describe('SwarmTaskBoard, Heterogeneous Model Routing, Worktree Isolation & Child LRU Residency', () => {
   it('enforces DAG blockedBy readiness, rejects dependency cycles, and guarantees single-winner atomic task claiming', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'flux-swarm-board-'))
     tempDirs.push(dir)
@@ -90,12 +90,12 @@ describe('SwarmTaskBoard, Heterogeneous Model Routing, Worktree Isolation & Chil
     expect(reloaded.listPeerMessagesFor('reviewer')).toHaveLength(3)
   })
 
-  it('routes explorer dynamically via discovered catalog or subAgentModels while inheriting parentModel by default', () => {
+  it('routes explorer via configured subAgentModels while inheriting parentModel by default', () => {
     const explorer = getSubAgentDefinition('explorer')!
     const worker = getSubAgentDefinition('worker')!
     expect(explorer.modelTier).toBe('fast')
 
-    // Without catalog or override, inherits parentModel safely (zero fabricated model IDs)
+    // Without subAgentModels override, inherits parentModel safely
     expect(
       resolveSubAgentModel({
         definition: explorer,
@@ -104,12 +104,13 @@ describe('SwarmTaskBoard, Heterogeneous Model Routing, Worktree Isolation & Chil
       }),
     ).toEqual({ model: 'gpt-6.2-astra', tier: 'fast', inheritedParentModel: true })
 
-    // With live discovered catalog, selects same-generation fast sibling; worker inherits parent
+    // With configured subAgentModels.fast, explorer uses configured model while worker inherits parent
     expect(
       resolveSubAgentModel({
         definition: explorer,
         parentProvider: 'deepseek',
         parentModel: 'deepseek-v5-pro',
+        subAgentModels: { fast: 'deepseek-v5-flash' },
         availablePresets: ['deepseek-v5-pro', 'deepseek-v5-flash'],
       }),
     ).toEqual({ model: 'deepseek-v5-flash', tier: 'fast', inheritedParentModel: false })
@@ -119,11 +120,12 @@ describe('SwarmTaskBoard, Heterogeneous Model Routing, Worktree Isolation & Chil
         definition: worker,
         parentProvider: 'deepseek',
         parentModel: 'deepseek-v5-pro',
+        subAgentModels: { fast: 'deepseek-v5-flash' },
         availablePresets: ['deepseek-v5-pro', 'deepseek-v5-flash'],
       }),
     ).toEqual({ model: 'deepseek-v5-pro', tier: 'inherit', inheritedParentModel: true })
 
-    // Falls back to parentModel when no same-generation fast sibling exists in catalog
+    // Without subAgentModels, availablePresets alone does not guess model tiers from token names
     expect(
       resolveSubAgentModel({
         definition: explorer,
@@ -159,6 +161,7 @@ describe('SwarmTaskBoard, Heterogeneous Model Routing, Worktree Isolation & Chil
         apiKey: 'fixture',
         baseUrl: 'http://deepseek.fixture/v1',
         model: 'deepseek-v5-pro',
+        subAgentModels: { fast: 'deepseek-v5-flash' },
         contextWindow: 128_000,
         maxTokens: 4096,
         gitEnabled: false,
@@ -219,7 +222,7 @@ describe('SwarmTaskBoard, Heterogeneous Model Routing, Worktree Isolation & Chil
     const controller = runtime.engine.getChildAgentController()!
     await engine.dispatchTool('wait_agents', { agent_ids: [idAlpha, idBeta, idScout], mode: 'all', timeout_ms: 10_000 })
 
-    // Dynamic catalog routing: workers inherited deepseek-v5-pro; explorer selected deepseek-v5-flash from live catalog!
+    // Configured subAgentModels routing: workers inherited deepseek-v5-pro; explorer selected configured deepseek-v5-flash
     expect(observedModelsByConv.get(idAlpha)).toBe('deepseek-v5-pro')
     expect(observedModelsByConv.get(idBeta)).toBe('deepseek-v5-pro')
     expect(observedModelsByConv.get(idScout)).toBe('deepseek-v5-flash')
@@ -321,7 +324,7 @@ describe('SwarmTaskBoard, Heterogeneous Model Routing, Worktree Isolation & Chil
   })
 })
 
-describe('SwarmTaskBoard Deterministic DAG, Leases, Waves & Cursor Mailbox (SPEC-11)', () => {
+describe('SwarmTaskBoard Deterministic DAG, Leases, Waves & Cursor Mailbox', () => {
   it('atomically commits createTasksBatch DAGs, computes deterministic topological waves, and rejects cycles with zero partial commits', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'flux-swarm-spec11-'))
     tempDirs.push(dir)
@@ -506,7 +509,7 @@ describe('SwarmTaskBoard Deterministic DAG, Leases, Waves & Cursor Mailbox (SPEC
     expect(board.formatBoardBriefing('worker-api')).toBe(briefing)
   })
 
-  it('defaults claimNextReadyTask lease TTL to 5 minutes (DEFAULT_SWARM_LEASE_DURATION_MS) and supports numeric shorthand (SPEC-18)', async () => {
+  it('defaults claimNextReadyTask lease TTL to 5 minutes (DEFAULT_SWARM_LEASE_DURATION_MS) and supports numeric shorthand', async () => {
     expect(DEFAULT_SWARM_LEASE_DURATION_MS).toBe(5 * 60_000)
     const board = new SwarmTaskBoard()
     await board.createTasksBatch([
@@ -536,7 +539,7 @@ describe('SwarmTaskBoard Deterministic DAG, Leases, Waves & Cursor Mailbox (SPEC
     expect(reclaimed?.attemptCount).toBe(2)
   })
 
-  it('guards fork_context=true by locking onto parent model when explicitModel is omitted and dropping forkedTurns when explicitModel differs (SPEC-18)', async () => {
+  it('guards fork_context=true by locking onto parent model when explicitModel is omitted and dropping forkedTurns when explicitModel differs', async () => {
     const ws = realpathSync.native(mkdtempSync(join(tmpdir(), 'flux-fork-guard-')))
     tempDirs.push(ws)
     writeFileSync(join(ws, 'target.ts'), 'export const v = 1\n')
@@ -552,6 +555,7 @@ describe('SwarmTaskBoard Deterministic DAG, Leases, Waves & Cursor Mailbox (SPEC
         apiKey: 'fixture',
         baseUrl: 'http://deepseek.fixture/v1',
         model: 'deepseek-v5-pro',
+        subAgentModels: { fast: 'deepseek-v5-flash' },
         contextWindow: 128_000,
         maxTokens: 4096,
         gitEnabled: false,

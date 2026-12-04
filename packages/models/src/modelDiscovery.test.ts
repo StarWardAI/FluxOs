@@ -220,7 +220,7 @@ describe('model discovery', () => {
     })
   })
 
-  it('infers tools: true from DeepSeek api_capabilities.anthropic_messages.tool_update and uses 65,536 stranger default without static version regexes when models.dev is offline (SPEC-23)', async () => {
+  it('infers tools: true from DeepSeek api_capabilities.anthropic_messages.tool_update and uses 65,536 stranger default without static version regexes when models.dev is offline', async () => {
     const fetchMock = vi.fn(async (url: string | URL | Request) => {
       if (String(url) === 'https://models.dev/api.json') return jsonResponse({}, 404)
       return jsonResponse({
@@ -267,7 +267,7 @@ describe('model discovery', () => {
     expect(stranger.capabilities).toEqual({})
   })
 
-  it('extracts MIME modalities, temperatureSupported, interleavedReasoningField, v2 reasoning capabilities, and relay date/tag aliases from models.dev — including on 404 /v1/models and omitted configured models (SPEC-23)', async () => {
+  it('extracts MIME modalities, temperatureSupported, interleavedReasoningField, v2 reasoning capabilities, and relay date/tag aliases from models.dev — including on 404 /v1/models and omitted configured models', async () => {
     const modelsDevPayload = {
       anthropic: {
         models: {
@@ -430,7 +430,7 @@ describe('model discovery', () => {
     expect(relay404Result.models[0]?.capabilities?.interleavedReasoningField).toBe('reasoning_content')
   })
 
-  it('revalidates expired models.dev cache with If-None-Match and reuses cached payload on HTTP 304 without re-downloading (SPEC-23)', async () => {
+  it('revalidates expired models.dev cache with If-None-Match and reuses cached payload on HTTP 304 without re-downloading', async () => {
     const cacheFile = join(configDir, 'cache', 'models-dev.json')
     let modelsDevCalls = 0
     const fetchMock = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {

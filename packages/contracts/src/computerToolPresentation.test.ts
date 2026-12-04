@@ -63,6 +63,9 @@ describe('computer tool product presentation', () => {
     expect(inferComputerActionSafetyClass('computer__click', {
       description: '确认付款',
       safety_class: 'routine',
+    })).toBe('routine')
+    expect(inferComputerActionSafetyClass('computer__click', {
+      safety_class: 'payment',
     })).toBe('payment')
 
     expect(describeComputerPermission('computer__type_text', {
@@ -132,12 +135,15 @@ describe('computer tool product presentation', () => {
     })
   })
 
-  it('detects credential and destructive signals even after oversized descriptions and Ctrl/Alt shortcuts', () => {
-    const longPadding = 'routine benign context '.repeat(80)
+  it('classifies mechanically by action and structured signals without prose regex scanning', () => {
     expect(describeComputerPermission('computer__click', {
-      description: longPadding,
       app_name: '1Password',
       target_label: 'Master Password',
+      ref: 'el_1',
+    })?.approvalLevel).toBe('policy')
+    expect(describeComputerPermission('computer__type_text', {
+      app_name: '1Password',
+      is_secure_field: true,
     })?.approvalLevel).toBe('deny')
     expect(describeComputerPermission('computer__press', {
       keys: ['Ctrl', 'w'],

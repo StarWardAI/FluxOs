@@ -38,7 +38,6 @@ export const MAX_READ_RANGE_SOURCE_VERSION_BYTES = 16 * 1024 * 1024
 export interface WorkspaceFileOpsContext {
   readonly workspaceRoot: string
   resolvePath(path: string, access?: FilesystemAccess): string
-  onFileMutation(safePath: string, operation: 'write' | 'delete', createdNewFile: boolean): void
 }
 
 function countSnapshotLines(text: string): number {
@@ -241,6 +240,7 @@ export async function writeWorkspaceFile(
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
     safePath = ctx.resolvePath(safePath, 'write')
     const existedBeforeWrite = existsSync(safePath)
+    void existedBeforeWrite
     const lockPath = join(dir, `.${basename(safePath)}.fluxagent-write.lock`)
     await writeFileAtomic(safePath, content, {
       lockPath,
@@ -258,7 +258,6 @@ export async function writeWorkspaceFile(
         }
       },
     })
-    ctx.onFileMutation(safePath, 'write', !existedBeforeWrite)
     return { success: true, mutation: 'committed' }
   } catch (e) {
     if (outcome.mutation !== 'committed' && metadata?.expectNotExists === true && (e as NodeJS.ErrnoException).code === 'EEXIST') {
@@ -291,7 +290,6 @@ export async function deleteWorkspaceFile(
       mutation = 'unknown'
       rmSync(safePath, { recursive: options?.recursive ?? false, force: true })
       mutation = 'committed'
-      ctx.onFileMutation(safePath, 'delete', false)
       return { success: true, mutation }
     })
   } catch (e) {
@@ -343,13 +341,9 @@ export async function moveWorkspaceFile(
       renameSync(safeSourcePath, safeDestinationPath)
       return { success: true }
     }
-    const moveRes = locks.length === 1
+    return locks.length === 1
       ? withFileLockSync(locks[0]!, runMove)
       : withFileLockSync(locks[0]!, () => withFileLockSync(locks[1]!, runMove))
-    if (moveRes.success) {
-      ctx.onFileMutation(safeDestinationPath, 'write', false)
-    }
-    return moveRes
   } catch (e) {
     return { success: false, error: String(e) }
   }

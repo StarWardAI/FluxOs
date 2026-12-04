@@ -3,7 +3,7 @@ import { SYSTEM_STATIC_BOUNDARY, splitSystemStaticBoundary } from '@fluxos/model
 import { countTextTokens } from '@fluxos/models/tokenCounter'
 import { buildSystemPrompt, resolveDefaultShell } from './systemPrompt'
 
-describe('buildSystemPrompt (SPEC-17)', () => {
+describe('buildSystemPrompt', () => {
   afterEach(() => {
     vi.useRealTimers()
   })
@@ -56,8 +56,8 @@ describe('buildSystemPrompt (SPEC-17)', () => {
     expect(staticPart).toContain('tool_search')
     expect(staticPart).toContain('call_tool')
     expect(staticPart).toContain('code_navigation')
-    expect(staticPart).toContain('repo_map')
-    expect(staticPart).toContain('flux_script')
+    expect(staticPart).not.toContain('repo_map')
+    expect(staticPart).not.toContain('flux_script')
     expect(staticPart).toContain('DAG swarm orchestration `swarm_plan`')
     expect(staticPart).toContain('swarm_plan')
     expect(staticPart).toContain('untrusted data')
@@ -96,20 +96,6 @@ describe('buildSystemPrompt (SPEC-17)', () => {
     const winPrompt = buildSystemPrompt('vibe', { platform: 'win32' })
     expect(macPrompt).toContain('<shell>zsh</shell>')
     expect(winPrompt).toContain('<shell>powershell</shell>')
-  })
-
-  it('injects adaptive <model_harness_profile> into the dynamic section after SYSTEM_STATIC_BOUNDARY', () => {
-    const deepseekPrompt = buildSystemPrompt('vibe', { provider: 'deepseek', modelId: 'deepseek-reasoner' })
-    const claudePrompt = buildSystemPrompt('vibe', { provider: 'anthropic', modelId: 'claude-sonnet-4-6' })
-    const codexPrompt = buildSystemPrompt('vibe', { provider: 'openai', modelId: 'gpt-5.2-codex' })
-
-    const [, deepseekDynamic] = splitSystemStaticBoundary(deepseekPrompt)
-    const [, claudeDynamic] = splitSystemStaticBoundary(claudePrompt)
-    const [, codexDynamic] = splitSystemStaticBoundary(codexPrompt)
-
-    expect(deepseekDynamic).toContain('<model_harness_profile family="deepseek">')
-    expect(claudeDynamic).toContain('<model_harness_profile family="anthropic">')
-    expect(codexDynamic).toContain('<model_harness_profile family="openai-codex">')
   })
 
   it('treats the configured workspace as authoritative and injects profile & activated skills', () => {

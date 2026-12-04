@@ -38,8 +38,7 @@ function summarizedSegment(summary: string): ContextSegment {
         userRequirements: [], files: [], decisions: [], errors: [], progress: [], workspace: { path: workspace.workspacePath },
         commands: [{
           toolCallId: 'test-1', tool: 'run_command', command: 'node --test', status: 'error',
-          verification: { runner: 'node-test', status: 'failed', counts: { total: 1, passed: 0, failed: 1, notRun: 0 },
-            failures: [], logSource: 'command-log/test-1' },
+          result: 'command-log/test-1',
         }],
       },
     }),
@@ -384,7 +383,7 @@ describe('ContextManager', () => {
       [userTurn('resume', 'Continue the repair.')], 'system', 1_000_000, 'openai', 4096, [older, latest],
     )
 
-    expect(messages[1]?.content).toContain('Last structured check')
+    expect(messages[1]?.content).toContain('node --test')
     expect(messages[1]?.content).toContain('command-log/test-1')
     expect(messages[1]?.content).not.toContain('SUMMARY_HEAD')
     expect(messages[2]?.content).toContain('Earlier independent decision')

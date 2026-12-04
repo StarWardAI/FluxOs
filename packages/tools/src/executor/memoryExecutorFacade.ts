@@ -1,6 +1,3 @@
-import { relative } from 'node:path'
-import type { AgentTurn } from '@fluxos/contracts/agentTypes'
-import type { ContinuumRecallResult } from '@fluxos/contracts/continuumTypes'
 import type {
   Memory,
   MemoryConfidence,
@@ -9,9 +6,8 @@ import type {
   MemoryScope,
   MemorySnapshot,
 } from '@fluxos/contracts/memoryTypes'
-import type { CommandOutput, Result } from '@fluxos/contracts/toolExecutor'
+import type { Result } from '@fluxos/contracts/toolExecutor'
 import type { FilesystemAccess } from '../capabilityBoundary'
-import { routeRecall } from '../memory/continuumRecall'
 import type { MemoryService } from '../memory/service'
 
 export interface MemoryExecutorDeps {
@@ -22,111 +18,7 @@ export interface MemoryExecutorDeps {
 }
 
 export class MemoryExecutorFacade {
-  readonly sessionActivityTurns: AgentTurn[] = []
-  private sessionActivitySeq = 0
-
   constructor(private readonly deps: MemoryExecutorDeps) {}
-
-  recordSessionTurns(turns: readonly AgentTurn[]): void {
-    for (const turn of turns) {
-      this.sessionActivityTurns.push(turn)
-    }
-    if (this.sessionActivityTurns.length > 240) {
-      this.sessionActivityTurns.splice(0, this.sessionActivityTurns.length - 240)
-    }
-  }
-
-  recordFileMutationActivity(safePath: string, operation: 'write' | 'delete', createdNewFile: boolean): void {
-    const relPath = relative(this.deps.workspaceRoot, safePath).replace(/\\/g, '/')
-    if (!relPath || relPath.startsWith('..') || relPath.startsWith('.fluxagent/')) return
-    const seq = ++this.sessionActivitySeq
-    const ts = Date.now()
-    const toolName = operation === 'delete' ? 'delete_file' : 'write_file'
-    const callId = `exec-file-${seq}`
-    this.recordSessionTurns([
-      {
-        id: `exec-a-${seq}`,
-        role: 'assistant',
-        content: '',
-        timestamp: ts,
-        toolCalls: [{ id: callId, name: toolName, arguments: { path: relPath } }],
-      },
-      {
-        id: `exec-tr-${seq}`,
-        role: 'tool_result',
-        content: '',
-        timestamp: ts,
-        toolResults: [
-          {
-            toolCallId: callId,
-            name: toolName,
-            output: `${operation} ${relPath}`,
-            isError: false,
-            changeSummary: {
-              path: relPath,
-              operation,
-              ...(operation === 'write' ? { createdNewFile } : {}),
-            },
-          },
-        ],
-      },
-    ])
-  }
-
-  recordCommandActivity(
-    command: string,
-    safeCwd: string,
-    expectedExitCodes: readonly number[],
-    result: Result<CommandOutput>,
-  ): void {
-    if (!result.data || result.data.aborted || result.data.timedOut) return
-    const exitCode = result.data.exitCode
-    if (typeof exitCode !== 'number') return
-    const relCwd = relative(this.deps.workspaceRoot, safeCwd).replace(/\\/g, '/')
-    const cwdLabel = relCwd && relCwd !== '.' && !relCwd.startsWith('..') ? relCwd : undefined
-    const seq = ++this.sessionActivitySeq
-    const ts = Date.now()
-    const callId = `exec-cmd-${seq}`
-    const isErr = !expectedExitCodes.includes(exitCode)
-    this.recordSessionTurns([
-      {
-        id: `exec-a-${seq}`,
-        role: 'assistant',
-        content: '',
-        timestamp: ts,
-        toolCalls: [
-          {
-            id: callId,
-            name: 'run_command',
-            arguments: { command, ...(cwdLabel ? { cwd: cwdLabel } : {}) },
-          },
-        ],
-      },
-      {
-        id: `exec-tr-${seq}`,
-        role: 'tool_result',
-        content: '',
-        timestamp: ts,
-        toolResults: [
-          {
-            toolCallId: callId,
-            name: 'run_command',
-            output: result.data.stderr || result.data.stdout || '',
-            isError: isErr,
-            data: {
-              kind: 'command',
-              command,
-              ...(cwdLabel ? { cwd: cwdLabel } : {}),
-              stdout: (result.data.stdout ?? '').slice(0, 4_000),
-              stderr: (result.data.stderr ?? '').slice(0, 4_000),
-              process: { state: 'exited', exitCode },
-              expectedExitCodes: [...expectedExitCodes],
-            },
-          },
-        ],
-      },
-    ])
-  }
 
   memoryMaintenanceStatus() {
     return this.deps.getMemoryService().longTerm?.status()
@@ -170,82 +62,6 @@ export class MemoryExecutorFacade {
     return item
       ? { success: true as const, data: { item } }
       : { success: false as const, error: 'Source unavailable, excluded or outside the permitted project history' }
-  }
-
-  async memoryMaintainContinuum(
-    generate: (prompt: string, maxTokens: number, signal: AbortSignal) => Promise<string>,
-    signal: AbortSignal,
-    sessionTurns?:
-      | { turns?: readonly AgentTurn[]; sessionTurns?: readonly unknown[]; conversationId?: string; title?: string }
-      | readonly unknown[],
-  ): Promise<boolean> {
-    try {
-      const isTurnList = (val: unknown): val is readonly unknown[] => Array.isArray(val)
-      const effectiveOptions = isTurnList(sessionTurns)
-        ? {
-            turns: sessionTurns.length > 0 ? (sessionTurns as readonly AgentTurn[]) : this.sessionActivityTurns,
-            conversationId: this.deps.ownerSessionId,
-          }
-        : {
-            ...sessionTurns,
-            turns:
-              sessionTurns?.turns && sessionTurns.turns.length > 0
-                ? sessionTurns.turns
-                : isTurnList(sessionTurns?.sessionTurns) && sessionTurns.sessionTurns.length > 0
-                  ? (sessionTurns.sessionTurns as readonly AgentTurn[])
-                  : this.sessionActivityTurns,
-            conversationId: sessionTurns?.conversationId ?? this.deps.ownerSessionId,
-          }
-      return await this.deps.getMemoryService().maintainContinuum(generate, signal, effectiveOptions) ?? false
-    } catch {
-      return false
-    }
-  }
-
-  async memoryContinuumStatus() {
-    const service = this.deps.getMemoryService()
-    const store = service.continuum
-    return {
-      success: true as const,
-      data: {
-        ...(store?.status() ?? { dailyCount: 0, entityCount: 0, dirtyEntities: [], callsToday: 0 }),
-        enabled: Boolean(store),
-        policy: service.getPolicy() ?? null,
-      },
-    }
-  }
-
-  async memoryRecall(
-    query: { depth: 'recent' | 'topic' | 'deep'; query?: string; entity?: string; date?: string; limit?: number },
-    signal?: AbortSignal,
-  ): Promise<Result<ContinuumRecallResult>> {
-    try {
-      signal?.throwIfAborted()
-      const service = this.deps.getMemoryService()
-      const store = service.continuum
-      const longTerm = service.longTerm
-      if (!store) return { success: false, error: 'Continuum memory is unavailable for this workspace' }
-      let memories: Memory[] = []
-      const topicQuery = query.query ?? query.entity
-      if (query.depth === 'topic' && topicQuery) {
-        memories = await service.query({ workspacePath: this.deps.workspaceRoot, query: topicQuery, limit: 6 })
-      }
-      const result = await routeRecall(query, {
-        store,
-        summaries: () => longTerm?.status().summaries ?? [],
-        searchMessages: async (text, limit) => await longTerm?.search(text, limit, undefined, undefined, signal) ?? [],
-        memories: () => memories,
-        validateRefs: refs => service.validateContinuumRefs(refs),
-        readRef: ref => {
-          const live = longTerm?.read(ref.conversationId, ref.messageId, ref.offset)
-          return Boolean(live && live.digest === ref.digest)
-        },
-      })
-      signal?.throwIfAborted()
-      return { success: true, data: result }
-    } catch (e) {
-      return { success: false, error: e instanceof Error ? e.message : String(e) }
-    }
   }
 
   async memoryQuery(query: {

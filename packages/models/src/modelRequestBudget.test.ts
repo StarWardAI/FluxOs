@@ -12,7 +12,7 @@ import {
   resolveRequestMaxTokens,
 } from './modelRequestBudget'
 
-describe('model request output budget (SPEC-23)', () => {
+describe('model request output budget', () => {
   afterEach(() => {
     clearLearnedMaxOutputTokens()
   })

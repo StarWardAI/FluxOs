@@ -10,7 +10,7 @@ import {
 } from './execPolicy'
 import { PermissionPipeline } from './permissions'
 
-describe('Declarative Self-Testing ExecPolicy Engine (SPEC-25 §2.3)', () => {
+describe('Declarative Self-Testing ExecPolicy Engine', () => {
   it('loads valid match/notMatch rules and rejects broken self-test rules with exact ruleIndex without crashing sibling rules', () => {
     const engine = new ExecPolicyEngine()
     const diagnostics = engine.loadDocument(

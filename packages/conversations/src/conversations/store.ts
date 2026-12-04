@@ -8,7 +8,6 @@ import type { ConversationInteractionState, ConversationJournalEntry, Conversati
 import type { AnyConversationEvent } from '../events/index'
 import type { WorkflowInstanceState } from '@fluxos/contracts/workflowSurfaceTypes'
 import { writeFileAtomicSync } from '@fluxos/platform/fileIO'
-import { presentRequestError } from '@fluxos/presentation/requestErrorPresentation'
 import { RECOVERED_TOOL_RESULT_MESSAGE } from './recoveryMessages'
 import { redactComputerConversation, redactComputerJournalEntry } from '../privacy/computerPrivacy'
 import { getActiveProfilePaths } from '@fluxos/platform/profilePaths'
@@ -487,16 +486,6 @@ function normalizeRecoveredAssistantWorkExecution(conversation: PersistedConvers
   }
 }
 
-function looksLikeProviderFailure(error: string): boolean {
-  return /all compatible model protocols failed|openai chat completions|responses api|\bhttp\s+[45]\d\d\b|insufficient balance|insufficient[_ -]?(quota|credit)|invalid[_ -]?api[_ -]?key|rate[_ -]?limit|service unavailable/i.test(error)
-}
-
-function normalizeRecoveredRunErrors(conversation: PersistedConversation): void {
-  for (const run of conversation.workExecution?.runs || []) {
-    if (run.error && looksLikeProviderFailure(run.error)) run.error = presentRequestError(run.error)
-  }
-}
-
 function shouldMarkUnansweredTurnInterrupted(conversation: PersistedConversation, turn: AgentTurn): boolean {
   const runId = turn.metadata?.workRunId || turn.id
   const run = conversation.workExecution?.runs.find(candidate => candidate.id === runId)
@@ -865,7 +854,6 @@ function replayConversation(id: string, entries: ConversationJournalEntry[], tru
   if (!conversation) return null
   interrupted = normalizeRecoveredAssistantInterruptions(conversation) || interrupted
   normalizeRecoveredAssistantWorkExecution(conversation)
-  normalizeRecoveredRunErrors(conversation)
   conversation.activeTurns = conversation.activeTurns || [...conversation.turns]
   normalizeConversationTurns(conversation)
 

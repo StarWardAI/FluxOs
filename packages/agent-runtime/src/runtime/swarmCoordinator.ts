@@ -188,7 +188,7 @@ function collectUnreadMessagesForWorker(
 }
 
 /**
- * Executes a deterministic multi-agent DAG swarm run (`SPEC-11` §3.2):
+ * Executes a deterministic multi-agent DAG swarm run:
  * - Claims ready tasks up to `maxParallelWorkers`
  * - Promotes multi-writer batches (`writeCount >= 2`) to isolated Git worktrees automatically
  * - Injects `<upstream_receipts>` from `blockedBy` parents + unread peer messages

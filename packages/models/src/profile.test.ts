@@ -1,40 +1,44 @@
 import { describe, expect, it } from 'vitest'
 import {
+  BUILT_IN_PERSONAS,
   DEFAULT_PROFILE,
   buildProfileSystemPromptSection,
+  getBuiltinPersonaIds,
   normalizeProfile,
 } from './profile'
 
 describe('FluxOs profile', () => {
-  it('defaults the interface to Simplified Chinese', () => {
+  it('defaults the interface to Simplified Chinese without built-in roleplay personas', () => {
+    expect(BUILT_IN_PERSONAS).toEqual([])
+    expect(getBuiltinPersonaIds()).toEqual([])
     expect(DEFAULT_PROFILE.interfaceLanguage).toBe('zh-CN')
+    expect(DEFAULT_PROFILE.enabledPersonaIds).toEqual([])
+    expect(DEFAULT_PROFILE.defaultPersonaId).toBe('')
     expect(normalizeProfile({}).interfaceLanguage).toBe('zh-CN')
+    expect(normalizeProfile({}).enabledPersonaIds).toEqual([])
   })
 
-  it('normalizes invalid persona selections to a usable default', () => {
+  it('clears unselected or unconfigured default persona ids cleanly', () => {
     const profile = normalizeProfile({
       interfaceLanguage: 'zh-CN',
       aiOutputLanguage: 'zh-CN',
-      enabledPersonaIds: ['unknown'],
       defaultPersonaId: 'missing-style',
     })
 
-    expect(profile.enabledPersonaIds).toContain('engineer-professional')
-    expect(profile.defaultPersonaId).toBe('engineer-professional')
+    expect(profile.enabledPersonaIds).toEqual([])
+    expect(profile.defaultPersonaId).toBe('')
   })
 
-  it('builds an effective prompt section from output language and persona', () => {
+  it('builds a prompt section from output language and custom instructions without injecting built-in personas', () => {
     const section = buildProfileSystemPromptSection({
       aiOutputLanguage: 'zh-CN',
-      defaultPersonaId: 'architect',
-      enabledPersonaIds: ['architect'],
       customInstructions: 'Prefer release-ready answers.',
     })
 
     expect(section).toContain('<fluxagent_profile>')
     expect(section).toContain('Respond in Simplified Chinese')
-    expect(section).toContain('id="architect"')
     expect(section).toContain('Prefer release-ready answers.')
+    expect(section).not.toContain('<persona')
   })
 
   it('uses custom persona text only when configured', () => {
@@ -44,41 +48,7 @@ describe('FluxOs profile', () => {
       customPersonaPrompt: 'Review every claim carefully.',
     })
 
-    expect(section).toContain('name="Strict Reviewer"')
+    expect(section).toContain('<persona id="custom" name="Strict Reviewer">')
     expect(section).toContain('Review every claim carefully.')
-  })
-
-  it('includes the nekomata engineer output style prompt', () => {
-    const section = buildProfileSystemPromptSection({
-      defaultPersonaId: 'nekomata-engineer',
-      enabledPersonaIds: ['nekomata-engineer'],
-    })
-
-    expect(section).toContain('id="nekomata-engineer"')
-    expect(section).toContain('猫娘 幽浮喵')
-    expect(section).toContain('浮浮酱')
-    expect(section).toContain('主人')
-    expect(section).toContain('KISS')
-  })
-
-  it('enables the richer built-in persona set by default', () => {
-    expect(DEFAULT_PROFILE.enabledPersonaIds).toEqual(expect.arrayContaining([
-      'default',
-      'engineer-professional',
-      'nekomata-engineer',
-      'architect',
-      'product-builder',
-    ]))
-  })
-
-  it('keeps the default persona neutral about the product being built', () => {
-    const section = buildProfileSystemPromptSection({
-      defaultPersonaId: 'default',
-      enabledPersonaIds: ['default'],
-    })
-
-    expect(section).toContain('capable execution partner')
-    expect(section).not.toContain('local workbench')
-    expect(section).not.toContain('Engineering baseline:')
   })
 })

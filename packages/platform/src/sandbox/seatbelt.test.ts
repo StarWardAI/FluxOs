@@ -30,7 +30,7 @@ function makeTempDir(prefix: string): string {
   return dir
 }
 
-describe('SPEC-26 Default allowlist proxy & Seatbelt isolated/allowlist loopback policy', () => {
+describe('Default allowlist proxy & Seatbelt isolated/allowlist loopback policy', () => {
   it('defaults DEFAULT_SANDBOX_CONFIG to allowlist + allowLocalBinding: true while preserving strict isolated mode', () => {
     expect(DEFAULT_SANDBOX_CONFIG.network.mode).toBe('allowlist')
     expect(DEFAULT_SANDBOX_CONFIG.network.allowLocalBinding).toBe(true)
@@ -298,7 +298,7 @@ describe('SPEC-26 Default allowlist proxy & Seatbelt isolated/allowlist loopback
   })
 
   it.skipIf(process.platform !== 'darwin')(
-    'enforces SPEC-26 Seatbelt carveouts (including missing .fluxagent), <30ms exit-1 finalize, 403 proxy violation telemetry, local server binding, GIT_SSH_COMMAND, and approved env overrides',
+    'enforces Seatbelt carveouts (including missing .fluxagent), <30ms exit-1 finalize, 403 proxy violation telemetry, local server binding, GIT_SSH_COMMAND, and approved env overrides',
     async () => {
       const workspace = makeTempDir('fluxsbx-spec26-live-')
       mkdirSync(join(workspace, '.git', 'hooks'), { recursive: true })

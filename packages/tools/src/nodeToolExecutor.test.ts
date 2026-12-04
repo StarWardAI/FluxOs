@@ -1317,7 +1317,7 @@ describe('NodeToolExecutor webSearch', () => {
   }))
 })
 
-describe('NodeToolExecutor SPEC-03 & SPEC-04 capabilities', () => {
+describe('NodeToolExecutor workspace & search capabilities', () => {
   it('computes SHA-256 sourceVersion in readFileRange for files larger than 256 KiB (up to 16 MiB)', async () => withWorkspace(async ({ workspace }) => {
     const largeSource = join(workspace, 'big-module.ts')
     const lines = Array.from({ length: 12_000 }, (_, i) => `export const symbol_${i} = "${'x'.repeat(40)}_${i}";`)
@@ -1455,7 +1455,7 @@ describe('NodeToolExecutor SPEC-03 & SPEC-04 capabilities', () => {
   }), shellTestTimeout)
 })
 
-describe('NodeToolExecutor SPEC-19 ergonomics & execution upgrades', () => {
+describe('NodeToolExecutor ergonomics & execution upgrades', () => {
   it('defaults readFileRange to 2000 lines / 50 KiB with compact L1: numbering and pagination footer', async () => withWorkspace(async ({ workspace }) => {
     const filePath = join(workspace, 'thousand.ts')
     const lines = Array.from({ length: 2_300 }, (_, i) => `export const v${i + 1} = ${i + 1}`)
@@ -1581,7 +1581,7 @@ describe('NodeToolExecutor SPEC-19 ergonomics & execution upgrades', () => {
   }), shellTestTimeout)
 })
 
-describe('NodeToolExecutor SPEC-24 unified PTY, shell snapshot, and zero-tax execution', () => {
+describe('NodeToolExecutor unified PTY, shell snapshot, and zero-tax execution', () => {
   it('validates yield_time_ms and tty on run_command tool schema', () => {
     expect(validateToolArgs('run_command', { command: 'npm run dev', yield_time_ms: 300, tty: true })).toEqual({ valid: true })
     expect(validateToolArgs('run_command', { command: 'npm run dev', yield_time_ms: 0 })).toEqual({ valid: true })
@@ -1748,7 +1748,6 @@ describe('NodeToolExecutor SPEC-24 unified PTY, shell snapshot, and zero-tax exe
       undefined,
       [0],
       undefined,
-      undefined,
       { explicitCwd: true },
     )
     expect(t4.success).toBe(true)
@@ -1778,7 +1777,6 @@ describe('NodeToolExecutor SPEC-24 unified PTY, shell snapshot, and zero-tax exe
         true,
         undefined,
         [0],
-        undefined,
         undefined,
         { yieldTimeMs: 300 },
       )

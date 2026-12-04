@@ -10,9 +10,6 @@
     "README.md",
     "LICENSE"
   ],
-  "fluxagent": {
-    "runtimeAssets": ["pytestReceiptPlugin.py"]
-  },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -34,10 +31,6 @@
       "types": "./dist/commandExecutionPolicy.d.ts",
       "import": "./dist/commandExecutionPolicy.js"
     },
-    "./pytestCommand": {
-      "types": "./dist/pytestCommand.d.ts",
-      "import": "./dist/pytestCommand.js"
-    },
     "./editHelpers": {
       "types": "./dist/editHelpers.d.ts",
       "import": "./dist/editHelpers.js"
@@ -46,10 +39,6 @@
       "types": "./dist/postEditDiagnostics.d.ts",
       "import": "./dist/postEditDiagnostics.js"
     },
-    "./repoMap": {
-      "types": "./dist/repoMap.d.ts",
-      "import": "./dist/repoMap.js"
-    },
     "./workspaceCheckpointStore": {
       "types": "./dist/workspaceCheckpointStore.d.ts",
       "import": "./dist/workspaceCheckpointStore.js"
@@ -57,14 +46,6 @@
     "./gitService": {
       "types": "./dist/gitService.d.ts",
       "import": "./dist/gitService.js"
-    },
-    "./memory/continuum": {
-      "types": "./dist/memory/continuum.d.ts",
-      "import": "./dist/memory/continuum.js"
-    },
-    "./memory/continuumRecall": {
-      "types": "./dist/memory/continuumRecall.d.ts",
-      "import": "./dist/memory/continuumRecall.js"
     },
     "./memory/loaders": {
       "types": "./dist/memory/loaders.d.ts",
@@ -81,10 +62,6 @@
     "./memory/service": {
       "types": "./dist/memory/service.d.ts",
       "import": "./dist/memory/service.js"
-    },
-    "./memory/sessionMemoryExtractor": {
-      "types": "./dist/memory/sessionMemoryExtractor.d.ts",
-      "import": "./dist/memory/sessionMemoryExtractor.js"
     },
     "./memory/writer": {
       "types": "./dist/memory/writer.d.ts",
@@ -154,15 +131,6 @@
     "./lsp/lspManager": {
       "types": "./dist/lsp/lspManager.d.ts",
       "import": "./dist/lsp/lspManager.js"
-    },
-    "./fluxScript/fluxScriptRunner": {
-      "types": "./dist/fluxScript/fluxScriptRunner.d.ts",
-      "import": "./dist/fluxScript/fluxScriptRunner.js"
-    },
-    "./fluxScript/fluxScriptWorker": {
-      "types": "./dist/fluxScript/fluxScriptWorker.d.ts",
-      "import": "./dist/fluxScript/fluxScriptWorker.js",
-      "require": "./dist/fluxScript/fluxScriptWorker.js"
     },
     "./toolOperationStore": {
       "types": "./dist/toolOperationStore.d.ts",

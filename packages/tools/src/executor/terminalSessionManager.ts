@@ -1,5 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, promises as fsPromises, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { constants as osConstants, setPriority, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { CapabilityProfile } from '@fluxos/contracts/agentTypes'
@@ -25,9 +25,8 @@ import { type SandboxManager, SandboxPolicyViolationError, SandboxUnavailableErr
 import { recordBackgroundCommand } from '../backgroundCommandOwnership'
 import { type CapabilityBoundary, CapabilityViolationError, type FilesystemAccess } from '../capabilityBoundary'
 import type { CodeNavigationService } from '../codeNavigation'
-import { clampYieldTimeMs, shouldAutoBackgroundCommand } from '../commandExecutionPolicy'
+import { clampYieldTimeMs } from '../commandExecutionPolicy'
 import { spawnPtyOrPipeProcess, type PtyProvider, type TerminalProcessHandle } from '../ptyAdapter'
-import { isAutomaticPytestCommand, preparePytestReporter, pytestCommandArgs, readPytestReport } from '../pytestCommand'
 import { runtimeLogSegments } from '../runtimeLogSegments'
 import { RuntimeLogWriter } from '../runtimeLogWriter'
 import type { RuntimeTaskManager } from '../runtimeTaskManager'
@@ -93,12 +92,6 @@ export interface TerminalSessionHost extends ProcessCollectorHost {
     logPath?: string,
     signal?: AbortSignal,
   ): Promise<Result<CommandOutput>>
-  recordCommandActivity(
-    command: string,
-    safeCwd: string,
-    expectedExitCodes: readonly number[],
-    result: Result<CommandOutput>,
-  ): void
 }
 
 export function createRuntimeTaskLogPath(host: TerminalSessionHost, taskId: string): string {
@@ -161,7 +154,6 @@ export async function runHostCommand(
   signal?: AbortSignal,
   expectedExitCodes: number[] = [0],
   presentation?: RuntimeTaskPresentation,
-  reporter?: 'pytest' | 'auto-pytest',
   options?: RunCommandOptions,
 ): Promise<Result<CommandOutput>> {
   const shouldPersistCwd = (options?.persistCwd ?? host.persistShellCwd) && process.platform !== 'win32'
@@ -198,70 +190,14 @@ export async function runHostCommand(
     return { success: false, error: error instanceof Error ? error.message : String(error) }
   }
 
-  const execOpts = {
+  return executeHostCommand(host, command, safeCwd, env, timeout, signal, expectedExitCodes, presentation, undefined, {
     ...options,
     persistCwd: shouldPersistCwd,
     sessionId: sessionKey,
     sessionKey,
     previousTrackedCwd,
     approved: approved === true,
-  }
-  if (!reporter || (reporter === 'auto-pytest' && !isAutomaticPytestCommand(command))) {
-    return executeHostCommand(host, command, safeCwd, env, timeout, signal, expectedExitCodes, presentation, undefined, execOpts)
-  }
-
-  const direct = reporter === 'pytest' ? pytestCommandArgs(command) : undefined
-  if (reporter === 'pytest' && !direct) {
-    return {
-      success: false,
-      error: 'pytest verification needs one static pytest invocation',
-      errorKind: 'validation',
-      recovery: toolRecovery('validation', 'none'),
-    }
-  }
-  if (signal?.aborted) return preCancelledCommand()
-  let directory: string | undefined
-  try {
-    let reporterEnv: Record<string, string>
-    try {
-      const pytestBase = process.platform === 'darwin' && existsSync('/private/tmp') ? '/private/tmp' : tmpdir()
-      directory = await fsPromises.mkdtemp(join(pytestBase, 'fluxos-pytest-'))
-      reporterEnv = await preparePytestReporter(directory, buildChildEnvironment(host, env))
-    } catch (error) {
-      if (reporter === 'auto-pytest') {
-        return await executeHostCommand(host, command, safeCwd, env, timeout, signal, expectedExitCodes, presentation, undefined, execOpts)
-      }
-      return { success: false, error: error instanceof Error ? error.message : String(error) }
-    }
-    const invocation = direct ? { shell: direct.argv[0]!, shellArgs: direct.argv.slice(1) } : undefined
-    const result = await executeHostCommand(
-      host,
-      command,
-      safeCwd,
-      { ...env, ...reporterEnv },
-      timeout,
-      signal,
-      expectedExitCodes,
-      presentation,
-      invocation,
-      {
-        ...execOpts,
-        persistCwd: direct ? false : shouldPersistCwd,
-        promoteOnYield: false,
-        yieldTimeMs: undefined,
-        extraWritableRoots: [directory],
-        trustedEnv: reporterEnv,
-      },
-    )
-    if (result.data && result.data.exitCode !== null && !result.data.timedOut && !result.data.aborted) {
-      result.data.pytestReport = await readPytestReport(join(directory, 'report.xml'))
-    }
-    return result
-  } catch (error) {
-    return { success: false, error: error instanceof Error ? error.message : String(error) }
-  } finally {
-    if (directory) await fsPromises.rm(directory, { recursive: true, force: true }).catch(() => undefined)
-  }
+  })
 }
 
 export async function executeHostCommand(
@@ -289,10 +225,6 @@ export async function executeHostCommand(
   const shouldPromoteOnYield = hasExplicitYield
     ? execOptions?.promoteOnYield !== false
     : execOptions?.promoteOnYield === true
-      ? true
-      : execOptions?.promoteOnYield === false
-        ? false
-        : Boolean(!invocation && shouldAutoBackgroundCommand(command))
   const yieldDeadlineMs = hasExplicitYield
     ? clampYieldTimeMs(execOptions!.yieldTimeMs!)
     : shouldPromoteOnYield
@@ -515,7 +447,6 @@ export async function executeHostCommand(
     if (result.data) {
       result.data.sandbox = receipt
     }
-    host.recordCommandActivity(command, safeCwd, expectedExitCodes, result)
     host.onCommandMaybeMutated(command)
     return result
   } catch (error) {

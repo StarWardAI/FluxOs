@@ -85,18 +85,17 @@ export interface SubAgentInvocation {
   onEvent?: (event: SubAgentEvent) => void
 }
 
+export interface SubAgentWorktreeReceipt {
+  branchName: string
+  worktreePath: string
+  baseSha: string
+  headSha: string
+  clean: boolean
+}
+
 export interface SubAgentHandoffReceipt {
   changedFiles: string[]
-  verificationStatus: 'verified' | 'stale_after_edit' | 'failed' | 'none'
-  verificationSummary?: string
-  deadEndsCount: number
-  worktree?: {
-    branchName: string
-    worktreePath: string
-    baseSha: string
-    headSha: string
-    clean: boolean
-  }
+  worktree?: SubAgentWorktreeReceipt
 }
 
 export interface SubAgentResult {

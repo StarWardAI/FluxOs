@@ -156,7 +156,7 @@ export function getFastShellExecutionArgs(
 }
 
 /**
- * One-shot login + interactive shell environment snapshot manager (SPEC-24 §2.2).
+ * One-shot login + interactive shell environment snapshot manager.
  * Captures user developer toolchains (`brew`, `nvm`, `volta`, `conda`, `pyenv`,
  * `cargo`, `bun`, `go`, `sdkman`, `GOPATH`, `JAVA_HOME`, `RUSTUP_HOME`, etc.) once
  * per `(shellPath, homeDir)` with a strict timeout, scrubs secrets via

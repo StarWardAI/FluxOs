@@ -42,7 +42,7 @@ describe('summary responses from current streaming gateways', () => {
   })
 })
 
-describe('warm-prefix compaction prompt and Anthropic cache_control budget (SPEC-17 / SPEC-23)', () => {
+describe('warm-prefix compaction prompt and Anthropic cache_control budget', () => {
   afterEach(() => {
     clearEndpointCapabilityCache()
   })
@@ -191,7 +191,7 @@ describe('warm-prefix compaction prompt and Anthropic cache_control budget (SPEC
     })
   })
 
-  it('fixes warmPrefix model override, Anthropic user merging & thinking budget reserve, DeepSeek tool_choice omission, and cached param stripping (SPEC-23)', () => {
+  it('fixes warmPrefix model override, Anthropic user merging & thinking budget reserve, DeepSeek tool_choice omission, and cached param stripping', () => {
     // 1 + 2 + 3: Model override, string user content merge, and thinking.budget_tokens XML headroom
     const anthropicWarmStringUser = {
       model: 'claude-opus-4-6-stale',

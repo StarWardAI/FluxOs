@@ -12,7 +12,6 @@ function snapshot(systemPrompt = 'stable system', model = 'deepseek-chat') {
     ],
     model,
     provider: 'deepseek',
-    strategy: 'model_decides',
   }
 }
 

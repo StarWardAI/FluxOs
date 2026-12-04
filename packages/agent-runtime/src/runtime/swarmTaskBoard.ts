@@ -86,7 +86,7 @@ interface PersistedSwarmBoard {
 }
 
 /**
- * Shared DAG dependency task board & cursor-safe peer mailbox (`SPEC-06` §2.3, `SPEC-11` §3.1).
+ * Shared DAG dependency task board & cursor-safe peer mailbox.
  *
  * Guarantees atomic batch DAG creation with full cycle rejection, single-winner
  * lease-backed `claimNextReadyTask` with zombie reclamation, upstream failure cascading

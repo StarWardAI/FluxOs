@@ -8,7 +8,7 @@ import {
 import type { ModelCapabilities } from './config'
 
 describe('modelRegistry', () => {
-  it('does not infer reasoning for non-default-reasoning families without catalog metadata, while providing safe defaults for unlisted default-reasoning families (SPEC-23)', () => {
+  it('does not infer reasoning for non-default-reasoning families without catalog metadata, while providing safe defaults for unlisted default-reasoning families', () => {
     expect(getModelReasoningCapabilities('gpt-4.1')).toBeNull()
     expect(getModelReasoningCapabilities('gpt-5-chat-latest')).toBeNull()
     expect(getModelReasoningCapabilities('claude-opus-5', 'anthropic')).toBeNull()
@@ -198,7 +198,7 @@ describe('modelRegistry', () => {
     expect(request?.thinking).toBeUndefined()
   })
 
-  it('uses forward-only version gating across Claude 5+/6+, GLM 5.3+/6+, Kimi K3+, DeepSeek V5+, and stranger models (SPEC-23)', () => {
+  it('uses forward-only version gating across Claude 5+/6+, GLM 5.3+/6+, Kimi K3+, DeepSeek V5+, and stranger models', () => {
     // Future Claude / Messages stranger models default to adaptive thinking + modern effort range unless budget-only
     expect(getModelReasoningCapabilities('claude-opus-6-2', 'anthropic', { reasoning: true, reasoningToggle: true })).toMatchObject({
       control: 'adaptive',

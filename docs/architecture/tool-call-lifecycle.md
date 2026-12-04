@@ -1,7 +1,7 @@
 # Tool call lifecycle
 
-The execution kernel implements this lifecycle in `packages/agent-runtime/src/`.
-Tool adapters and host drivers remain outside the lifecycle coordinator; the kernel
+The agent runtime implements this lifecycle in `packages/agent-runtime/src/`.
+Tool adapters and host drivers remain outside the lifecycle coordinator; `agent-runtime`
 does not depend on any host UI or renderer state.
 
 ## Ownership

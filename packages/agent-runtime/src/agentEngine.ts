@@ -47,7 +47,7 @@ import type {
 import type { SubAgentDefinition, SubAgentEvent } from '@fluxos/contracts/subAgentTypes'
 import type { TerminalSessionInfo } from '@fluxos/contracts/terminalTypes'
 import type { RequestOptions, Result, ToolExecutor } from '@fluxos/contracts/toolExecutor'
-import { toolInvocationKey, toolRecovery, toolResultExecutionStatus } from '@fluxos/contracts/toolResultData'
+import { toolInvocationKey, toolResultExecutionStatus } from '@fluxos/contracts/toolResultData'
 import type { WorkExecutionSnapshot, WorkStepControlAction } from '@fluxos/contracts/workExecutionTypes'
 import type {
   WorkflowCheckpointSpec,
@@ -72,9 +72,6 @@ import { AgentOrchestrator } from './agentOrchestrator'
 import { CacheMonitor, type CacheBreakResult } from './cacheMonitor'
 import type { ContinuationWorkspaceSnapshot } from './contextCompaction'
 import { ContextManager } from './contextManager'
-import { effectiveInputWindow } from './contextPolicy'
-import { compileFactLedger, evaluateDeliveryGate, type FactLedgerSnapshot, type RunGateLatch } from './factLedger'
-import { PeriodicToolLoopDetector } from './loopDetector'
 import { AgentContextCoordinator, type PreservedContextFile } from './runtime/agentContextCoordinator'
 import { AgentEventHub } from './runtime/agentEventHub'
 import { AgentRunLifecycle } from './runtime/agentRunLifecycle'
@@ -278,11 +275,6 @@ export class AgentEngine {
   private cacheMonitor = new CacheMonitor()
   private modelSurface = new ModelSurface()
   private permissions: PermissionPipeline = createDefaultPipeline()
-  private currentRunToolNames: string[] = []
-  private currentRunReadFiles: Set<string> = new Set()
-  private currentRunSuccessfulReadFiles: Set<string> = new Set()
-  private currentRunSearches: Set<string> = new Set()
-  private currentRunSuccessfulSearches: Set<string> = new Set()
   private readonly toolCallLifecycle: ToolCallLifecycle
   private readonly agentRegistry = new SubAgentRegistry()
   private readonly toolExecutionCoordinator: ToolExecutionCoordinator
@@ -520,13 +512,8 @@ export class AgentEngine {
       getWorkflowProgressHandler: () => this.workflowProgressHandler,
       getInteractiveRequests: () => this.interactiveRequests,
       getResolvedAskUserResponses: () => this.resolvedAskUserResponses,
-      getObservedFiles: () => this.observedFiles,
       getFullConversationTurns: () => this.getFullConversationTurns(),
       resolveToolDefinition: name => this.resolveToolDefinition(name),
-      prepareToolCallWithPreHooks: (tc, tool, sig) => this.prepareToolCallWithPreHooks(tc, tool, sig),
-      validateToolCall: (tc, tool) => this.validateToolCall(tc, tool),
-      checkToolPermission: (tc, sig) => this.checkToolPermission(tc, sig),
-      dispatchValidatedTool: (tc, tool, sig) => this.dispatchValidatedTool(tc, tool, sig),
       requestWorkflowSurface: req => this.requestWorkflowSurface(req),
       sendCompactionAttempt: (reqId, proto, cfg, url, hdrs, body, opts, purpose) =>
         this.sendCompactionAttempt(reqId, proto, cfg, url, hdrs, body, opts, purpose),
@@ -550,8 +537,6 @@ export class AgentEngine {
       resolveToolDefinition: name => this.resolveToolDefinition(name),
       workflowBlockedToolMessage: tc => this.workflowBlockedToolMessage(tc),
       outputSourceScope: () => this.outputSourceScope(),
-      recordToolUsage: (name, args) => this.recordToolUsage(name, args),
-      recordSuccessfulToolUsage: (name, args, out) => this.recordSuccessfulToolUsage(name, args, out),
       buildDiffSnapshot: (before, after) => this.workspaceFileTools.buildDiffSnapshot(before, after),
       dispatchTool: (name, args, id, sig) => this.dispatchTool(name, args, id, sig),
       setRunState: (phase, opts) => this.setRunState(phase, opts),
@@ -583,7 +568,6 @@ export class AgentEngine {
       maybeRefreshWorkspaceMemory: sig => this.extensionTools.maybeRefreshWorkspaceMemory(sig),
       getWorkspaceMemoryText: () => this.extensionTools.workspaceMemoryText,
       countTurnChars: turn => countTurnContextChars(turn),
-      getFactLedgerSnapshot: () => this.getFactLedgerSnapshot(),
       buildWorkExecutionContext: () => this.buildWorkExecutionContext(),
       resolveToolDefinition: name => this.resolveToolDefinition(name),
       validateToolCall: (tc, tool) => this.validateToolCall(tc, tool),
@@ -1218,11 +1202,6 @@ export class AgentEngine {
       this.taskManager.clear()
       this.toolCallTaskMap.clear()
       this.commandToolCallSessions.clear()
-      this.currentRunToolNames = []
-      this.currentRunReadFiles.clear()
-      this.currentRunSuccessfulReadFiles.clear()
-      this.currentRunSearches.clear()
-      this.currentRunSuccessfulSearches.clear()
       this.activatedRunSkills.clear()
       this.promotedToolNames.clear()
       this.observedFiles.clear()
@@ -1474,14 +1453,6 @@ export class AgentEngine {
     }
   }
 
-  getFactLedgerSnapshot(): FactLedgerSnapshot {
-    return compileFactLedger(
-      this.session.turns,
-      this.compactionEngine.getLatestContextHandoff(),
-      this.workExecution.getCurrentRunId(),
-    )
-  }
-
   private settleRunFailure(error: unknown, workRunStarted: boolean): void {
     const failure = this.runLifecycle.settleFailure(error)
     if (!failure.aborted && !failure.alreadyReported) {
@@ -1530,11 +1501,6 @@ export class AgentEngine {
       let workRunStarted = false
       try {
         this.permissions.clearRunGrants()
-        this.currentRunToolNames = []
-        this.currentRunReadFiles.clear()
-        this.currentRunSuccessfulReadFiles.clear()
-        this.currentRunSearches.clear()
-        this.currentRunSuccessfulSearches.clear()
         this.activeWorkflowContract = options?.workflow ? JSON.parse(JSON.stringify(options.workflow)) as WorkflowRunContract : null
         this.completedWorkflowStages = new Set(options?.workflow?.completedStages || [])
         this.workflowProgressHandler = options?.onWorkflowProgress || null
@@ -1550,20 +1516,12 @@ export class AgentEngine {
         this.subAgentTaskManager.setExecutionContext({ runId: workRunId })
         this.setRunState('thinking', { detail: 'Preparing the next step' })
 
-        let consecutiveToolErrors = 0
-        const MAX_CONSECUTIVE_ERRORS = 3
-        const READ_LOOP_NUDGE_THRESHOLDS = new Set([3, 5, 8])
         const MAX_IDENTICAL_READ_CALLS = 12
         const identicalToolFailures = new Map<string, number>()
         const identicalReadCalls = new Map<string, number>()
-        const periodicLoopDetector = new PeriodicToolLoopDetector(name => this.resolveToolDefinition(name))
         const isStaticReadOnlyTool = (name: string): boolean => {
           if (name === 'read_terminal' || name === 'list_terminals' || name === 'wait_agents') return false
           return this.resolveToolDefinition(name)?.isReadOnly === true
-        }
-        const deliveryGateLatch: RunGateLatch = {
-          verificationGateFired: false,
-          contextAnxietyGateFired: false,
         }
         let stopHookContinuations = 0
         const MAX_STOP_HOOK_CONTINUATIONS = 2
@@ -1919,30 +1877,6 @@ export class AgentEngine {
             if (this.consumeSteeringMessages(newTurns)) continue
             const asyncDrain = this.drainAsyncHookNotifications(newTurns, workRunId)
             if (asyncDrain.shouldRewake) continue
-            const settingsForGate = this.compactionEngine.currentContextWindowSettings()
-            const gateDecision = evaluateDeliveryGate({
-              mode: this.config.mode,
-              assistantText: assistantTurn.content,
-              userText: userMessage,
-              ledger: this.getFactLedgerSnapshot(),
-              measuredTokens: this.providerContextTokens(),
-              effectiveWindow: effectiveInputWindow(settingsForGate.contextWindow, settingsForGate.maxOutputTokens),
-              latch: deliveryGateLatch,
-            })
-            if (gateDecision.action === 'continue_once') {
-              const gateTurn = this.createUserTurn('')
-              gateTurn.metadata = {
-                ...gateTurn.metadata,
-                internal: true,
-                internalKind: 'fact_ledger_gate',
-                isSyntheticContext: true,
-                workRunId,
-                runtimeContext: `<runtime_context>\n<fact_ledger_gate reason="${gateDecision.reason}">\n${gateDecision.runtimeReminder}\n</fact_ledger_gate>\n</runtime_context>`,
-              } as unknown as AgentTurn['metadata']
-              this.session.turns.push(gateTurn)
-              newTurns.push(gateTurn)
-              continue
-            }
             if (!runAbortController.signal.aborted && this.hasHookRulesForEvent('Stop')) {
               try {
                 const stopHookActive = stopHookContinuations > 0
@@ -2012,21 +1946,7 @@ export class AgentEngine {
             await pendingWorkspaceCheckpoint
             pendingWorkspaceCheckpoint = null
           }
-          let toolResults = await this.executeToolCalls(assistantTurn.toolCalls)
-
-          const errorCount = toolResults.filter(result => toolResultExecutionStatus(result) === 'failed').length
-          if (errorCount > 0) {
-            consecutiveToolErrors++
-            if (consecutiveToolErrors >= MAX_CONSECUTIVE_ERRORS) {
-              const toolRetryHint = this.buildToolRetryHint(assistantTurn.toolCalls!, toolResults)
-              if (toolRetryHint) {
-                toolResults = this.attachToolRetryHint(toolResults, toolRetryHint)
-                consecutiveToolErrors = 0
-              }
-            }
-          } else {
-            consecutiveToolErrors = Math.max(0, consecutiveToolErrors - 1)
-          }
+          const toolResults = await this.executeToolCalls(assistantTurn.toolCalls)
 
           let repeatedFailure: { toolCall: ToolCall; result: ToolResult; count: number } | null = null
           let repeatedReadLoop: { toolCall: ToolCall; count: number } | null = null
@@ -2046,11 +1966,6 @@ export class AgentEngine {
                 identicalReadCalls.set(signature, readCount)
                 if (readCount >= MAX_IDENTICAL_READ_CALLS) {
                   repeatedReadLoop = { toolCall, count: readCount }
-                } else if (READ_LOOP_NUDGE_THRESHOLDS.has(readCount)) {
-                  const nudge = `\n[Note: identical ${toolCall.name} call repeated ${readCount} times without intervening changes — reuse the output above or adjust arguments.]`
-                  toolResults = toolResults.map(item =>
-                    item.toolCallId === toolCall.id ? { ...item, output: `${item.output}${nudge}` } : item,
-                  )
                 }
               }
               continue
@@ -2062,52 +1977,15 @@ export class AgentEngine {
             if (count >= MAX_IDENTICAL_TOOL_FAILURES) repeatedFailure = { toolCall, result, count }
           }
 
-          const rawPeriodicCycle = periodicLoopDetector.recordRound(assistantTurn.toolCalls, toolResults)
-          const isSingleConstantReadOnlyRepeat = assistantTurn.toolCalls.length === 1
-            && isStaticReadOnlyTool(assistantTurn.toolCalls[0]!.name)
-            && identicalReadCalls.size === 1
-            && (identicalReadCalls.values().next().value ?? 0) >= 6
-          const periodicCycle = isSingleConstantReadOnlyRepeat
-            ? { detected: false, period: 0, cycles: 0 }
-            : rawPeriodicCycle
-
-          const nextCompletedRounds = toolRounds + 1
-          const remainingRounds = maxToolRounds - nextCompletedRounds
-          if (
-            maxToolRounds >= 6
-            && remainingRounds > 0
-            && toolResults.length > 0
-            && !repeatedFailure
-            && !repeatedReadLoop
-            && !periodicCycle.detected
-          ) {
-            const warn80Round = Math.max(1, Math.floor(maxToolRounds * 0.8))
-            const finalWarnRound = maxToolRounds - 2
-            let budgetNotice = ''
-            if (nextCompletedRounds === finalWarnRound) {
-              budgetNotice = `\n<turn_budget_warning remaining="${remainingRounds}" max="${maxToolRounds}">Budget notice: ${nextCompletedRounds}/${maxToolRounds} tool rounds used (${remainingRounds} remaining). Wrap up in-flight work and deliver a clear response.</turn_budget_warning>`
-            } else if (nextCompletedRounds === warn80Round && warn80Round < finalWarnRound) {
-              budgetNotice = `\n<turn_budget_warning remaining="${remainingRounds}" max="${maxToolRounds}">Budget notice: ${nextCompletedRounds}/${maxToolRounds} tool rounds used (${remainingRounds} remaining). Prioritize essential remaining steps so you finish cleanly within budget.</turn_budget_warning>`
-            }
-            if (budgetNotice) {
-              const lastIdx = toolResults.length - 1
-              toolResults = toolResults.map((item, idx) =>
-                idx === lastIdx ? { ...item, output: `${item.output}${budgetNotice}` } : item,
-              )
-            }
-          }
-
           const resultTurn = this.createToolResultTurn(toolResults)
           this.session.turns.push(resultTurn)
           newTurns.push(resultTurn)
-          toolRounds = nextCompletedRounds
+          toolRounds += 1
 
-          if (repeatedFailure || repeatedReadLoop || periodicCycle.detected) {
+          if (repeatedFailure || repeatedReadLoop) {
             const message = repeatedFailure
               ? `Stopped a repeated tool-call loop after ${repeatedFailure.count} identical failures of \`${repeatedFailure.toolCall.name}\`. Last error: ${repeatedFailure.result.output.replace(/\s+/g, ' ').slice(0, 300)}`
-              : repeatedReadLoop
-                ? `Stopped a repeated read-only tool loop after ${repeatedReadLoop.count} identical calls to \`${repeatedReadLoop.toolCall.name}\` without intervening changes.`
-                : periodicCycle.summary || 'Stopped a repeating multi-step tool loop without net workspace progress.'
+              : `Stopped a repeated read-only tool loop after ${repeatedReadLoop!.count} identical calls to \`${repeatedReadLoop!.toolCall.name}\` without intervening changes.`
             const stoppedTurn = this.createAssistantTurn(message, undefined, { mode: this.config.mode, interrupted: true })
             this.session.turns.push(stoppedTurn)
             newTurns.push(stoppedTurn)
@@ -2294,7 +2172,6 @@ export class AgentEngine {
   }
 
   maintainMemory(signal: AbortSignal): Promise<boolean> { return this.extensionTools.maintainMemory(signal) }
-  maintainContinuum(signal: AbortSignal): Promise<boolean> { return this.extensionTools.maintainContinuum(signal) }
 
   private toolCallsBeforeUserAnswer(toolCalls: ToolCall[]): ToolCall[] {
     return this.extensionTools.toolCallsBeforeUserAnswer(toolCalls)
@@ -2320,23 +2197,6 @@ export class AgentEngine {
   }
   private dispatchValidatedTool(toolCall: ToolCall, tool: AgentTool, signal?: AbortSignal): Promise<ToolResult> {
     return this.toolPermissionGate.dispatchValidatedTool(toolCall, tool, signal)
-  }
-
-  private buildToolRetryHint(failedToolCalls: ToolCall[], toolResults: ToolResult[]): string | null {
-    const errors = toolResults.filter(result => toolResultExecutionStatus(result) === 'failed')
-    if (errors.length === 0) return null
-    const toolNames = [...new Set(failedToolCalls.map(tc => tc.name))].join(', ')
-    return `<tool_retry_hint>3 consecutive tool calls failed (${toolNames}). Inspect current workspace paths/state and switch to a different approach instead of repeating failing calls, or report environmental blockers directly.</tool_retry_hint>`
-  }
-
-  private attachToolRetryHint(results: ToolResult[], guidance: string): ToolResult[] {
-    let target = -1
-    for (let index = results.length - 1; index >= 0; index--) {
-      if (toolResultExecutionStatus(results[index]!) === 'failed') { target = index; break }
-    }
-    return results.map((result, index) => index === target
-      ? { ...result, recovery: { ...(result.recovery ?? toolRecovery(result.errorKind ?? 'execution', 'unknown')), guidance } }
-      : result)
   }
 
   private injectPendingSubAgentCompletions(newTurns: AgentTurn[] = []): void {
@@ -2390,28 +2250,6 @@ export class AgentEngine {
     return lines.join('\n')
   }
 
-  private recordToolUsage(name: string, args: Record<string, unknown>): void {
-    this.currentRunToolNames.push(name)
-    if (name === 'read_file' && typeof args.path === 'string') {
-      this.currentRunReadFiles.add(args.path)
-    }
-    if (name.startsWith('search_')) {
-      const query = (args.query || args.pattern || '') as string
-      this.currentRunSearches.add(`${name}:${query}`)
-    }
-  }
-
-  private recordSuccessfulToolUsage(name: string, args: Record<string, unknown>, output: string): void {
-    if (name === 'read_file' && typeof args.path === 'string') {
-      this.currentRunSuccessfulReadFiles.add(args.path)
-    }
-    if (name === 'search_files' || name === 'search_content') {
-      if (/No results in this page\./.test(output) || /^(No matches found|No matching files found)$/i.test(output.trim())) return
-      const query = (args.query || args.pattern || '') as string
-      this.currentRunSuccessfulSearches.add(`${name}:${query}`)
-    }
-  }
-
   private async executeToolCalls(toolCalls: ToolCall[]): Promise<ToolResult[]> {
     if (toolCalls.length === 0) {
       this.activeSpeculativeScheduler?.discard()
@@ -2437,11 +2275,7 @@ export class AgentEngine {
     toolCall.arguments = normalizeBuiltInToolArguments(toolCall.name, toolCall.arguments)
     const speculativePromise = this.activeSpeculativeScheduler?.consume(toolCall)
     if (speculativePromise) return await speculativePromise
-    const result = this.boundToolResult(toolCall, await this.toolCallLifecycle.execute(toolCall, operationSignal))
-    if (toolResultExecutionStatus(result) === 'completed') {
-      this.recordSuccessfulToolUsage(toolCall.name, toolCall.arguments, result.output)
-    }
-    return result
+    return this.boundToolResult(toolCall, await this.toolCallLifecycle.execute(toolCall, operationSignal))
   }
 
   private async dispatchTool(

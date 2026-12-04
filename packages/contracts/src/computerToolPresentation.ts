@@ -154,12 +154,6 @@ const SAFETY_PRIORITY: Record<ComputerActionSafetyClass, number> = {
   credential: 6,
 }
 
-const CREDENTIAL_PATTERN = /(?:password|passcode|one[- ]?time|\botp\b|verification code|auth(?:entication)? code|api[- ]?key|access[- ]?token|secret|captcha|密码|口令|验证码|密钥|令牌)/iu
-const PAYMENT_PATTERN = /(?:\bpay(?:ment)?\b|purchase|checkout|bank transfer|wire transfer|credit card|debit card|billing|financial transaction|付款|支付|购买|下单|转账|交易|银行卡|信用卡|扣款|订阅)/iu
-const SYSTEM_PATTERN = /(?:administrator|admin approval|elevated privilege|system permission|privacy permission|security setting|install helper|system extension|管理员|系统权限|隐私权限|安全设置|辅助功能|屏幕录制|输入监控|安装系统|系统扩展)/iu
-const DESTRUCTIVE_PATTERN = /(?:\bdelete\b|remove|erase|overwrite|uninstall|discard|empty trash|永久删除|删除|移除|清空|覆盖|卸载|丢弃)/iu
-const EXTERNAL_PATTERN = /(?:\bsend\b|submit|publish|post|upload|share|email|message|comment|发送|提交|发布|上传|分享|邮件|留言|评论)/iu
-
 export function isBuiltInComputerTool(name: unknown): name is string {
   return typeof name === 'string' && name.startsWith(COMPUTER_TOOL_PREFIX)
 }
@@ -187,38 +181,43 @@ export function inferComputerActionSafetyClass(
 ): ComputerActionSafetyClass {
   const operation = isBuiltInComputerTool(name) ? computerOperation(name) : ''
   const candidates: ComputerActionSafetyClass[] = [computerSafetyClass(args) || 'routine']
-  const descriptor = computerRiskDescriptor(args)
 
-  if (hasCredentialSignals(args) || CREDENTIAL_PATTERN.test(descriptor)) candidates.push('credential')
-  if (PAYMENT_PATTERN.test(descriptor)) candidates.push('payment')
-  if (SYSTEM_PATTERN.test(descriptor)) candidates.push('system')
-  if (DESTRUCTIVE_PATTERN.test(descriptor)) candidates.push('destructive')
-  if (EXTERNAL_PATTERN.test(descriptor)) candidates.push('external')
+  if (hasCredentialSignals(args)) candidates.push('credential')
 
-  if ((operation === 'click' || operation === 'double_click')
-    && !firstString(args, ['ref'])
-    && (typeof args.x === 'number' || typeof args.y === 'number')) {
-    candidates.push('sensitive')
-  }
-  if (operation === 'type_text' && typeof args.text === 'string' && /[\r\n]/.test(args.text)) {
-    candidates.push('sensitive')
-  }
-  if (operation === 'press') {
-    const keys = Array.isArray(args.keys) ? args.keys.map(value => String(value).trim().toLowerCase()) : []
-    const keySet = new Set(keys)
-    const meta = keySet.has('meta') || keySet.has('command') || keySet.has('cmd')
-    const ctrl = keySet.has('ctrl') || keySet.has('control')
-    const alt = keySet.has('alt') || keySet.has('option')
-    if (keySet.has('enter') || keySet.has('return')) candidates.push('external')
-    if ((meta || ctrl) && keySet.has('v')) candidates.push('sensitive')
-    if ((meta || ctrl) && ['q', 'w', 'delete', 'backspace'].some(key => keySet.has(key))) candidates.push('destructive')
-    if (alt && keySet.has('f4')) candidates.push('destructive')
+  switch (operation) {
+    case 'click':
+    case 'double_click':
+      if (!firstString(args, ['ref']) && (typeof args.x === 'number' || typeof args.y === 'number')) {
+        candidates.push('sensitive')
+      }
+      break
+    case 'type_text':
+      if (typeof args.text === 'string' && /[\r\n]/.test(args.text)) {
+        candidates.push('sensitive')
+      }
+      break
+    case 'press': {
+      const keys = Array.isArray(args.keys) ? args.keys.map(value => String(value).trim().toLowerCase()) : []
+      const keySet = new Set(keys)
+      const meta = keySet.has('meta') || keySet.has('command') || keySet.has('cmd')
+      const ctrl = keySet.has('ctrl') || keySet.has('control')
+      const alt = keySet.has('alt') || keySet.has('option')
+      if (keySet.has('enter') || keySet.has('return')) candidates.push('external')
+      if ((meta || ctrl) && keySet.has('v')) candidates.push('sensitive')
+      if ((meta || ctrl) && ['q', 'w', 'delete', 'backspace'].some(key => keySet.has(key))) candidates.push('destructive')
+      if (alt && keySet.has('f4')) candidates.push('destructive')
+      break
+    }
+    default:
+      break
   }
 
   return candidates.reduce((highest, candidate) => (
     SAFETY_PRIORITY[candidate] > SAFETY_PRIORITY[highest] ? candidate : highest
   ), 'routine')
 }
+
+export const classifyComputerActionSafety = inferComputerActionSafetyClass
 
 export function computerActionRequiresHandoff(
   name: string,
@@ -365,44 +364,6 @@ function hasCredentialSignals(args: Record<string, unknown>): boolean {
     || fieldType === 'one-time-code'
     || fieldType === 'otp'
     || fieldType === 'pin'
-}
-
-function computerRiskDescriptor(args: Record<string, unknown>): string {
-  const parts: string[] = []
-  for (const key of [
-    'app_name',
-    'appName',
-    'target_app',
-    'targetApp',
-    'application_name',
-    'applicationName',
-    'target_label',
-    'targetLabel',
-    'element_title',
-    'elementTitle',
-    'element_description',
-    'elementDescription',
-    'text',
-    'value',
-    'url',
-    'reason',
-    'description',
-  ]) {
-    const value = args[key]
-    if (typeof value === 'string' && value.trim()) parts.push(value.slice(0, 500))
-  }
-  for (const key of ['app', 'application', 'target']) {
-    const value = args[key]
-    if (typeof value === 'string' && value.trim()) {
-      parts.push(value.slice(0, 500))
-    } else if (isRecord(value)) {
-      for (const nestedKey of ['name', 'app_name', 'appName', 'label', 'title']) {
-        const nested = value[nestedKey]
-        if (typeof nested === 'string' && nested.trim()) parts.push(nested.slice(0, 500))
-      }
-    }
-  }
-  return parts.join(' ')
 }
 
 function approvalReason(

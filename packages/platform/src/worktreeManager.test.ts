@@ -56,7 +56,7 @@ function initGitRepo(): { repoDir: string; worktreesRoot: string } {
   return { repoDir, worktreesRoot }
 }
 
-describe('Zero-Fetch Git WorktreeManager (SPEC-06 §2.1)', () => {
+describe('Zero-Fetch Git WorktreeManager', () => {
   it('validates worktree slugs strictly and blocks path traversal', () => {
     expect(validateWorktreeSlug('worker-1_a.2')).toBe('worker-1_a.2')
     for (const badSlug of ['', '..', '.', '../escape', 'a/b', 'a\\b', 'foo..bar', 'bad slug']) {

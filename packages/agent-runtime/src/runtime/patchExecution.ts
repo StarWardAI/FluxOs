@@ -89,7 +89,7 @@ function resultFromEffects(
   }
 
   // Keep status and complete counts first on partial/failed receipts, while never leaking
-  // host absolute paths or 64-char SHA-256 hashes into model-facing text (`SPEC-20` §2.3).
+  // host absolute paths or 64-char SHA-256 hashes into model-facing text.
   const countsLine = `committed=${committed.length}; pending=${pending.length}; unknown=${unknown.length}${rolledBack ? '; rolledBack=true' : ''}`
   const cleanMessage = sanitizeHostPathInMessage(basePath, failure.message)
   const lines = [
@@ -117,7 +117,7 @@ function resultFromEffects(
 
 /**
  * Multi-file patch execution with preflight version verification, pre-image capture,
- * and reverse-order transactional rollback on deterministic mid-patch failures (`SPEC-03` §2.3).
+ * and reverse-order transactional rollback on deterministic mid-patch failures.
  */
 export async function executePatch(
   patch: string,

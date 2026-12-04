@@ -1,7 +1,5 @@
 import type { ModelCapabilities } from '@fluxos/contracts/modelConfigTypes'
 
-export type StructuralModelTierClass = 'fast' | 'balanced' | 'heavy' | 'standard'
-
 export interface ParsedModelIdentity {
   /** Lowercased gateway/provider prefix before `/`, or empty string. */
   namespace: string
@@ -11,43 +9,13 @@ export interface ParsedModelIdentity {
   family: string
   /** Numeric generation tuple (e.g. `[6, 2]` for `gpt-6.2-astra`, `[5, 5]` for `claude-opus-5-5`). */
   version: number[]
-  /** Structural tier classification inferred strictly from generic tier tokens. */
-  tierClass: StructuralModelTierClass
-  /** Non-version, non-tier variant stems (e.g. `['astra']` for `gpt-6.2-astra-mini`). */
-  variantTokens: string[]
   /** All normalized word tokens excluding calendar date stamps. */
   tokens: string[]
   /** True when tokens indicate an embedding/audio/image/moderation utility model rather than an agent chat model. */
   isNonAgentUtility: boolean
 }
 
-const FAST_TIER_TOKENS = new Set([
-  'nano',
-  'mini',
-  'flash',
-  'haiku',
-  'lite',
-  'air',
-  'turbo',
-  'instant',
-  'fast',
-  'small',
-])
-
-const BALANCED_TIER_TOKENS = new Set([
-  'sonnet',
-  'standard',
-  'balanced',
-])
-
-const HEAVY_TIER_TOKENS = new Set([
-  'opus',
-  'pro',
-  'ultra',
-  'max',
-  'heavy',
-  'reasoner',
-])
+export type StructuralModelMetadata = ParsedModelIdentity
 
 const NON_AGENT_TOKENS = new Set([
   'embed',
@@ -65,17 +33,6 @@ const NON_AGENT_TOKENS = new Set([
   'sora',
   'imagen',
   'image',
-])
-
-const IGNORED_VARIANT_STOPWORDS = new Set([
-  'latest',
-  'preview',
-  'beta',
-  'exp',
-  'experimental',
-  'instruct',
-  'chat',
-  'thinking',
 ])
 
 export function stripCalendarDateStamps(slug: string): string {
@@ -196,32 +153,11 @@ export function parseModelIdentity(rawModel: string): ParsedModelIdentity {
 
   const isNonAgentUtility = rawTokens.some(token => NON_AGENT_TOKENS.has(token))
 
-  let tierClass: StructuralModelTierClass = 'standard'
-  if (rawTokens.some(token => FAST_TIER_TOKENS.has(token))) {
-    tierClass = 'fast'
-  } else if (rawTokens.some(token => BALANCED_TIER_TOKENS.has(token))) {
-    tierClass = 'balanced'
-  } else if (rawTokens.some(token => HEAVY_TIER_TOKENS.has(token))) {
-    tierClass = 'heavy'
-  }
-
-  const variantTokens = rawTokens.filter(token => {
-    if (token === family) return false
-    if (/^\d+$/.test(token)) return false
-    if (/^(?:v|r|k|o)\d+$/.test(token)) return false
-    if (/^gpt\d*[a-z]*$/.test(token) && token.startsWith('gpt')) return false
-    if (FAST_TIER_TOKENS.has(token) || BALANCED_TIER_TOKENS.has(token) || HEAVY_TIER_TOKENS.has(token)) return false
-    if (IGNORED_VARIANT_STOPWORDS.has(token) || NON_AGENT_TOKENS.has(token)) return false
-    return true
-  })
-
   return {
     namespace,
     slug,
     family,
     version,
-    tierClass,
-    variantTokens,
     tokens: rawTokens,
     isNonAgentUtility,
   }

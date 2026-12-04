@@ -7,7 +7,6 @@ import type { SubAgentTaskManager } from './runtime/subAgentTaskManager'
 const MAX_DELIVERY_BYTES = 12_000
 const MAX_DELIVERY_RESULTS = 4
 const MAX_RECEIPT_CHANGED_FILES = 32
-const MAX_RECEIPT_VERIFICATION_SUMMARY_CHARS = 240
 
 function formatContext(results: SubAgentCompletionResult[]): string {
   return [
@@ -25,11 +24,6 @@ function boundedReceipt(receipt: SubAgentHandoffReceipt | undefined): SubAgentHa
   if (!receipt) return undefined
   return {
     changedFiles: receipt.changedFiles.slice(0, MAX_RECEIPT_CHANGED_FILES).map(filePath => filePath.slice(0, 500)),
-    verificationStatus: receipt.verificationStatus,
-    ...(receipt.verificationSummary !== undefined
-      ? { verificationSummary: receipt.verificationSummary.slice(0, MAX_RECEIPT_VERIFICATION_SUMMARY_CHARS) }
-      : {}),
-    deadEndsCount: receipt.deadEndsCount,
     ...(receipt.worktree
       ? {
           worktree: {
@@ -79,16 +73,13 @@ export function createSubAgentDelivery(
       while (
         Buffer.byteLength(formatContext([result])) > MAX_DELIVERY_BYTES
         && result.receipt
-        && (result.receipt.changedFiles.length > 0 || (result.receipt.verificationSummary?.length ?? 0) > 0)
+        && result.receipt.changedFiles.length > 0
       ) {
         result.receipt = {
           ...result.receipt,
           changedFiles: result.receipt.changedFiles
             .slice(0, Math.floor(result.receipt.changedFiles.length / 2))
             .map(filePath => filePath.slice(0, 200)),
-          ...(result.receipt.verificationSummary !== undefined
-            ? { verificationSummary: result.receipt.verificationSummary.slice(0, Math.floor(result.receipt.verificationSummary.length / 2)) }
-            : {}),
         }
       }
     }

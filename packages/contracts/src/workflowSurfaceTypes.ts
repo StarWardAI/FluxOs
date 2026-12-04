@@ -90,8 +90,3 @@ export interface WorkflowProgressUpdate {
   status: 'resolved' | 'cancelled'
   response?: string
 }
-
-export type DesignAtlasWorkflowStage = WorkflowSurfaceStage
-export type DesignAtlasChoice = WorkflowSurfaceChoice
-export type DesignAtlasDirectionPreview = WorkflowSurfaceCard
-export type DesignAtlasWorkflowSpec = WorkflowSurfaceSpec

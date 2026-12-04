@@ -51,7 +51,7 @@ function createWorkspaceFixture(protocol: 'messages' | 'responses' | 'chat/compl
   return { root, executor, engine }
 }
 
-describe('StreamingToolScheduler & AgentEngine mid-stream speculative execution (SPEC-01 §2.2)', () => {
+describe('StreamingToolScheduler & AgentEngine mid-stream speculative execution', () => {
   it.each(['messages', 'responses', 'chat/completions'] as const)(
     'starts concurrency-safe read_file calls mid-stream before the stream finishes on %s',
     async protocol => {

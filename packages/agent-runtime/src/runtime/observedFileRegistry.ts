@@ -55,7 +55,7 @@ export function canonicalizeObservedPath(filePath: string, workspaceRoot?: strin
 }
 
 /**
- * Session-scoped registry tracking model-observed file state (`SPEC-03` §2.2).
+ * Session-scoped registry tracking model-observed file state.
  *
  * Enforces read-before-write on pre-existing workspace files and supplies
  * implicit `observedSha256` preconditions on `edit_file`, `multi_edit`, and

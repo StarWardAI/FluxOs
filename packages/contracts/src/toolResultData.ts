@@ -87,36 +87,9 @@ export interface TaskMutationReceipt {
   failures: Array<{ index: number; stage: 'create' | 'dependency' | 'execution'; errorKind: 'validation' | 'execution'; message: string; taskId?: string }>
 }
 
-export interface TestVerification {
-  runner: 'vitest' | 'node-test' | 'pytest'
-  /** Outcome of this test run only. Scope observations do not prove coverage. */
-  status: 'passed' | 'failed' | 'no_tests' | 'unconfirmed' | 'interrupted'
-  reason?: 'runner_error' | 'missing_report' | 'truncated_report' | 'inconsistent_report'
-  counts?: { total: number; passed: number; failed: number; notRun: number; failedSuites: number }
-  testFiles?: { total: number; paths: string[] }
-  failures?: Array<{ path?: string; name?: string; line?: number; message?: string }>
-  /** Read the retained command log with read_tool_result, using a byte offset. */
-  logSource?: string
-  /** Fingerprint of the canonical workspace root for the source observations. */
-  observationRoot?: string
-  /** Before/after observations of explicitly selected source files. */
-  sources?: Array<{ path: string; before?: string; after?: string; status: 'unchanged' | 'changed' | 'unavailable' }>
-}
-
-export interface TestVerificationCheck {
-  kind: 'verification_check'
-  logSource: string
-  recordedStatus?: TestVerification['status']
-  /** Compares only the inputs recorded around the original test command. */
-  status: 'observed_inputs_match' | 'stale' | 'unconfirmed'
-  changedPaths: string[]
-  unavailablePaths: string[]
-}
-
 export type ToolResultData =
   | PatchReceipt
   | TaskMutationReceipt
-  | TestVerificationCheck
   | {
       kind: 'command'
       command?: string
@@ -129,7 +102,6 @@ export type ToolResultData =
       expectedExitCodes: number[]
       sessionId?: string
       truncated?: boolean
-      verification?: TestVerification
     }
   | { kind: 'repository'; snapshot: GitSnapshot }
   | { kind: 'web_search'; response: WebSearchResponse }
@@ -142,10 +114,9 @@ export function toolResultExecutionStatus(result: ToolResult): 'completed' | 'fa
   if (result.isError) return 'failed'
   if (result.data?.kind === 'patch' || result.data?.kind === 'tasks') return result.data.status === 'completed' ? 'completed' : 'failed'
   if (result.data?.kind !== 'command') return 'completed'
-  const { process, expectedExitCodes, verification } = result.data
+  const { process, expectedExitCodes } = result.data
   if (process.state === 'running') return 'running'
   if (process.state === 'aborted') return 'cancelled'
-  if (verification && verification.status !== 'passed') return 'failed'
   return process.state === 'exited' && expectedExitCodes.includes(process.exitCode) ? 'completed' : 'failed'
 }
 

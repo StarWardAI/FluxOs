@@ -228,7 +228,7 @@ describe('subagent completion delivery', () => {
     }
   })
 
-  it('preserves structured SubAgentHandoffReceipt losslessly in <subagent_completions> even when 10,000-char finalText is truncated or byte-shrunk (SPEC-18)', async () => {
+  it('preserves structured SubAgentHandoffReceipt losslessly in <subagent_completions> even when 10,000-char finalText is truncated or byte-shrunk', async () => {
     const workspacePath = createWorkspace()
     const runtimeTaskManager = new RuntimeTaskManager({ defaultOwnerSessionId: 'conversation-receipt' })
     const manager = new SubAgentTaskManager({ workspacePath, runtimeTaskManager, ownerSessionId: 'conversation-receipt' })
@@ -237,9 +237,6 @@ describe('subagent completion delivery', () => {
       expect(longFinalText).toHaveLength(10_000)
       const handoffReceipt = {
         changedFiles: Array.from({ length: 40 }, (_, idx) => `packages/runtime/src/module-${idx}.ts`),
-        verificationStatus: 'verified' as const,
-        verificationSummary: `npx vitest run passed all assertions (${'ok-'.repeat(100)})`,
-        deadEndsCount: 2,
         worktree: {
           branchName: 'worktree/worker-alpha',
           worktreePath: '/tmp/flux-wt-alpha',
@@ -260,7 +257,7 @@ describe('subagent completion delivery', () => {
         joinPolicy: 'required',
         run: async () => ({
           ok: true,
-          finalText: `${longFinalText}\n\n<subagent_receipt status="completed" verified="verified">footer cut off by 4000-char slice</subagent_receipt>`,
+          finalText: `${longFinalText}\n\n<subagent_receipt status="completed">footer cut off by 4000-char slice</subagent_receipt>`,
           turns: 3,
           elapsedMs: 42,
           evidence: [],
@@ -285,12 +282,9 @@ describe('subagent completion delivery', () => {
       const deliveredPayload = JSON.parse(jsonLine) as Array<{ finalText?: string; receipt?: typeof handoffReceipt }>
       expect(deliveredPayload).toHaveLength(1)
       expect(deliveredPayload[0]?.finalText?.length).toBeLessThanOrEqual(4_000)
-      // Receipt arrives intact (bounded cleanly to max 32 changedFiles and 240-char verificationSummary)
+      // Receipt arrives intact (bounded cleanly to max 32 changedFiles)
       expect(deliveredPayload[0]?.receipt).toEqual({
         changedFiles: handoffReceipt.changedFiles.slice(0, 32),
-        verificationStatus: 'verified',
-        verificationSummary: handoffReceipt.verificationSummary.slice(0, 240),
-        deadEndsCount: 2,
         worktree: handoffReceipt.worktree,
       })
       manager.commitCompletionDelivery(delivery)
@@ -313,9 +307,6 @@ describe('subagent completion delivery', () => {
           evidence: [{ path: 'src/cjk.ts', startLine: 1, endLine: 10, preview: '中'.repeat(400), reason: '多字节预览' }],
           receipt: {
             changedFiles: ['src/cjk.ts', 'src/index.ts'],
-            verificationStatus: 'verified' as const,
-            verificationSummary: 'vitest run passed (2 files)',
-            deadEndsCount: 0,
           },
         }),
         isSuccess: value => value.ok,
@@ -332,9 +323,6 @@ describe('subagent completion delivery', () => {
       expect(cjkDelivered[0]?.finalText!.length).toBeLessThan(4_000)
       expect(cjkDelivered[0]?.receipt).toEqual({
         changedFiles: ['src/cjk.ts', 'src/index.ts'],
-        verificationStatus: 'verified',
-        verificationSummary: 'vitest run passed (2 files)',
-        deadEndsCount: 0,
       })
     } finally {
       manager.destroy()

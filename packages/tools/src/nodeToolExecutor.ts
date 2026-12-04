@@ -1,9 +1,8 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
-import { join, relative, resolve as resolveNativePath } from 'node:path'
-import type { AgentTurn, CapabilityProfile } from '@fluxos/contracts/agentTypes'
-import type { ContinuumRecallResult } from '@fluxos/contracts/continuumTypes'
+import { join, resolve as resolveNativePath } from 'node:path'
+import type { CapabilityProfile } from '@fluxos/contracts/agentTypes'
 import type {
   Memory,
   MemoryConfidence,
@@ -35,8 +34,6 @@ import type {
   FileRangeResult,
   ListTreeOptions,
   PatchPathIdentity,
-  RepoMapRequest,
-  RepoMapResult,
   RequestOptions,
   Result,
   RunCommandOptions,
@@ -112,7 +109,6 @@ import {
 } from './executor/workspaceFileOps'
 import { MemoryService } from './memory/service'
 import type { PtyProvider } from './ptyAdapter'
-import { generateWorkspaceRepoMap } from './repoMap'
 import { RuntimeTaskManager } from './runtimeTaskManager'
 import { analyzeShellCommandSecurity } from './shellSecurity'
 import { formatCwdNotice, ShellSessionTracker } from './shellSessionTracker'
@@ -240,7 +236,6 @@ export class NodeToolExecutor implements ToolExecutor {
     this.fileOpsCtx = {
       workspaceRoot: this.workspaceRoot,
       resolvePath: (path, access) => this.resolvePath(path, access),
-      onFileMutation: (safePath, op, created) => this.memoryFacade.recordFileMutationActivity(safePath, op, created),
     }
     this.terminalHost = this.buildTerminalHost()
   }
@@ -275,7 +270,6 @@ export class NodeToolExecutor implements ToolExecutor {
         session.releaseOwnership?.()
         this.backgroundTerminals.delete(session.info.id)
       },
-      recordCommandActivity: (cmd, cwd, expected, res) => this.memoryFacade.recordCommandActivity(cmd, cwd, expected, res),
       onCommandMaybeMutated: cmd => {
         if (!analyzeShellCommandSecurity(cmd).isReadOnly) {
           this.codeNavigation.clearNegativeLspBinaryCache()
@@ -335,7 +329,7 @@ export class NodeToolExecutor implements ToolExecutor {
     return listWorkspaceTree(this.fileOpsCtx, path, options)
   }
 
-  // --- Search, code navigation, repo map, checkpoints & web research ---
+  // --- Search, code navigation, checkpoints & web research ---
   async searchFiles(pattern: string, basePath: string, options: SearchFilesOptions = {}) {
     try {
       return await this.workspaceSearch.files(pattern, this.resolvePath(basePath), options)
@@ -383,15 +377,6 @@ export class NodeToolExecutor implements ToolExecutor {
   collectPostEditDiagnostics(filePaths: readonly string[], timeoutMs = 450) {
     return this.codeNavigation.collectPostEditDiagnostics(this.workspaceRoot, filePaths, timeoutMs, { warmLspInBackground: true })
   }
-  async buildRepoMap(request: RepoMapRequest = {}): Promise<Result<RepoMapResult>> {
-    try {
-      const safeScope = request.path ? this.resolvePath(request.path) : this.workspaceRoot
-      const relPath = relative(this.workspaceRoot, safeScope)
-      return await generateWorkspaceRepoMap(this.workspaceRoot, { ...request, path: relPath || '.' }, this.workspaceSearch)
-    } catch (error) {
-      return { success: false, errorKind: 'permission', error: error instanceof Error ? error.message : String(error) }
-    }
-  }
   async captureWorkspaceCheckpoint(): Promise<{ treeHash: string; capturedAt: number } | null> {
     if (this.getCapabilityProfile() === 'read-only') return null
     const receipt = await this.checkpointStore.captureCheckpoint()
@@ -414,18 +399,6 @@ export class NodeToolExecutor implements ToolExecutor {
   }
   memoryReadHistory(query: { conversationId: string; messageId: string; offset?: number }) {
     return this.memoryFacade.memoryReadHistory(query)
-  }
-  recordSessionTurns(turns: readonly AgentTurn[]): void { this.memoryFacade.recordSessionTurns(turns) }
-  memoryMaintainContinuum(
-    generate: (prompt: string, maxTokens: number, signal: AbortSignal) => Promise<string>,
-    signal: AbortSignal,
-    sessionTurns?: { turns?: readonly AgentTurn[]; sessionTurns?: readonly unknown[]; conversationId?: string; title?: string } | readonly unknown[],
-  ) {
-    return this.memoryFacade.memoryMaintainContinuum(generate, signal, sessionTurns)
-  }
-  memoryContinuumStatus() { return this.memoryFacade.memoryContinuumStatus() }
-  memoryRecall(query: { depth: 'recent' | 'topic' | 'deep'; query?: string; entity?: string; date?: string; limit?: number }, signal?: AbortSignal): Promise<Result<ContinuumRecallResult>> {
-    return this.memoryFacade.memoryRecall(query, signal)
   }
   memoryQuery(query: { query?: string; workspacePath: string; kind?: MemoryKind; scope?: MemoryScope; limit?: number }) {
     return this.memoryFacade.memoryQuery(query)
@@ -454,10 +427,9 @@ export class NodeToolExecutor implements ToolExecutor {
     signal?: AbortSignal,
     expectedExitCodes: number[] = [0],
     presentation?: RuntimeTaskPresentation,
-    reporter?: 'pytest' | 'auto-pytest',
     options?: RunCommandOptions,
   ): Promise<Result<CommandOutput>> {
-    return runHostCommand(this.terminalHost, command, cwd, env, timeout, approved, signal, expectedExitCodes, presentation, reporter, options)
+    return runHostCommand(this.terminalHost, command, cwd, env, timeout, approved, signal, expectedExitCodes, presentation, options)
   }
   executeCommand(
     command: string,

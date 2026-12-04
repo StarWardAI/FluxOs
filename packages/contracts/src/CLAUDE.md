@@ -1,23 +1,22 @@
 # Shared Types
 
-`packages/agent-core/src/shared/` defines runtime contracts shared by the core,
-tools, application, and state layers. It contains agent, tool, memory,
-subagent, code-index, and common types without runtime UI logic.
+`packages/contracts/src/` defines browser-safe contracts shared across runtime,
+models, tools, extensions, conversations, profiles, and presentation packages.
 
 ## Key files
 
 | File | Responsibility |
 | --- | --- |
-| `packages/agent-core/src/shared/types.ts` | Common model, provider, and system types. |
-| `packages/agent-core/src/shared/agentTypes.ts` | Turns, strategies, context, edits, and agent configuration. |
-| `packages/agent-core/src/shared/toolTypes.ts` | Tool definitions, calls, results, and metadata. |
-| `packages/agent-core/src/shared/memoryTypes.ts` | Memory entries, queries, and persistence contracts. |
-| `packages/agent-core/src/shared/subAgentTypes.ts` | Subagent definitions, events, and results. |
-| `packages/agent-core/src/shared/codeIndexTypes.ts` | Code index, symbol, and search contracts. |
+| `packages/contracts/src/types.ts` | Filesystem tree node contract. |
+| `packages/contracts/src/agentTypes.ts` | Turns, tasks, reasoning metadata, tool calls/results, and agent configuration. |
+| `packages/contracts/src/toolTypes.ts` | Tool definitions, call records, and execution metadata. |
+| `packages/contracts/src/memoryTypes.ts` | Memory entries, queries, policies, and persistence contracts. |
+| `packages/contracts/src/subAgentTypes.ts` | Subagent definitions, events, receipts, and results. |
+| `packages/contracts/src/codeNavigation.ts` | Code navigation request, location, and result contracts. |
 
 ## Boundaries
 
-- Export contracts as TypeScript `interface` or `type` definitions.
-- Do not import Ink, CLI modules, or Node-specific implementation details.
+- Export contracts as TypeScript `interface` or `type` definitions and pure browser-safe helpers.
+- Do not import UI framework modules or Node-specific implementation details.
 - Preserve backward-compatible shapes for persisted and cross-process events.
 - Add explicit versioning when a serialized contract changes.

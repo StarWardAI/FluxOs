@@ -125,8 +125,8 @@ function semanticToolItem(
       payload: { action: toolName.slice('computer__'.length), application: stringValue(args.application) ?? stringValue(args.app) ?? stringValue(args.name), result: output },
     }
   }
-  const command = stringValue(args.command) ?? stringValue(args.cmd)
-  if (command && /(?:command|shell|terminal|exec|bash)/iu.test(toolName)) {
+  const command = stringValue(args.command) ?? stringValue(args.cmd) ?? (result?.data?.kind === 'command' ? stringValue(result.data.command) : undefined)
+  if (command && (toolName === 'run_command' || toolName === 'write_stdin' || toolName === 'read_terminal' || result?.data?.kind === 'command')) {
     return {
       ...base,
       id: scopedId('command-execution', toolCallId),

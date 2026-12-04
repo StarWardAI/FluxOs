@@ -5,7 +5,6 @@ import type {
   ContextHandoffFacts,
   ContextHandoffFileOperation,
 } from '@fluxos/contracts/stateTypes'
-import { compileFactLedger, type FactLedgerSnapshot } from './factLedger'
 import { compressToolResult } from './tokenCompressor'
 
 export interface ContinuationWorkspaceSnapshot {
@@ -149,17 +148,34 @@ function commandFromToolCall(call: ToolCall): string | null {
   return null
 }
 
-function operationFromValue(value: unknown): ContextHandoffFileOperation | null {
-  const operation = String(value || '').toLowerCase()
-  if (/delete|remove|unlink/.test(operation)) return 'delete'
-  if (/edit|patch|update|modify|replace/.test(operation)) return 'edit'
-  if (/write|create|add/.test(operation)) return 'write'
-  if (/read|list|search|inspect|map/.test(operation)) return 'read'
+const KNOWN_READ_FILE_TOOLS = new Set([
+  'read_file',
+  'list_directory',
+  'search_files',
+  'search_content',
+  'code_navigation',
+])
+const KNOWN_WRITE_FILE_TOOLS = new Set(['write_file', 'replace_file'])
+const KNOWN_EDIT_FILE_TOOLS = new Set(['edit_file', 'multi_edit', 'apply_patch'])
+const KNOWN_DELETE_FILE_TOOLS = new Set(['delete_file'])
+
+function explicitChangeOperation(value: unknown): ContextHandoffFileOperation | null {
+  if (value === 'read' || value === 'write' || value === 'edit' || value === 'delete') {
+    return value
+  }
   return null
 }
 
 function operationFromTool(call: ToolCall): ContextHandoffFileOperation | null {
-  return operationFromValue(call.name)
+  return knownToolFileOperation(call.name)
+}
+
+function knownToolFileOperation(toolName: string): ContextHandoffFileOperation | null {
+  if (KNOWN_DELETE_FILE_TOOLS.has(toolName)) return 'delete'
+  if (KNOWN_EDIT_FILE_TOOLS.has(toolName)) return 'edit'
+  if (KNOWN_WRITE_FILE_TOOLS.has(toolName)) return 'write'
+  if (KNOWN_READ_FILE_TOOLS.has(toolName)) return 'read'
+  return null
 }
 
 function resultStatus(result?: ToolResult): 'success' | 'error' | 'unknown' {
@@ -222,7 +238,7 @@ export function collectContinuationHandoffFacts(
       if (path && operation) recordFile(path, operation, call.name, resultStatus(result))
 
       const commandData = result?.data?.kind === 'command' ? result.data : undefined
-      const command = (commandData?.verification && commandData.command) || commandFromToolCall(call)
+      const command = commandData?.command || commandFromToolCall(call)
       if (command) {
         commands.push({
           toolCallId: call.id,
@@ -230,7 +246,6 @@ export function collectContinuationHandoffFacts(
           command: limitText(command, 2_000),
           status: resultStatus(result),
           result: result?.output ? limitText(result.output, 1_600) : undefined,
-          ...(commandData?.verification ? { verification: commandData.verification } : {}),
         })
       }
 
@@ -251,7 +266,10 @@ export function collectContinuationHandoffFacts(
   for (const turn of turns) {
     for (const result of turn.toolResults || []) {
       if (result.changeSummary?.path) {
-        const operation = operationFromValue(result.changeSummary.operation) || operationFromValue(result.name) || 'edit'
+        const operation =
+          explicitChangeOperation(result.changeSummary.operation)
+          ?? knownToolFileOperation(result.name)
+          ?? 'edit'
         recordFile(result.changeSummary.path, operation, result.name, resultStatus(result))
       }
       if (toolResultExecutionStatus(result) === 'failed') {
@@ -267,11 +285,6 @@ export function collectContinuationHandoffFacts(
   const priorWorkspace = previous?.workspace || {}
   const priorCommands = previous?.commands || []
   const recentCommands = mergeRecent(priorCommands, commands, value => value.toolCallId, MAX_HANDOFF_COMMANDS)
-  const lastVerification = commands.filter(command => command.verification).at(-1)
-    ?? priorCommands.filter(command => command.verification).at(-1)
-  if (lastVerification && !recentCommands.includes(lastVerification)) {
-    recentCommands.splice(0, 1, lastVerification)
-  }
   return {
     originalGoal,
     userRequirements: mergeRecent(
@@ -335,9 +348,6 @@ function renderTurn(turn: AgentTurn, index: number, compressLargeResults = true)
         : output
       parts.push(`<tool_result call_id="${result.toolCallId}" name="${result.name}" error="${result.isError ? 'true' : 'false'}" execution="${toolResultExecutionStatus(result)}">\n${compressed}\n</tool_result>`)
       if (result.changeSummary) parts.push(`<change_summary>${safeJson(result.changeSummary, 4_000)}</change_summary>`)
-      if (result.data?.kind === 'command' && result.data.verification) {
-        parts.push(`<test_verification>${escapeXml(safeJson(result.data.verification, 4_000))}</test_verification>`)
-      }
     }
     parts.push('</tool_results>')
   }
@@ -521,78 +531,36 @@ function factLines(values: string[], fallback: string): string {
   return values.length > 0 ? values.join('\n') : fallback
 }
 
-export interface DeterministicContinuationSummaryOptions {
-  turns?: readonly AgentTurn[]
-  previousHandoff?: ContextHandoff | null
-  currentRunId?: string | null
-  ledger?: FactLedgerSnapshot
-}
-
 export function buildDeterministicContinuationSummary(
   facts: ContextHandoffFacts,
   previousModelSummary = '',
-  options?: DeterministicContinuationSummaryOptions,
 ): string {
-  const syntheticHandoff: ContextHandoff = options?.previousHandoff ?? {
-    version: 1,
-    revision: 0,
-    createdAt: 0,
-    startMessageId: '',
-    endMessageId: '',
-    coveredTurnIds: [],
-    source: 'compact',
-    summarySource: 'deterministic',
-    modelSummary: previousModelSummary,
-    facts,
-    document: '',
-    compactDocument: '',
-  }
-  const ledger = options?.ledger ?? compileFactLedger(options?.turns ?? [], syntheticHandoff, options?.currentRunId)
-
   const requirements = facts.userRequirements.slice(-10).map(requirement =>
     `- [turn:${escapeXml(requirement.turnId)}] ${escapeXml(requirement.text)}`
   )
-  const constraintClauses = ledger.charter.constraints
-    .slice(-8)
-    .map(clause => `- [PINNED CONSTRAINT] ${escapeXml(clause)}`)
   const progress = facts.progress.slice(-6).map(item =>
     `- [turn:${escapeXml(item.turnId)}] ${escapeXml(item.text)}`
   )
-  const mutatedLedgerFiles = ledger.files
+  const mutatedFiles = facts.files
     .filter(file => file.operations.some(op => op !== 'read'))
     .slice(-24)
-    .map(file => {
-      const versionTags = [
-        file.lastReadVersion ? `read=${file.lastReadVersion.slice(0, 16)}` : '',
-        file.lastWriteVersion ? `write=${file.lastWriteVersion.slice(0, 16)}` : '',
-      ].filter(Boolean).join('; ')
-      return `- ${escapeXml(file.path)} (${file.operations.join(', ')}${versionTags ? `; ${escapeXml(versionTags)}` : ''})`
-    })
+    .map(file =>
+      `- ${escapeXml(file.path)} (${file.operations.join(', ')}; ${file.lastStatus || 'unknown'})`
+    )
   const files = facts.files.slice(-30).map(file =>
     `- ${escapeXml(file.path)} (${file.operations.join(', ')}; ${file.lastStatus || 'unknown'})`
   )
   const decisions = facts.decisions.slice(-10).map(decision =>
     `- ${escapeXml(decision.question)} => ${escapeXml(decision.answer)}`
   )
-  const deadEndLines = ledger.deadEnds.length > 0
-    ? ledger.deadEnds.slice(-8).map(deadEnd =>
-      `- ${escapeXml(deadEnd.tool)} (${escapeXml(deadEnd.target)}): ${escapeXml(deadEnd.reason)}`
-    )
-    : facts.errors.slice(-8).map(error =>
-      `- ${escapeXml(error.tool)} [${escapeXml(error.toolCallId)}]: ${escapeXml(error.summary)}`
-    )
+  const errorLines = facts.errors.slice(-8).map(error =>
+    `- ${escapeXml(error.tool)} [${escapeXml(error.toolCallId)}]: ${escapeXml(error.summary)}`
+  )
 
-  const rawPreviousDecisions = unescapeXml(extractSummarySection(previousModelSummary, 'important_decisions'))
-    .split('\n')
-    .filter(line => !line.trim().startsWith('- [PINNED CONSTRAINT]'))
-    .join('\n')
-    .trim()
+  const rawPreviousDecisions = unescapeXml(extractSummarySection(previousModelSummary, 'important_decisions')).trim()
   const previousDecisions = rawPreviousDecisions ? limitText(rawPreviousDecisions, 1_600) : ''
 
-  const rawPreviousQuestions = unescapeXml(extractSummarySection(previousModelSummary, 'open_questions'))
-    .replace(/Recent Failed Attempts \(Dead-Ends\):[\s\S]*?(?=\nOpen Questions:|$)/i, '')
-    .replace(/^Open Questions:\s*/i, '')
-    .trim()
+  const rawPreviousQuestions = unescapeXml(extractSummarySection(previousModelSummary, 'open_questions')).trim()
   const previousQuestions = rawPreviousQuestions ? limitText(rawPreviousQuestions, 1_600) : ''
 
   const previousNextStep = unescapeXml(extractSummarySection(previousModelSummary, 'next_step_hint'))
@@ -602,48 +570,39 @@ export function buildDeterministicContinuationSummary(
     : previousNextStep || facts.workspace.activeTask || 'Re-check the live workspace and resume the active task.'
 
   const goalBlock = [
-    'Pinned Goal & Constraints:',
-    `- Root Goal: ${ledger.charter.rootGoal || facts.originalGoal?.text || 'Original goal is unknown; inspect preserved conversation state.'}`,
-    ledger.charter.activeObjective && ledger.charter.activeObjective !== ledger.charter.rootGoal
-      ? `- Active Objective: ${ledger.charter.activeObjective}`
-      : '',
-    ledger.charter.constraints.length > 0
-      ? `- Constraints: ${ledger.charter.constraints.slice(-8).join(' | ')}`
-      : '- Constraints: none explicitly pinned',
-    ledger.charter.pinnedPaths.length > 0
-      ? `- Pinned Paths: ${ledger.charter.pinnedPaths.slice(-12).join(', ')}`
+    `- Root Goal: ${facts.originalGoal ? `[turn:${facts.originalGoal.turnId}] ${facts.originalGoal.text}` : 'Original goal is unknown; inspect preserved conversation state.'}`,
+    latestRequirement && latestRequirement.turnId !== facts.originalGoal?.turnId
+      ? `- Latest Request: [turn:${latestRequirement.turnId}] ${latestRequirement.text}`
       : '',
   ].filter(Boolean).join('\n')
 
-  const v = ledger.verification
-  const verificationBlock = [
-    'Last Verification Command & Status:',
-    `- Status: ${v.status}${v.lastFramework ? ` (${v.lastFramework})` : ''}`,
-    `- Command: ${v.lastCommand || 'none'}`,
-    v.dirtyFilesSinceVerify.length > 0 ? `- Dirty Files Since Verify: ${v.dirtyFilesSinceVerify.slice(-8).join(', ')}` : '',
-    v.failureSummary ? `- Failure Summary: ${v.failureSummary}` : '',
-  ].filter(Boolean).join('\n')
+  const commandLines = facts.commands.slice(-6).map(cmd =>
+    `- [${cmd.status}] ${cmd.tool}: ${limitText(cmd.command, 400)}`
+  )
+  const commandsBlock = commandLines.length > 0
+    ? ['Recent Commands:', ...commandLines].join('\n')
+    : 'Recent Commands: none recorded'
 
   const projectState = [
     facts.workspace.path ? `Workspace: ${facts.workspace.path}` : '',
     facts.workspace.gitStatus ? `Git status:\n${facts.workspace.gitStatus}` : '',
     facts.workspace.taskTree ? `Task tree:\n${facts.workspace.taskTree}` : '',
-    verificationBlock,
+    commandsBlock,
   ].filter(Boolean).join('\n\n')
 
   const currentTask = facts.workspace.activeTask
-    || latestRequirement && `[turn:${latestRequirement.turnId}] ${latestRequirement.text}`
+    || (latestRequirement && `[turn:${latestRequirement.turnId}] ${latestRequirement.text}`)
     || 'Active task is unknown; re-check it before editing.'
 
   const filesSection = [
-    'Mutated Files &amp; Versions:',
-    ...(mutatedLedgerFiles.length > 0 ? mutatedLedgerFiles : ['- None mutated in compacted turns.']),
+    'Mutated Files:',
+    ...(mutatedFiles.length > 0 ? mutatedFiles : ['- None mutated in compacted turns.']),
     ...(files.length > 0 ? ['Recorded File Activity:', ...files] : []),
   ].join('\n')
 
   const openQuestionsSection = [
-    'Recent Failed Attempts (Dead-Ends):',
-    ...(deadEndLines.length > 0 ? deadEndLines : ['- None recorded.']),
+    'Recent Tool Errors:',
+    ...(errorLines.length > 0 ? errorLines : ['- None recorded.']),
     ...(previousQuestions ? ['Open Questions:', escapeXml(previousQuestions)] : []),
   ].join('\n')
 
@@ -655,7 +614,6 @@ export function buildDeterministicContinuationSummary(
     `<recent_dialogue>${factLines([...requirements, ...progress], 'No recent dialogue was recoverable.')}</recent_dialogue>`,
     `<files_touched>${filesSection}</files_touched>`,
     `<important_decisions>${factLines([
-      ...constraintClauses,
       previousDecisions ? escapeXml(previousDecisions) : '',
       ...decisions,
     ].filter(Boolean), 'No explicit decision was recorded; preserve current behavior and verify assumptions.')}</important_decisions>`,
@@ -695,7 +653,6 @@ function handoffDocument(
   const requirements = facts.userRequirements.slice(compact ? -6 : -16)
   const files = facts.files.slice(compact ? -24 : -60)
   const commands = facts.commands.slice(compact ? -6 : -24)
-  const verification = facts.commands.filter(command => command.verification).at(-1)?.verification
   const decisions = facts.decisions.slice(compact ? -6 : -16)
   const errors = facts.errors.slice(compact ? -6 : -20)
   const progress = facts.progress.slice(compact ? -5 : -12)
@@ -741,8 +698,6 @@ function handoffDocument(
     '',
     '## Commands And Verification',
     '',
-    ...(verification ? [`Last structured check: ${limitText(JSON.stringify(verification), compact ? 1_800 : 4_000)}`] : []),
-    ...(verification?.logSource ? [`Retained test log: read_tool_result with source_id ${verification.logSource}.`] : []),
     ...commands.flatMap(command => [
       `- [${command.status}] ${command.tool}: ${limitText(command.command, compact ? 700 : 1_600)}`,
       ...(command.result ? [`  Result: ${limitText(command.result, compact ? 400 : 1_200)}`] : []),
