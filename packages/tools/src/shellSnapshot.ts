@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename } from 'node:path'
+import { basename, join } from 'node:path'
 import { buildSanitizedChildEnv } from '@fluxos/platform/envScrubber'
 import { getDefaultShellSpec } from '@fluxos/platform/process'
 
@@ -312,7 +312,18 @@ export class ShellSnapshotManager {
         platform: this.platform,
       })
 
-      const probeCommand = '"$FLUX_PROBE_NODE" -e \'const s=process.env.FLUX_PROBE_SENTINEL;process.stdout.write(s+"\\n"+JSON.stringify(process.env)+"\\n"+s+"\\n")\''
+      const shellName = basename(shellPath).toLowerCase()
+      const needsBashrcBootstrap =
+        shellName === 'bash'
+        && modeFlags.includes('-lic')
+        && existsSync(join(homeDir, '.bashrc'))
+        && !existsSync(join(homeDir, '.bash_profile'))
+        && !existsSync(join(homeDir, '.bash_login'))
+        && !existsSync(join(homeDir, '.profile'))
+      const baseProbeCommand = '"$FLUX_PROBE_NODE" -e \'const s=process.env.FLUX_PROBE_SENTINEL;process.stdout.write(s+"\\n"+JSON.stringify(process.env)+"\\n"+s+"\\n")\''
+      const probeCommand = needsBashrcBootstrap
+        ? `[ -r "$HOME/.bashrc" ] && . "$HOME/.bashrc"; ${baseProbeCommand}`
+        : baseProbeCommand
       let settled = false
       let stdout = ''
       let stdoutBytes = 0

@@ -65,42 +65,47 @@ describe('real semantic navigation', () => {
   })
 
   it('resolves Python and Rust structural definitions/references while masking comments and strings, plus Python syntax diagnostics', async () => {
-    const { root, executor } = fixture()
-    writeFileSync(join(root, 'math_ops.py'), '# compute_score is mentioned in comment\nLABEL = "compute_score in string"\ndef compute_score(x: int) -> int:\n    return x * 2\n')
-    writeFileSync(join(root, 'caller.py'), 'from math_ops import compute_score\nresult = compute_score(21)\n')
+    const { root } = fixture()
+    const structuralService = new CodeNavigationService({ lspOptions: { pathEnv: '' } })
+    try {
+      writeFileSync(join(root, 'math_ops.py'), '# compute_score is mentioned in comment\nLABEL = "compute_score in string"\ndef compute_score(x: int) -> int:\n    return x * 2\n')
+      writeFileSync(join(root, 'caller.py'), 'from math_ops import compute_score\nresult = compute_score(21)\n')
 
-    const pyDef = await executor.navigateCode({ operation: 'definition', path: join(root, 'caller.py'), line: 2, column: 12 })
-    expect(pyDef).toMatchObject({
-      success: true,
-      data: {
-        status: 'structural',
-        language: 'python',
-        locations: [expect.objectContaining({ path: join(root, 'math_ops.py'), line: 3, name: 'compute_score' })],
-      },
-    })
+      const pyDef = await structuralService.run(root, { operation: 'definition', path: join(root, 'caller.py'), line: 2, column: 12 })
+      expect(pyDef).toMatchObject({
+        success: true,
+        data: {
+          status: 'structural',
+          language: 'python',
+          locations: [expect.objectContaining({ path: join(root, 'math_ops.py'), line: 3, name: 'compute_score' })],
+        },
+      })
 
-    const pyRefs = await executor.navigateCode({ operation: 'references', path: join(root, 'math_ops.py'), line: 3, column: 6 })
-    expect(pyRefs.success).toBe(true)
-    // Comment on line 1 and string on line 2 must NOT appear in references
-    expect(pyRefs.data!.locations.some(loc => loc.path.endsWith('math_ops.py') && (loc.line === 1 || loc.line === 2))).toBe(false)
-    expect(pyRefs.data!.locations.some(loc => loc.path.endsWith('caller.py') && loc.line === 2)).toBe(true)
+      const pyRefs = await structuralService.run(root, { operation: 'references', path: join(root, 'math_ops.py'), line: 3, column: 6 })
+      expect(pyRefs.success).toBe(true)
+      // Comment on line 1 and string on line 2 must NOT appear in references
+      expect(pyRefs.data!.locations.some(loc => loc.path.endsWith('math_ops.py') && (loc.line === 1 || loc.line === 2))).toBe(false)
+      expect(pyRefs.data!.locations.some(loc => loc.path.endsWith('caller.py') && loc.line === 2)).toBe(true)
 
-    writeFileSync(join(root, 'broken.py'), 'def broken(\n    return 1\n')
-    const pyDiag = await executor.navigateCode({ operation: 'diagnostics', path: join(root, 'broken.py') })
-    expect(pyDiag.success).toBe(true)
-    expect(pyDiag.data!.locations).toContainEqual(expect.objectContaining({ path: join(root, 'broken.py'), category: 'error' }))
+      writeFileSync(join(root, 'broken.py'), 'def broken(\n    return 1\n')
+      const pyDiag = await structuralService.run(root, { operation: 'diagnostics', path: join(root, 'broken.py') })
+      expect(pyDiag.success).toBe(true)
+      expect(pyDiag.data!.locations).toContainEqual(expect.objectContaining({ path: join(root, 'broken.py'), category: 'error' }))
 
-    writeFileSync(join(root, 'engine.rs'), '// run_kernel in comment\npub struct KernelConfig {\n    pub threads: usize,\n}\npub fn run_kernel(cfg: &KernelConfig) -> usize {\n    cfg.threads\n}\n')
-    writeFileSync(join(root, 'main.rs'), 'use crate::engine::{KernelConfig, run_kernel};\nfn main() {\n    let cfg = KernelConfig { threads: 4 };\n    let _ = run_kernel(&cfg);\n}\n')
-    const rsDef = await executor.navigateCode({ operation: 'definition', path: join(root, 'main.rs'), line: 4, column: 14 })
-    expect(rsDef).toMatchObject({
-      success: true,
-      data: {
-        status: 'structural',
-        language: 'rust',
-        locations: [expect.objectContaining({ path: join(root, 'engine.rs'), line: 5, name: 'run_kernel' })],
-      },
-    })
+      writeFileSync(join(root, 'engine.rs'), '// run_kernel in comment\npub struct KernelConfig {\n    pub threads: usize,\n}\npub fn run_kernel(cfg: &KernelConfig) -> usize {\n    cfg.threads\n}\n')
+      writeFileSync(join(root, 'main.rs'), 'use crate::engine::{KernelConfig, run_kernel};\nfn main() {\n    let cfg = KernelConfig { threads: 4 };\n    let _ = run_kernel(&cfg);\n}\n')
+      const rsDef = await structuralService.run(root, { operation: 'definition', path: join(root, 'main.rs'), line: 4, column: 14 })
+      expect(rsDef).toMatchObject({
+        success: true,
+        data: {
+          status: 'structural',
+          language: 'rust',
+          locations: [expect.objectContaining({ path: join(root, 'engine.rs'), line: 5, name: 'run_kernel' })],
+        },
+      })
+    } finally {
+      await structuralService.shutdown()
+    }
   })
 
   it('keeps reference pages complete and rejects changes in another source file', async () => {

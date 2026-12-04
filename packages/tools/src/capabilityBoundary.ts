@@ -96,15 +96,18 @@ function collectSymlinkResolutionChain(inputPath: string, depth = 0, hops: strin
   if (depth > 40) throw new Error(`Symlink recursion limit exceeded: ${inputPath}`)
   let cursor = normalizeMacSystemAliases(resolve(inputPath))
   if (process.platform === 'darwin') cursor = cursor.normalize('NFC')
-  hops.push(cursor)
   const missingSegments: string[] = []
 
   while (true) {
     try {
       const stat = lstatSync(cursor)
       if (stat.isSymbolicLink()) {
+        const linkParent = dirname(cursor)
+        const canonicalLinkParent = linkParent === cursor ? cursor : safeNativeRealpath(linkParent)
+        const canonicalHop = resolve(canonicalLinkParent, basename(cursor), ...missingSegments)
+        hops.push(process.platform === 'darwin' ? canonicalHop.normalize('NFC') : canonicalHop)
         const linkTarget = readlinkSync(cursor)
-        const resolvedTarget = resolve(dirname(cursor), linkTarget)
+        const resolvedTarget = resolve(linkParent, linkTarget)
         const nextPath = resolve(resolvedTarget, ...missingSegments)
         return collectSymlinkResolutionChain(nextPath, depth + 1, hops)
       }

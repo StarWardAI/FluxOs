@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path'
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Worker } from 'node:worker_threads'
 import type {
@@ -118,6 +118,33 @@ const TS_JS_EXTENSIONS = new Set([
   '.mjs',
   '.cjs',
 ])
+
+function hasLanguageProjectManifest(
+  workspaceRoot: string,
+  targetPath: string,
+  language: string,
+): boolean {
+  const manifests =
+    language === 'rust'
+      ? ['Cargo.toml', 'rust-project.json']
+      : language === 'go'
+        ? ['go.mod', 'go.work']
+        : []
+  if (manifests.length === 0) return true
+  let cursor = dirname(targetPath)
+  while (true) {
+    if (manifests.some(name => existsSync(join(cursor, name)))) {
+      return true
+    }
+    if (cursor === workspaceRoot) break
+    const parent = dirname(cursor)
+    if (parent === cursor) break
+    const rel = relative(workspaceRoot, parent)
+    if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) break
+    cursor = parent
+  }
+  return false
+}
 
 function resolveCodeNavigationWorkerPath(): string {
   try {
@@ -401,6 +428,23 @@ export class CodeNavigationService {
         return fallbackRes
       }
 
+      const unmanifestedEmptySemantic =
+        this.structuralFallback
+        && (request.operation === 'definition' || request.operation === 'references')
+        && lspRes.locations.length === 0
+        && (lspRes.language === 'rust' || lspRes.language === 'go')
+        && !hasLanguageProjectManifest(workspaceRoot, resolvedTarget, lspRes.language)
+      if (unmanifestedEmptySemantic) {
+        const fallbackRes = await this.runWorkerQuery(workspace, request)
+        if (fallbackRes.success && fallbackRes.data) {
+          const reason = `No ${lspRes.language === 'rust' ? 'Cargo.toml' : 'go.mod'} manifest found for semantic project analysis`
+          fallbackRes.data.lspStatus = 'unavailable'
+          fallbackRes.data.lspUnavailableReason = reason
+          fallbackRes.data.reason = reason
+        }
+        return fallbackRes
+      }
+
       const projectVersion = createHash('sha256')
         .update(JSON.stringify({ lsp: lspRes.serverLabel, path: resolvedTarget, ver: lspRes.sourceVersion }))
         .digest('hex')
@@ -442,10 +486,21 @@ export class CodeNavigationService {
       if (request.signal?.aborted) {
         return { success: false, errorKind: 'abort', error: 'Code navigation cancelled' }
       }
+      const reason = error instanceof Error ? error.message : String(error)
+      const isLspOnlyOperation = request.operation === 'hover' || request.operation === 'implementations'
+      if (this.structuralFallback && !isLspOnlyOperation) {
+        const fallbackRes = await this.runWorkerQuery(workspace, request)
+        if (fallbackRes.success && fallbackRes.data) {
+          fallbackRes.data.lspStatus = 'unavailable'
+          fallbackRes.data.lspUnavailableReason = reason
+          fallbackRes.data.reason = reason
+        }
+        return fallbackRes
+      }
       return {
         success: false,
         errorKind: 'environment',
-        error: error instanceof Error ? error.message : String(error),
+        error: reason,
       }
     }
   }
