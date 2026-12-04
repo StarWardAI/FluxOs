@@ -308,7 +308,7 @@ describe('NodeToolExecutor file and process lifecycle', () => {
   }))
 
   it.skipIf(process.platform === 'win32')('retains a real signal without inventing an exit code', async () => withWorkspace(async ({ workspace }) => {
-    const executor = new NodeToolExecutor(workspace)
+    const executor = new NodeToolExecutor(workspace, { capabilityProfile: 'danger-full-access' })
     const result = await executor.runProcess(process.execPath, ['-e', 'process.kill(process.pid, "SIGTERM")'], workspace)
     expect(result).toMatchObject({ success: true, data: { exitCode: null, exitSignal: 'SIGTERM' } })
     expect(commandProcessOutcome(result)).toEqual({ state: 'signaled', signal: 'SIGTERM' })

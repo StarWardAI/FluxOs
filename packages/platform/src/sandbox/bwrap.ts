@@ -488,7 +488,6 @@ export function compileLinuxBwrapInvocation(input: BwrapCompilationInput): Compi
     '--unshare-user',
     '--unshare-ipc',
     '--unshare-pid',
-    '--as-pid-1',
     '--cap-drop', 'ALL',
   ]
 

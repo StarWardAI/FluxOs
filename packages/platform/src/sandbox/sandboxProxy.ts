@@ -595,6 +595,7 @@ export class SandboxNetworkProxy {
       WS_PROXY: httpUrl,
       WSS_PROXY: httpUrl,
       NODE_USE_ENV_PROXY: '1',
+      NODE_NO_WARNINGS: '1',
       NPM_CONFIG_PROXY: httpUrl,
       NPM_CONFIG_HTTPS_PROXY: httpUrl,
       YARN_HTTP_PROXY: httpUrl,

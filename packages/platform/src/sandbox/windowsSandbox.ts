@@ -344,6 +344,7 @@ export function prepareWindowsRestrictedSandbox(
     extraEnv.ALL_PROXY = socksBlackhole
     extraEnv.all_proxy = socksBlackhole
     extraEnv.NODE_USE_ENV_PROXY = '1'
+    extraEnv.NODE_NO_WARNINGS = '1'
     extraEnv.NO_PROXY = noProxy
     extraEnv.no_proxy = noProxy
   }
