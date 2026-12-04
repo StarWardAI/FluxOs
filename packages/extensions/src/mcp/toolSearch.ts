@@ -10,10 +10,9 @@ const aliasGroups = [
   ['browser', 'webpage', 'webpages', '浏览器', '网页'],
   ['repository', 'repositories', 'repo', 'codebase', '仓库', '代码库'],
   ['issue', 'issues', 'ticket', 'tickets', '工单', '问题单'],
-  ['security', 'sec', 'audit', 'pentest', 'vuln', 'vulnerability', 'redkit', '安全', '渗透', '审计', '漏洞', '攻防'],
-  ['recon', 'probe', 'port', 'dns', 'tls', '探测', '测绘', '端口', '资产'],
-  ['codec', 'decode', 'encode', 'crypto', 'jwt', 'hash', '编码', '解码', '加密', '密码', '令牌'],
-  ['threat', 'hunt', 'log', 'forensics', 'sigma', 'yara', '威胁', '日志', '取证', '规则'],
+  ['security', 'sec', 'audit', 'vuln', 'vulnerability', '安全', '审计', '漏洞'],
+  ['codec', 'decode', 'encode', 'crypto', 'jwt', 'hash', '编码', '解码', '加密', '令牌'],
+  ['log', 'diagnostics', 'trace', '日志', '诊断', '追踪'],
 ] as const
 const aliases = new Map<string, string>(aliasGroups.flatMap(group => group.map(term => [term, group[0]] as const)))
 // ICU word segmentation can split domain words such as 工单 or 截屏. Match

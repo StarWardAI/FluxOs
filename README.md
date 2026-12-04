@@ -1,6 +1,6 @@
 # FluxOs
 
-FluxOs is the MIT-licensed Agent infrastructure powering the independent [FluxAgent](https://github.com/StarWardAI/FluxAgent) Apache-2.0 desktop product. It is an independent npm workspace, with no Desktop application, workbench assembly, DOM renderer, remote-control product or product Git history.
+FluxOs is the MIT-licensed Agent execution infrastructure powering the independent [FluxAgent-TUI](https://github.com/StarWardAI/FluxAgent-TUI) Apache-2.0 terminal coding agent. It is an independent npm workspace, with no host UI application, workbench assembly, DOM renderer, remote-control product or product Git history.
 
 ## Quick start
 
@@ -25,10 +25,10 @@ See [package architecture](docs/architecture/packages.md) for package ownership,
 
 | MIT FluxOs kernel | Apache-2.0 FluxAgent product |
 | --- | --- |
-| contracts, platform, models, tools, extensions, agent-runtime, geek | Electron application, standalone TUI client and native browser/computer/terminal adapters |
-| conversations, profiles, presentation | workbench assembly, DOM renderer, remote protocol, desktop UI and product services |
+| contracts, platform, models, tools, extensions, agent-runtime | standalone TUI/CLI client and native terminal/host adapters |
+| conversations, profiles, presentation | host UI, session orchestration and product services |
 
-All ten core packages are MIT licensed, publishable, independently built and tested. The workspace root is private to npm so consumers use the domain package APIs. FluxAgent is maintained in separate public Apache-2.0 repositories and depends on these packages; this repository does not depend on FluxAgent.
+All nine core packages are MIT licensed, publishable, independently built and tested. The workspace root is private to npm so consumers use the domain package APIs. FluxAgent-TUI is maintained in a separate public Apache-2.0 repository and depends on these packages; this repository does not depend on FluxAgent-TUI.
 
 ## Compatibility
 

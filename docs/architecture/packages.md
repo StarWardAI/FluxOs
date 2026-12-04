@@ -1,6 +1,6 @@
 # FluxOs package architecture
 
-FluxOs is the independent MIT kernel. Its ten public packages use `@fluxos/*` declared exports. The sibling Apache-2.0 FluxAgent products own workbench assembly, DOM/terminal rendering, remote control, Electron and native adapters; no core package depends on a product package. The assistant's public name is FluxAgent.
+FluxOs is the independent MIT kernel. Its nine public packages use `@fluxos/*` declared exports. The sibling Apache-2.0 FluxAgent products own workbench assembly, DOM/terminal rendering, remote control and native adapters; no core package depends on a product package. The assistant's public name is FluxAgent.
 
 ## Ownership
 
@@ -12,7 +12,6 @@ FluxOs is the independent MIT kernel. Its ten public packages use `@fluxos/*` de
 | `tools` | Tool registry, argument validation, shell parser-differential analyzer, capability boundary, permissions, executor, file/search/memory/process implementations |
 | `extensions` | MCP connections, Skills and sandboxed plugin lifecycle through kernel interfaces |
 | `agent-runtime` | AgentEngine, turn execution, context, child sessions, tool scheduling and run state |
-| `geek` | Security assessment scope guard, local arsenal server, tactical scripts and knowledge base |
 | `conversations` | Canonical event normalization, durable journals, replay and conversation repositories |
 | `profiles` | Profile isolation, workspace bindings and archive/import transactions |
 | `presentation` | Deterministic projections of current events and snapshots, without DOM ownership |
@@ -32,7 +31,6 @@ The following table reflects package manifests. It excludes external npm depende
 | `@fluxos/extensions` | `@fluxos/contracts`, `@fluxos/platform` |
 | `@fluxos/presentation` | `@fluxos/contracts` |
 | `@fluxos/agent-runtime` | `@fluxos/contracts`, `@fluxos/extensions`, `@fluxos/models`, `@fluxos/platform`, `@fluxos/presentation`, `@fluxos/tools` |
-| `@fluxos/geek` | `@fluxos/agent-runtime`, `@fluxos/contracts`, `@fluxos/extensions`, `@fluxos/platform` |
 | `@fluxos/conversations` | `@fluxos/agent-runtime`, `@fluxos/contracts`, `@fluxos/models`, `@fluxos/platform`, `@fluxos/presentation` |
 | `@fluxos/profiles` | `@fluxos/conversations`, `@fluxos/platform` |
 
@@ -44,7 +42,7 @@ The conversation layer normalizes and durably commits canonical facts before adv
 
 ## Versions and validation
 
-The root and ten public manifests currently use `1.0.1`; package versions describe APIs, while a consumer's pinned Git revision describes its source baseline. A dirty working tree can build different code at the same HEAD and version. Record HEAD, dirty state and source/build digests with validation; package metadata alone is not release provenance.
+The root and nine public manifests currently use `1.0.1`; package versions describe APIs, while a consumer's pinned Git revision describes its source baseline. A dirty working tree can build different code at the same HEAD and version. Record HEAD, dirty state and source/build digests with validation; package metadata alone is not release provenance.
 
 Run `npm ci`, `npm run verify`, `npm run build`, `npm run type-check`, `npm test` from the core repository. Build cleans package output, so do not run it concurrently with tests that consume `dist`. `npm run pack:core` verifies dry-run packaging. Kernel tests and compiled API checks do not certify a desktop product installation or real external services.
 
