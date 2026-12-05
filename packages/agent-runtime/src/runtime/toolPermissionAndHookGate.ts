@@ -219,7 +219,6 @@ export class ToolPermissionAndHookGate {
     let argsForValidation = toolCall.arguments
     if (
       toolCall.name === 'write_file'
-      || toolCall.name === 'replace_file'
       || toolCall.name === 'edit_file'
       || toolCall.name === 'multi_edit'
       || toolCall.name === 'apply_patch'
@@ -419,20 +418,6 @@ export class ToolPermissionAndHookGate {
         path: (toolCall.arguments.path as string) || '',
         operation: 'write',
         ...(rawBefore === null ? { createdNewFile: true } : {}),
-        totalLines: lines.length,
-        preview: lines.slice(0, 20).join('\n'),
-        ...this.host.buildDiffSnapshot(before, after),
-      }
-    }
-
-    if (toolCall.name === 'replace_file' && !isOutputFailure) {
-      const content = (toolCall.arguments.content as string) || ''
-      const lines = content.split('\n')
-      const before = snapshots.get(resolvedPath) ?? ''
-      const after = content
-      result.changeSummary = {
-        path: (toolCall.arguments.path as string) || '',
-        operation: 'edit',
         totalLines: lines.length,
         preview: lines.slice(0, 20).join('\n'),
         ...this.host.buildDiffSnapshot(before, after),

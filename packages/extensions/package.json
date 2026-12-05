@@ -47,10 +47,6 @@
       "types": "./dist/mcp/types.d.ts",
       "import": "./dist/mcp/types.js"
     },
-    "./plugins/bundledPlugins": {
-      "types": "./dist/plugins/bundledPlugins.d.ts",
-      "import": "./dist/plugins/bundledPlugins.js"
-    },
     "./plugins/pluginHost": {
       "types": "./dist/plugins/pluginHost.d.ts",
       "import": "./dist/plugins/pluginHost.js"

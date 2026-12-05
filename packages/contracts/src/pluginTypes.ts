@@ -1,5 +1,9 @@
-﻿import type { WorkflowCheckpointSpec } from './workflowSurfaceTypes'
+﻿import type { ToolParameter } from './agentTypes'
+import type { WorkflowCheckpointSpec } from './workflowSurfaceTypes'
 import type { HookEventName, HookMatcherRule } from './hookTypes'
+
+export type { ToolParameter }
+export type PluginToolParameter = ToolParameter
 
 /**
  * FluxAgent 插件系统类型定义
@@ -82,8 +86,6 @@ export interface PluginManifest {
 
 export type PluginCategory =
   | 'ai-model'      // AI 模型提供商
-  | 'theme'         // 主题
-  | 'language'      // 语言支持
   | 'tool'          // 工具
   | 'integration'   // 第三方集成
   | 'productivity'  // 生产力
@@ -93,9 +95,6 @@ export type ActivationEvent =
   | '*'                    // 启动时立即激活
   | 'onStartupFinished'    // 启动完成后
   | 'onCommand:<id>'       // 特定命令被调用
-  | 'onView:<id>'          // 特定视图被打开
-  | 'onFile:<glob>'        // 匹配文件被打开
-  | 'onLanguage:<lang>'    // 特定语言文件被打开
   | 'onMode:<mode>'        // 特定模式被激活
   | 'onTask:<type>';       // 特定类型任务被创建
 
@@ -122,9 +121,6 @@ export interface PluginContributes {
 
   /** 钩子 */
   hooks?: PluginHooks;
-
-  /** 视图 */
-  views?: PluginView[];
 }
 
 // 命令
@@ -133,7 +129,6 @@ export interface PluginCommand {
   title: string;
   category?: string;
   icon?: string;
-  when?: string; // 条件表达式
 }
 
 // 配置项
@@ -161,14 +156,6 @@ export interface PluginTool {
   icon?: string;
   parameters?: ToolParameter[];
   handler: string; // 处理函数名
-}
-
-export interface ToolParameter {
-  name: string;
-  type: 'string' | 'number' | 'boolean' | 'array' | 'object';
-  description: string;
-  required?: boolean;
-  default?: unknown;
 }
 
 // 代理
@@ -279,14 +266,6 @@ export type PluginHooks = Partial<Record<HookEventName, string | HookMatcherRule
   postToolUse?: string;
   onModeChange?: string;
   onFileChange?: string;
-}
-
-// 视图
-export interface PluginView {
-  id: string;
-  name: string;
-  when?: string;
-  icon?: string;
 }
 
 // ==================== 权限 ====================

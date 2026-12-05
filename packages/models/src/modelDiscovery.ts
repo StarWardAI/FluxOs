@@ -630,15 +630,9 @@ function normalizeLookupSlug(value: string): string {
 }
 
 function normalizeRelayLookupSlug(value: string): string {
-  let cleaned = value.trim().toLowerCase()
-  cleaned = cleaned.replace(/^(?:\[[^\]]+\]\s*)+/, '')
-  cleaned = cleaned.replace(/^(?:(?:pro|vip|free|fast)\/)+/i, '')
-  if (cleaned.includes('/')) {
-    cleaned = cleaned.slice(cleaned.lastIndexOf('/') + 1)
-  }
-  cleaned = cleaned.replace(/^(?:\[[^\]]+\]\s*)+/, '')
-  cleaned = stripCalendarDateStamps(cleaned.replace(/-latest$/i, '')).replace(/-\d{4}$/, '')
-  return normalizeLookupSlug(cleaned)
+  const segment = value.trim().toLowerCase().split('/').pop() ?? ''
+  const untagged = segment.replace(/^(?:\[[^\]]+\]\s*)+/, '').replace(/-latest$/i, '')
+  return normalizeLookupSlug(stripCalendarDateStamps(untagged).replace(/-\d{4}$/, ''))
 }
 
 function parseModelsDevReasoning(model: JsonRecord): {

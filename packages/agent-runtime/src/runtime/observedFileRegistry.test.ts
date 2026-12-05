@@ -61,7 +61,7 @@ describe('ObservedFileRegistry & WorkspaceCasStore integration', () => {
     expect(createRes.isError).toBe(false)
     expect(readFileSync(join(root, 'brand-new.ts'), 'utf8')).toBe('export const created = true\n')
 
-    // Blind write_file and replace_file on unread existing.ts are rejected
+    // Blind write_file on unread existing.ts is rejected
     const blindWrite = await execute({
       id: 'w-blind',
       name: 'write_file',
@@ -70,14 +70,6 @@ describe('ObservedFileRegistry & WorkspaceCasStore integration', () => {
     expect(blindWrite).toMatchObject({ isError: true, errorKind: 'validation' })
     expect(blindWrite.output).toContain('refusing to overwrite existing unread file')
     expect(readFileSync(join(root, 'existing.ts'), 'utf8')).toBe('export const original = 1\n')
-
-    const blindReplace = await execute({
-      id: 'r-blind',
-      name: 'replace_file',
-      arguments: { path: 'existing.ts', content: 'clobbered' },
-    })
-    expect(blindReplace).toMatchObject({ isError: true, errorKind: 'validation' })
-    expect(blindReplace.output).toContain('refusing to replace existing unread file')
 
     const blindEdit = await execute({
       id: 'e-blind',
@@ -111,7 +103,7 @@ describe('ObservedFileRegistry & WorkspaceCasStore integration', () => {
     expect(patchAddNew.isError).toBe(false)
     expect(readFileSync(join(root, 'patch-added.ts'), 'utf8')).toContain('addedViaPatch = true')
 
-    // After reading existing.ts, replace_file succeeds cleanly
+    // After reading existing.ts, write_file succeeds cleanly
     const readRes = await execute({
       id: 'read-existing',
       name: 'read_file',
@@ -119,12 +111,12 @@ describe('ObservedFileRegistry & WorkspaceCasStore integration', () => {
     })
     expect(readRes.isError).toBe(false)
 
-    const validReplace = await execute({
-      id: 'r-valid',
-      name: 'replace_file',
+    const validWrite = await execute({
+      id: 'w-valid',
+      name: 'write_file',
       arguments: { path: 'existing.ts', content: 'export const original = 2\n' },
     })
-    expect(validReplace.isError).toBe(false)
+    expect(validWrite.isError).toBe(false)
     expect(readFileSync(join(root, 'existing.ts'), 'utf8')).toBe('export const original = 2\n')
   })
 

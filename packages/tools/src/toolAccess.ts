@@ -31,7 +31,7 @@ function declare(names: string, ...access: ToolResourceAccess[]): void {
 declare('read_file list_directory', { kind: 'filesystem', access: 'read', scope: 'workspace', argument: 'path' })
 declare('search_files search_content', { kind: 'filesystem', access: 'read', scope: 'workspace', argument: 'path' })
 declare('code_navigation', { kind: 'filesystem', access: 'read', scope: 'workspace' })
-declare('write_file replace_file edit_file multi_edit delete_file', { kind: 'filesystem', access: 'write', scope: 'workspace', argument: 'path' })
+declare('write_file edit_file multi_edit delete_file', { kind: 'filesystem', access: 'write', scope: 'workspace', argument: 'path' })
 declare('apply_patch', { kind: 'filesystem', access: 'write', scope: 'workspace', argument: 'patch' })
 declare('web_search web_fetch', { kind: 'network', access: 'read', scope: 'external' }, { kind: 'memory', access: 'write', scope: 'run' })
 declare('read_web_source', { kind: 'memory', access: 'read', scope: 'run', argument: 'source_id' })

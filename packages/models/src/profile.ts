@@ -6,18 +6,6 @@ import { quarantineCorruptFileSync, withFileLockSync, writeFileAtomicSync } from
 export type FluxAgentInterfaceLanguage = 'zh-CN' | 'en'
 export type FluxAgentAiOutputLanguage = 'follow-user' | 'zh-CN' | 'en' | 'ja' | 'ko' | 'custom'
 
-export interface PersonaDefinition {
-  id: string
-  nameZh: string
-  nameEn: string
-  descriptionZh: string
-  descriptionEn: string
-  systemPrompt: string
-  isCustom?: boolean
-}
-
-export type PersonaProfile = PersonaDefinition
-
 export interface FluxAgentProfile {
   version: number
   interfaceLanguage: FluxAgentInterfaceLanguage
@@ -25,33 +13,13 @@ export interface FluxAgentProfile {
   customAiOutputLanguage: string
   enabledPersonaIds: string[]
   defaultPersonaId: string
-  customPersonaName: string
   customPersonaPrompt: string
   customInstructions: string
   updatedAt: string
 }
 
-export type UserProfile = FluxAgentProfile
-
 export const FLUXAGENT_PROFILE_VERSION = 1
 export const PROFILE_FILE_NAME = 'profile.json'
-
-export const BUILT_IN_PERSONAS: PersonaProfile[] = []
-
-export const PERSONA_DEFINITIONS: PersonaDefinition[] = [
-  ...BUILT_IN_PERSONAS,
-  {
-    id: 'custom',
-    nameZh: '自定义人设',
-    nameEn: 'Custom Persona',
-    descriptionZh: '使用你自己写的 FluxAgent 行为风格。',
-    descriptionEn: 'Use your own FluxAgent behavior style.',
-    systemPrompt: '',
-    isCustom: true,
-  },
-]
-
-const BUILTIN_PERSONA_IDS = BUILT_IN_PERSONAS.map(persona => persona.id)
 
 export const DEFAULT_PROFILE: FluxAgentProfile = {
   version: FLUXAGENT_PROFILE_VERSION,
@@ -60,7 +28,6 @@ export const DEFAULT_PROFILE: FluxAgentProfile = {
   customAiOutputLanguage: '',
   enabledPersonaIds: [],
   defaultPersonaId: '',
-  customPersonaName: '',
   customPersonaPrompt: '',
   customInstructions: '',
   updatedAt: '',
@@ -119,7 +86,6 @@ export function normalizeProfile(rawValue: unknown): FluxAgentProfile {
     customAiOutputLanguage: stringValue(raw.customAiOutputLanguage || raw.customOutputLanguage),
     enabledPersonaIds,
     defaultPersonaId,
-    customPersonaName: stringValue(raw.customPersonaName),
     customPersonaPrompt,
     customInstructions: stringValue(raw.customInstructions),
     updatedAt: stringValue(raw.updatedAt),
@@ -164,14 +130,6 @@ export function resetProfile(): FluxAgentProfile {
   return saveProfile({ ...DEFAULT_PROFILE, updatedAt: new Date().toISOString() })
 }
 
-export function getPersonaDefinition(id: string): PersonaDefinition | undefined {
-  return PERSONA_DEFINITIONS.find(persona => persona.id === id)
-}
-
-export function getBuiltinPersonaIds(): string[] {
-  return [...BUILTIN_PERSONA_IDS]
-}
-
 function outputLanguageInstruction(profile: FluxAgentProfile): string {
   switch (profile.aiOutputLanguage) {
     case 'zh-CN':
@@ -192,39 +150,17 @@ function outputLanguageInstruction(profile: FluxAgentProfile): string {
   }
 }
 
-function personaInstruction(profile: FluxAgentProfile): { id: string; name: string; prompt: string } | null {
-  if (profile.defaultPersonaId === 'custom' && profile.customPersonaPrompt) {
-    return {
-      id: 'custom',
-      name: profile.customPersonaName || 'Custom Persona',
-      prompt: profile.customPersonaPrompt,
-    }
-  }
-
-  const persona = getPersonaDefinition(profile.defaultPersonaId)
-  if (!persona || !persona.systemPrompt.trim()) return null
-  return {
-    id: persona.id,
-    name: persona.nameEn,
-    prompt: persona.systemPrompt,
-  }
-}
-
 export function buildProfileSystemPromptSection(profileValue: unknown): string {
   const profile = normalizeProfile(profileValue)
-  const persona = personaInstruction(profile)
+  const customPersonaPrompt = profile.defaultPersonaId === 'custom' ? profile.customPersonaPrompt.trim() : ''
   const customInstructions = profile.customInstructions.trim()
   const lines = [
     '<fluxagent_profile>',
     `<output_language>${outputLanguageInstruction(profile)}</output_language>`,
   ]
 
-  if (persona) {
-    lines.push(
-      `<persona id="${persona.id}" name="${persona.name}">`,
-      persona.prompt.trim(),
-      '</persona>',
-    )
+  if (customPersonaPrompt) {
+    lines.push('<persona id="custom">', customPersonaPrompt, '</persona>')
   }
 
   if (customInstructions) {

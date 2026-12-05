@@ -737,7 +737,7 @@ function collectChildRunEvidence(turns: readonly AgentTurn[]): SubAgentEvidence[
       if (!result || result.isError || toolResultExecutionStatus(result) === 'failed') continue
       const rawPath = typeof call.arguments.path === 'string' ? call.arguments.path.trim() : ''
       if (!rawPath) continue
-      if (!['read_file', 'code_navigation', 'edit_file', 'multi_edit', 'write_file', 'replace_file'].includes(call.name)) {
+      if (!['read_file', 'code_navigation', 'edit_file', 'multi_edit', 'write_file'].includes(call.name)) {
         continue
       }
       const startLine = typeof call.arguments.offset === 'number' && call.arguments.offset >= 1

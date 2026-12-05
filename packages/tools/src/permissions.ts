@@ -27,7 +27,6 @@ export * from './gitCommitGate'
 
 const SESSION_GRANT_GROUPS = new Map<string, string>([
   ['write_file', 'file-write'],
-  ['replace_file', 'file-write'],
   ['edit_file', 'file-write'],
   ['multi_edit', 'file-write'],
   ['apply_patch', 'file-write'],
@@ -505,7 +504,6 @@ export class PermissionPipeline {
     if (toolName.includes('__')) return true
     return [
       'write_file',
-      'replace_file',
       'edit_file',
       'multi_edit',
       'apply_patch',

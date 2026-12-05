@@ -6,8 +6,6 @@ import { AgentEngine } from '@fluxos/agent-runtime/agentEngine'
 import { DefaultAgentStateProvider } from '@fluxos/agent-runtime/runtime/stateProvider'
 import type { AgentTurn } from '@fluxos/contracts/agentTypes'
 import type { ToolExecutor } from '@fluxos/contracts/toolExecutor'
-import { WorkProjectionEngine } from '@fluxos/presentation/workProjection'
-import { projectWorkProjection } from '@fluxos/presentation/taskFlowProjection'
 import { ConversationEventLog } from '../events/conversationEventLog'
 import { ConversationEventNormalizer } from '../events/conversationEventNormalizer'
 import { ConversationRuntimeRepositoryV2 } from './conversationRuntimeRepositoryV2'
@@ -74,11 +72,6 @@ describe('reasoning timing from producer to restored renderer input', () => {
     const restored = repository().load(value.id)!
     expect(restored.turns.find(candidate => candidate.role === 'assistant')?.metadata?.thinking)
       .toMatchObject({ content: 'Inspect evidence.', startedAt: 5_000, durationMs: 4_000 })
-    const work = new WorkProjectionEngine(restored.id).replace(restored.canonicalEvents!)
-    expect(Object.values(work.nodes).find(node => node.kind === 'reasoning'))
-      .toMatchObject({ startedAt: 5_000, updatedAt: 9_000, completedAt: 9_000, settled: true })
-    expect(Object.values(projectWorkProjection(work).nodes).find(node => node.kind === 'thinking'))
-      .toMatchObject({ createdAt: 5_000, updatedAt: 9_000, settled: true })
   })
 
   it.each([false, true])('preserves a measured zero duration, including interrupted=%s', async interrupted => {
@@ -97,8 +90,6 @@ describe('reasoning timing from producer to restored renderer input', () => {
     const events = log.appendMany(normalizer.restoreTurns([turn]))
     expect(events.find(event => event.type === 'stream.committed' && event.payload.channel === 'thinking')?.payload)
       .toMatchObject({ startedAt: 5_000, durationMs: 4_000 })
-    expect(Object.values(new WorkProjectionEngine('reasoning-timing').replace(events).nodes).find(node => node.kind === 'reasoning'))
-      .toMatchObject({ startedAt: 5_000, updatedAt: 9_000, completedAt: 9_000 })
   })
 
   it('does not invent timing for the actual historical committed-item shape', () => {
@@ -112,9 +103,6 @@ describe('reasoning timing from producer to restored renderer input', () => {
     expect(thinking?.content).toBe('Historical reasoning')
     expect(thinking?.startedAt).toBeUndefined()
     expect(thinking?.durationMs).toBeUndefined()
-    const work = new WorkProjectionEngine(restored.id).replace(restored.canonicalEvents!)
-    expect(Object.values(work.nodes).find(node => node.kind === 'reasoning'))
-      .toMatchObject({ startedAt: committedAt, updatedAt: committedAt, completedAt: committedAt })
   })
 
   it.each([-1, Number.NaN, Number.POSITIVE_INFINITY])('rejects invalid measured duration %s before writing a reasoning item', durationMs => {

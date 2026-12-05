@@ -10,8 +10,8 @@
  *   - Emit a compact diagnostic string for the UI or console
  */
 
-import { createHash } from 'node:crypto'
 import { resolveOpenAICacheLifetimeMode } from '@fluxos/models/modelFamily'
+import { canonicalJsonStringify, sha256Hex } from '@fluxos/platform/canonicalHash'
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -41,24 +41,9 @@ function minimumCacheableTokens(model: string): number {
 // Hash helpers
 // ---------------------------------------------------------------------------
 
-function normalizeForHash(data: unknown): unknown {
-  if (Array.isArray(data)) {
-    return data.map(normalizeForHash)
-  }
-  if (data && typeof data === 'object') {
-    const input = data as Record<string, unknown>
-    const output: Record<string, unknown> = {}
-    for (const key of Object.keys(input).sort()) {
-      output[key] = normalizeForHash(input[key])
-    }
-    return output
-  }
-  return data
-}
-
 function computeHash(data: unknown): number {
   try {
-    return createHash('sha256').update(JSON.stringify(normalizeForHash(data))).digest().readUInt32BE(0)
+    return Number.parseInt(sha256Hex(canonicalJsonStringify(data)).slice(0, 8), 16)
   } catch {
     return 0
   }

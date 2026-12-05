@@ -72,8 +72,11 @@ it('keeps definition lookup, refresh, spawn, retry and skills scoped to each liv
 
     const skills = new SkillRuntime(workspaces[0], join(root, 'user-skills'))
     syncAgentSkills(skills, engines[0].getAgentDefinitions())
-    expect(skills.getAll().map(skill => skill.id)).toContain('skill_a')
+    expect(skills.getAll().map(skill => skill.id)).not.toContain('skill_a')
     expect(skills.getAll().map(skill => skill.id)).not.toContain('skill_b_new')
+    const workspaceADef = engines[0].getAgentDefinitions().find(def => def.id === 'scoped_reviewer') as { skills?: string[] } | undefined
+    expect(workspaceADef?.skills).toContain('skill_a')
+    expect(workspaceADef?.skills).not.toContain('skill_b_new')
 
     rmSync(join(workspaces[0], '.fluxagent', 'agents', 'reviewer.md'))
     engines[0].reloadAgents()

@@ -2,8 +2,7 @@ import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from '
 import { isAbsolute, join, relative, resolve, sep } from 'path'
 import type { SubAgentDefinition, SubAgentThinking } from '@fluxos/contracts/subAgentTypes'
 import { getActiveProfilePaths } from '@fluxos/platform/profilePaths'
-
-// ── Frontmatter 解析 ──────────────────────────────────────────────
+import { parseFrontmatter } from '../shared/frontmatter'
 
 interface AgentFrontmatter {
   name?: string
@@ -14,88 +13,44 @@ interface AgentFrontmatter {
   temperature?: number
   thinking?: SubAgentThinking
   color?: string
-  skills?: string[]           // 关联的 skill IDs
+  skills?: string[]
   maxOutputTokens?: number
   requestTimeoutMs?: number
   requiredToolCalls?: Record<string, number>
 }
 
-function parseFrontmatter(content: string): { meta: AgentFrontmatter; body: string } {
-  const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/)
-  if (!match) return { meta: {}, body: content }
+function toStringArray(value: unknown): string[] | undefined {
+  if (Array.isArray(value)) {
+    return value.map(item => String(item).trim()).filter(Boolean)
+  }
+  if (typeof value === 'string' && value.trim()) {
+    return [value.trim()]
+  }
+  return undefined
+}
 
-  const yamlBlock = match[1]
-  const body = match[2]
+function parseAgentFrontmatter(content: string): { meta: AgentFrontmatter; body: string } {
+  const { meta: raw, body } = parseFrontmatter(content)
   const meta: AgentFrontmatter = {}
 
-  let currentKey: string | null = null
-  let currentArray: string[] | null = null
+  if (typeof raw.name === 'string') meta.name = raw.name
+  if (typeof raw.description === 'string') meta.description = raw.description
+  if (typeof raw.thinking === 'string') meta.thinking = raw.thinking as SubAgentThinking
+  if (typeof raw.color === 'string') meta.color = raw.color
 
-  for (const rawLine of yamlBlock.split('\n')) {
-    const line = rawLine.replace(/\r$/, '')
+  const tools = toStringArray(raw.tools)
+  if (tools !== undefined) meta.tools = tools
+  const skills = toStringArray(raw.skills)
+  if (skills !== undefined) meta.skills = skills
 
-    // 数组续行（以 - 开头，且当前有活跃的数组 key）
-    if (currentArray && line.match(/^\s*-\s+/)) {
-      const val = line.replace(/^\s*-\s+/, '').trim().replace(/^["']|["']$/g, '')
-      if (val) currentArray.push(val)
-      continue
-    }
+  if (typeof raw.maxTurns === 'number') meta.maxTurns = raw.maxTurns
+  if (typeof raw.maxParallel === 'number') meta.maxParallel = raw.maxParallel
+  if (typeof raw.temperature === 'number') meta.temperature = raw.temperature
+  if (typeof raw.maxOutputTokens === 'number') meta.maxOutputTokens = raw.maxOutputTokens
+  if (typeof raw.requestTimeoutMs === 'number') meta.requestTimeoutMs = raw.requestTimeoutMs
 
-    // 新的 key: value
-    const kv = line.match(/^(\w+):\s*(.*)$/)
-    if (!kv) continue
-
-    // 切换 key 时，保存之前的数组
-    if (currentArray && currentKey) {
-      ;(meta as any)[currentKey] = currentArray
-      currentArray = null
-      currentKey = null
-    }
-
-    const [, key, rawValue] = kv
-    const value = rawValue.trim()
-
-    // 数组类型字段
-    if (key === 'tools' || key === 'skills') {
-      if (value.startsWith('[')) {
-        // 内联数组 [a, b, c]
-        try {
-          ;(meta as any)[key] = JSON.parse(value)
-        } catch {
-          ;(meta as any)[key] = value.replace(/[[\]]/g, '').split(',').map(s => s.trim()).filter(Boolean)
-        }
-      } else if (value === '') {
-        // 多行数组，后续行以 - 开头
-        currentKey = key
-        currentArray = []
-      } else {
-        ;(meta as any)[key] = [value]
-      }
-      continue
-    }
-
-    // 数值类型
-    if (key === 'maxTurns' || key === 'maxParallel' || key === 'temperature' || key === 'maxOutputTokens' || key === 'requestTimeoutMs') {
-      const num = Number(value)
-      if (!isNaN(num)) (meta as any)[key] = num
-      continue
-    }
-
-    if (key === 'requiredToolCalls') {
-      try {
-        const parsed = JSON.parse(value)
-        if (parsed && !Array.isArray(parsed) && typeof parsed === 'object') meta.requiredToolCalls = parsed
-      } catch {}
-      continue
-    }
-
-    // 字符串类型
-    ;(meta as any)[key] = value.replace(/^["']|["']$/g, '')
-  }
-
-  // 保存最后一个数组
-  if (currentArray && currentKey) {
-    ;(meta as any)[currentKey] = currentArray
+  if (raw.requiredToolCalls && typeof raw.requiredToolCalls === 'object' && !Array.isArray(raw.requiredToolCalls)) {
+    meta.requiredToolCalls = raw.requiredToolCalls as Record<string, number>
   }
 
   return { meta, body }
@@ -273,7 +228,7 @@ function mapToDefinition(
 
 function loadAgentFromFile(filePath: string, source: 'project' | 'user' | 'builtin'): LoadedAgent {
   const raw = readFileSync(filePath, 'utf-8')
-  const { meta, body } = parseFrontmatter(raw)
+  const { meta, body } = parseAgentFrontmatter(raw)
   return { ...mapToDefinition(meta, body, source, filePath), rawContent: raw }
 }
 

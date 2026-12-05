@@ -551,7 +551,7 @@ describe('AgentEngine MCP dispatch', () => {
       output: expect.stringContaining('files__replace'),
       data: { kind: 'items', items: expect.arrayContaining([
         expect.objectContaining({ title: 'files__replace' }),
-        expect.objectContaining({ title: 'replace_file' }),
+        expect.objectContaining({ title: 'edit_file' }),
       ]) },
     })
     engine.destroy()
@@ -1502,7 +1502,7 @@ describe('AgentEngine tool scheduling and task contracts', () => {
         stage: 'direction-count',
         title: '选择方向数量',
         question: '这次要生成多少个设计方向？',
-        trigger: { tools: ['write_file', 'replace_file'], argument: 'path', endsWith: '/premise.md' },
+        trigger: { tools: ['write_file', 'edit_file'], argument: 'path', endsWith: '/premise.md' },
         blockBeforeTrigger: ['create_tasks'],
       }],
     }
@@ -1514,8 +1514,8 @@ describe('AgentEngine tool scheduling and task contracts', () => {
       expect(internal.workflowBlockedToolMessage({ id: 'allowed', name: 'write_file', arguments: { path: '.fluxagent/design-atlas/run/premise.md' } }))
         .toBeUndefined()
       expect(internal.workflowCheckpointTriggerMatches(internal.activeWorkflowContract.checkpoints[0], {
-        id: 'replace-trigger',
-        name: 'replace_file',
+        id: 'edit-trigger',
+        name: 'edit_file',
         arguments: { path: '.fluxagent/design-atlas/run/premise.md' },
       })).toBe(true)
     } finally {
@@ -2165,15 +2165,15 @@ describe('AgentEngine Git integration state', () => {
 
     try {
       const results = await executeToolCalls([{
-        id: 'replace-without-commit',
-        name: 'replace_file',
+        id: 'write-without-commit',
+        name: 'write_file',
         arguments: { path: 'src/example.ts', content: 'after\n' },
       }])
 
       expect(results).toHaveLength(1)
       expect(results[0]).toMatchObject({
         isError: false,
-        changeSummary: { operation: 'edit', before: 'before\n', after: 'after\n' },
+        changeSummary: { operation: 'write', before: 'before\n', after: 'after\n' },
       })
       expect(writeFile).toHaveBeenCalledOnce()
       expect(runProcess).not.toHaveBeenCalled()
@@ -4594,6 +4594,56 @@ describe('WorldStateDelta and tool output spill integration invariants', () => {
     } finally {
       engine.destroy()
       rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('AgentEngine restoreConversationState and rewindToTurn', () => {
+  it('atomically restores turns and context state, and rewinds to a target turn', () => {
+    const stateProvider = new DefaultAgentStateProvider({
+      provider: 'custom',
+      apiKey: 'test',
+      baseUrl: 'http://example.test',
+      model: 'test-model',
+      contextWindow: 100_000,
+      maxTokens: 4096,
+    }, process.cwd())
+    const engine = new AgentEngine({
+      mode: 'vibe',
+      approvalPolicy: 'full',
+      workspacePath: process.cwd(),
+      gitEnabled: false,
+    }, {} as ToolExecutor, stateProvider)
+    try {
+      const turns: AgentTurn[] = [
+        { id: 'u1', role: 'user', content: 'first', timestamp: 10 },
+        { id: 'a1', role: 'assistant', content: 'reply 1', timestamp: 20 },
+        { id: 'u2', role: 'user', content: 'second', timestamp: 30 },
+        { id: 'a2', role: 'assistant', content: 'reply 2', timestamp: 40 },
+      ]
+      engine.restoreConversationState(turns, {
+        contextSegments: [{ id: 'seg-1', summary: 'old summary', startMessageId: 'u0', endMessageId: 'a0', messageCount: 2, estimatedTokens: 10, createdAt: 5 }],
+        contextReservoir: [],
+        contextCompactionState: null,
+        emitRunState: false,
+      })
+      expect(engine.getSession().turns.map(t => t.id)).toEqual(['u1', 'a1', 'u2', 'a2'])
+      expect(engine.getContextSegments()).toHaveLength(1)
+
+      const rewound = engine.rewindToTurn('u2', { emitRunState: false })
+      expect(rewound.rewound).toBe(true)
+      expect(rewound.keptTurns.map(t => t.id)).toEqual(['u1', 'a1'])
+      expect(rewound.removedTurns.map(t => t.id)).toEqual(['u2', 'a2'])
+      expect(engine.getSession().turns.map(t => t.id)).toEqual(['u1', 'a1'])
+      expect(engine.getContextSegments()).toEqual([])
+      expect(engine.getContextReservoir()).toEqual([])
+      expect(engine.getContextCompactionState()).toBeNull()
+
+      const missing = engine.rewindToTurn('does-not-exist')
+      expect(missing.rewound).toBe(false)
+      expect(missing.removedTurns).toEqual([])
+    } finally {
+      engine.destroy()
     }
   })
 })

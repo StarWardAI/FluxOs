@@ -515,7 +515,7 @@ exports[`provider wire parity frozen before adapter extraction > openai_chat / k
       ],
       "model": "kimi-k3",
       "parallel_tool_calls": true,
-      "prompt_cache_key": "tf:kimi-k3:7c3b7h:dnatwc",
+      "prompt_cache_key": "tf:kimi-k3:3b5de7efacc6:0fe0af039759",
       "reasoning_effort": "high",
       "stream": true,
       "stream_options": {
@@ -676,7 +676,7 @@ exports[`provider wire parity frozen before adapter extraction > openai_chat / o
       ],
       "model": "gpt-6.2-astra",
       "parallel_tool_calls": true,
-      "prompt_cache_key": "tf:gpt-6.2-astra:7c3b7h:1loyg2v",
+      "prompt_cache_key": "tf:gpt-6.2-astra:3b5de7efacc6:6d58a36ae4db",
       "reasoning_effort": "high",
       "stream": true,
       "stream_options": {
@@ -1043,7 +1043,7 @@ exports[`provider wire parity frozen before adapter extraction > openai_response
       "max_output_tokens": 4096,
       "model": "gpt-6.2-astra",
       "parallel_tool_calls": true,
-      "prompt_cache_key": "tf:gpt-6.2-astra:7c3b7h:18rhv9z",
+      "prompt_cache_key": "tf:gpt-6.2-astra:3b5de7efacc6:d7f5c4ebbce4",
       "reasoning": {
         "effort": "high",
         "summary": "detailed",
@@ -1228,7 +1228,7 @@ exports[`provider wire parity frozen before adapter extraction > openai_response
       "max_output_tokens": 4096,
       "model": "gpt-6.2-astra",
       "parallel_tool_calls": false,
-      "prompt_cache_key": "tf:gpt-6.2-astra:7c3b7h:1ea9y9u",
+      "prompt_cache_key": "tf:gpt-6.2-astra:3b5de7efacc6:e9cea5ed4b7d",
       "reasoning": {
         "effort": "high",
         "summary": "detailed",

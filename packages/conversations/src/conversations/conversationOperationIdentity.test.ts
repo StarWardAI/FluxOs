@@ -6,11 +6,8 @@ import type { AgentTurn, ToolCall, ToolResult } from '@fluxos/contracts/agentTyp
 import type { AnyConversationEvent } from '@fluxos/contracts/conversationEvent'
 import { createAgentRuntime, type AgentRuntime } from '@fluxos/agent-runtime/runtime/agentRuntime'
 import { ConversationRuntimeRepositoryV2 } from './conversationRuntimeRepositoryV2'
-import { WorkProjectionEngine } from '@fluxos/presentation/workProjection'
 import { AgentSessionRehydrator } from '@fluxos/agent-runtime/runtime/agentSessionRehydrator'
 import { TaskManager } from '@fluxos/agent-runtime/taskManager'
-import { TranscriptIndex } from '@fluxos/presentation'
-import { applyTaskFlowEvent, createTaskFlowProjection } from '@fluxos/presentation/taskFlowProjection'
 
 const roots: string[] = []
 const runtimes: AgentRuntime[] = []
@@ -21,7 +18,7 @@ afterEach(async () => {
 })
 
 describe('operation identity across canonical ID normalization', () => {
-  it.each(['canonical', 'live_projection', 'incremental_flow', 'transcript_index', 'rehydration'])('retains distinct repeated provider IDs on %s', async surface => {
+  it.each(['canonical', 'rehydration'])('retains distinct repeated provider IDs on %s', async surface => {
     const root = mkdtempSync(join(tmpdir(), 'fluxagent-repeated-operation-'))
     roots.push(root)
     const runtime = createAgentRuntime({ workspacePath: root, workspaceName: 'fixture', conversationId: 'conversation',
@@ -59,22 +56,6 @@ describe('operation identity across canonical ID normalization', () => {
       for (const call of runtime.engine.getSession().turns.flatMap(turn => turn.toolCalls ?? [])) {
         expect(await execute(call)).toMatchObject({ isError: true, operation: { replay: 'blocked' } })
       }
-    } else if (surface === 'live_projection') {
-      const projection = new WorkProjectionEngine(context.id, context.id).replace(events)
-      expect(Object.values(projection.nodes).filter(node => node.kind === 'tool')).toHaveLength(2)
-    } else if (surface === 'incremental_flow') {
-      const projection = events.reduce(applyTaskFlowEvent, createTaskFlowProjection(context.id))
-      const tools = Object.values(projection.nodes).filter(node => node.kind === 'tool')
-      expect(tools).toHaveLength(2)
-      expect(tools.every(tool => tool.status === 'completed' && tool.invocationId)).toBe(true)
-    } else if (surface === 'transcript_index') {
-      const index = new TranscriptIndex()
-      index.reset(turns)
-      const projection = new WorkProjectionEngine(context.id, context.id).replace(events)
-      const tools = Object.values(projection.nodes).filter(node => node.kind === 'tool')
-      expect(index.calls.size).toBe(2)
-      expect(index.results.size).toBe(2)
-      expect(tools.map(node => index.results.get(node.invocationId!)?.changeSummary?.path)).toEqual(['first', 'second'])
     } else {
       const rehydrator = new AgentSessionRehydrator()
       const restored = rehydrator.rehydrateMessages(rehydrator.messagesFromTurns(turns), { systemTurns: [], taskManager: new TaskManager() })

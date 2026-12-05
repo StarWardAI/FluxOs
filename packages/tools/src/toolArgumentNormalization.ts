@@ -11,7 +11,6 @@ const FILE_PATH_SYNONYM_TOOLS = new Set([
   'write_file',
   'edit_file',
   'multi_edit',
-  'replace_file',
   'delete_file',
   'list_directory',
   'search_files',
@@ -77,8 +76,7 @@ export function canonicalizeToolArguments(
   }
 
   switch (toolName) {
-    case 'write_file':
-    case 'replace_file': {
+    case 'write_file': {
       mapSynonym(normalized, 'content', ['file_text'])
       break
     }

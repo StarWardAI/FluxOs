@@ -1052,6 +1052,47 @@ export class AgentEngine {
     }
   }
 
+  restoreConversationState(
+    turns: AgentTurn[],
+    state?: {
+      contextSegments?: ContextSegment[]
+      contextReservoir?: ContextReservoirEntry[]
+      contextCompactionState?: ContextCompactionState | null
+      emitRunState?: boolean
+      emitRuntimeEvents?: boolean
+    },
+  ): void {
+    this.restoreFromTurns(turns, {
+      emitRunState: state?.emitRunState,
+      emitRuntimeEvents: state?.emitRuntimeEvents,
+    })
+    this.setContextSegments(state?.contextSegments ?? [])
+    this.setContextReservoir(state?.contextReservoir ?? [])
+    this.setContextCompactionState(state?.contextCompactionState ?? null)
+  }
+
+  rewindToTurn(
+    turnId: string,
+    options?: { inclusive?: boolean; emitRunState?: boolean; emitRuntimeEvents?: boolean },
+  ): { rewound: boolean; keptTurns: AgentTurn[]; removedTurns: AgentTurn[] } {
+    const fullTurns = this.getFullConversationTurns()
+    const index = fullTurns.findIndex(turn => turn.id === turnId)
+    if (index < 0) {
+      return { rewound: false, keptTurns: fullTurns, removedTurns: [] }
+    }
+    const cutoff = options?.inclusive === true ? index + 1 : index
+    const keptTurns = fullTurns.slice(0, cutoff)
+    const removedTurns = fullTurns.slice(cutoff)
+    this.restoreConversationState(keptTurns, {
+      contextSegments: [],
+      contextReservoir: [],
+      contextCompactionState: null,
+      emitRunState: options?.emitRunState,
+      emitRuntimeEvents: options?.emitRuntimeEvents,
+    })
+    return { rewound: true, keptTurns, removedTurns }
+  }
+
   setDisabledTools(toolNames: string[]): void {
     this.disabledToolNames = new Set(toolNames)
     this.config.disabledTools = toolNames

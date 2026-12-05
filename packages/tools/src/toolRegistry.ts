@@ -108,19 +108,6 @@ const definitions: Omit<EnhancedToolDef, 'access'>[] = [
     requiredMode: ['vibe'],
   },
   {
-    name: 'replace_file',
-    description: 'Replace an existing file with complete new contents after reading it with read_file.',
-    category: 'write',
-    parameters: [
-      { name: 'path', type: 'string', description: 'Existing workspace-relative file path.', required: true, schema: NON_EMPTY_STRING_SCHEMA },
-      { name: 'content', type: 'string', description: 'Complete replacement file content; an empty string clears the file.', required: true },
-    ],
-    isReadOnly: false,
-    isDestructive: true,
-    isConcurrencySafe: false,
-    requiredMode: ['vibe'],
-  },
-  {
     name: 'edit_file',
     description: 'Replace a snippet in a file (L1: prefixes stripped automatically). Provide path before old_content and new_content.',
     category: 'write',

@@ -3,7 +3,6 @@ import type { ModelCapabilities } from '@fluxos/contracts/modelConfigTypes'
 import type { SubAgentDefinition } from '@fluxos/contracts/subAgentTypes'
 import { loadAgentsFromDir, type LoadedAgent } from '@fluxos/extensions/agents/loader'
 import type { SkillRuntime } from '@fluxos/extensions/skills/runtime'
-import type { LoadedSkill } from '@fluxos/extensions/skills/loader'
 
 export type SubAgentModelTier = 'inherit' | 'fast' | 'balanced' | 'deep'
 
@@ -246,25 +245,9 @@ export function loadDynamicAgents(workspacePath: string): SubAgentRegistry {
   registry.reload(workspacePath)
   return registry
 }
-export function registerAgent(def: SubAgentDefinition, skillRuntime?: SkillRuntime): void {
+export function registerAgent(def: SubAgentDefinition, _skillRuntime?: SkillRuntime): void {
   const loaded = def as LoadedAgent
   registeredAgents.set(def.id, loaded)
-
-  // 自动注册代理关联的 skills
-  if (loaded.skills && loaded.skills.length > 0 && skillRuntime) {
-    const agentSkills: LoadedSkill[] = loaded.skills.map(skillId => ({
-      id: skillId,
-      name: skillId,
-      command: `/${skillId}`,
-      description: `Skill registered by agent: ${def.id}`,
-      category: 'custom' as const,
-      systemPrompt: '',
-      source: 'system' as const,
-      filePath: `[agent:${def.id}]`,
-      rawContent: '',
-    }))
-    skillRuntime.registerSkills(agentSkills)
-  }
 }
 
 /**
@@ -289,26 +272,9 @@ export function getAvailableAgentTypes(registry?: SubAgentRegistry): string[] {
 }
 
 /**
- * 将所有动态代理关联的 skills 同步到 SkillRuntime
- * 在 SkillRuntime 初始化后调用一次即可
+ * Retained for API compatibility. Agent-declared skill references are resolved
+ * against real loaded skills rather than registering synthetic empty stubs.
  */
-export function syncAgentSkills(skillRuntime: SkillRuntime, definitions = getAllAgentDefinitions()): void {
-  for (const definition of definitions) {
-    const agent = definition as LoadedAgent
-    const loaded = agent as LoadedAgent
-    if (!loaded.skills || loaded.skills.length === 0) continue
-
-    const agentSkills: LoadedSkill[] = loaded.skills.map(skillId => ({
-      id: skillId,
-      name: skillId,
-      command: `/${skillId}`,
-      description: `Skill registered by agent: ${agent.id}`,
-      category: 'custom' as const,
-      systemPrompt: '',
-      source: 'system' as const,
-      filePath: `[agent:${agent.id}]`,
-      rawContent: '',
-    }))
-    skillRuntime.registerSkills(agentSkills)
-  }
+export function syncAgentSkills(_skillRuntime: SkillRuntime, _definitions = getAllAgentDefinitions()): void {
+  // No-op: do not register synthetic empty skill stubs.
 }

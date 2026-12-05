@@ -1,16 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import {
-  BUILT_IN_PERSONAS,
   DEFAULT_PROFILE,
   buildProfileSystemPromptSection,
-  getBuiltinPersonaIds,
   normalizeProfile,
 } from './profile'
 
 describe('FluxOs profile', () => {
-  it('defaults the interface to Simplified Chinese without built-in roleplay personas', () => {
-    expect(BUILT_IN_PERSONAS).toEqual([])
-    expect(getBuiltinPersonaIds()).toEqual([])
+  it('normalizes empty profile input to clean defaults without built-in personas', () => {
     expect(DEFAULT_PROFILE.interfaceLanguage).toBe('zh-CN')
     expect(DEFAULT_PROFILE.enabledPersonaIds).toEqual([])
     expect(DEFAULT_PROFILE.defaultPersonaId).toBe('')
@@ -41,14 +37,13 @@ describe('FluxOs profile', () => {
     expect(section).not.toContain('<persona')
   })
 
-  it('uses custom persona text only when configured', () => {
+  it('includes custom persona prompt only when configured', () => {
     const section = buildProfileSystemPromptSection({
       defaultPersonaId: 'custom',
-      customPersonaName: 'Strict Reviewer',
       customPersonaPrompt: 'Review every claim carefully.',
     })
 
-    expect(section).toContain('<persona id="custom" name="Strict Reviewer">')
+    expect(section).toContain('<persona id="custom">')
     expect(section).toContain('Review every claim carefully.')
   })
 })

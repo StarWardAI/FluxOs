@@ -290,6 +290,7 @@ describe('Default allowlist proxy & Seatbelt isolated/allowlist loopback policy'
   it('skips macOS unified log queries on ordinary non-zero exits or already-attributed proxy blocks', () => {
     expect(shouldQueryMacosSeatbeltLog(0, null, '', '', [])).toBe(false)
     expect(shouldQueryMacosSeatbeltLog(1, null, 'AssertionError: expected 1 to be 2', '', [])).toBe(false)
+    expect(shouldQueryMacosSeatbeltLog(1, null, 'Failed to run sandbox unit test: cannot create fixture', '', [])).toBe(false)
     expect(shouldQueryMacosSeatbeltLog(1, null, '', '', [
       { timestamp: Date.now(), backend: 'macos-seatbelt', kind: 'network', operation: 'proxy-connect', target: 'evil.com' },
     ])).toBe(false)

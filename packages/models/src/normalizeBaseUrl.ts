@@ -60,6 +60,18 @@ export function isAnthropicEndpointUrl(baseUrl?: string): boolean {
   }
 }
 
+const FIRST_PARTY_PROVIDER_HOSTS: ReadonlyMap<string, FluxAgentProvider> = new Map([
+  ['api.deepseek.com', 'deepseek'],
+  ['api.openai.com', 'openai'],
+  ['api.anthropic.com', 'anthropic'],
+  ['openrouter.ai', 'openrouter'],
+  ['api.moonshot.cn', 'kimi'],
+  ['api.moonshot.ai', 'kimi'],
+  ['api.kimi.com', 'kimi'],
+  ['open.bigmodel.cn', 'glm'],
+  ['api.z.ai', 'glm'],
+])
+
 /**
  * Infer a known first-party provider identifier from an explicit API URL host
  * when the connection would otherwise be stored as generic `custom`.
@@ -75,11 +87,9 @@ export function inferProviderFromBaseUrl(
   } catch {
     return fallback
   }
-  if (host === 'api.deepseek.com' || host.endsWith('.deepseek.com')) return 'deepseek'
-  if (host === 'api.openai.com') return 'openai'
-  if (host === 'api.anthropic.com') return 'anthropic'
-  if (host === 'openrouter.ai' || host.endsWith('.openrouter.ai')) return 'openrouter'
-  if (host === 'api.moonshot.cn' || host === 'api.moonshot.ai' || host === 'api.kimi.com') return 'kimi'
-  if (host === 'open.bigmodel.cn' || host === 'api.z.ai') return 'glm'
+  const exact = FIRST_PARTY_PROVIDER_HOSTS.get(host)
+  if (exact) return exact
+  if (host.endsWith('.deepseek.com')) return 'deepseek'
+  if (host.endsWith('.openrouter.ai')) return 'openrouter'
   return fallback
 }

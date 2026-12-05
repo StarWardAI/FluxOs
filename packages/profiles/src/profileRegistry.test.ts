@@ -40,7 +40,7 @@ describe('InstallationProfileRegistry', () => {
     const initial = registry.initialize()
     expect(initial).toMatchObject({ installationId: 'installation-1', activeProfileId: 'profile-1' })
     expect(initial.profiles).toHaveLength(1)
-    expect(initial.profiles[0]).toMatchObject({ displayName: '默认资料', state: 'ready' })
+    expect(initial.profiles[0]).toMatchObject({ displayName: 'Default', state: 'ready' })
     expect(existsSync(registry.activeContext().storage.conversationsRoot)).toBe(true)
 
     const second = registry.create({ displayName: ' Work   Profile ' })
@@ -52,7 +52,7 @@ describe('InstallationProfileRegistry', () => {
     registry.activate(second.profile.id)
     const restored = new InstallationProfileRegistry(root).initialize()
     expect(restored.activeProfileId).toBe('profile-2')
-    expect(restored.profiles.map(profile => profile.displayName)).toEqual(['默认资料', 'Work Profile'])
+    expect(restored.profiles.map(profile => profile.displayName)).toEqual(['Default', 'Work Profile'])
   })
 
   it('rebuilds an invalid registry from valid profile metadata without deleting data', () => {

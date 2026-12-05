@@ -36,9 +36,8 @@ describe('file input admission through the real executor', () => {
     }
   })
 
-  it.each(['write_file', 'replace_file'])('%s writes exactly zero bytes', async name => {
-    if (name === 'replace_file') writeFileSync(join(root, 'target.txt'), 'previous content\r\n')
-    const result = await execute({ id: name, name, arguments: { path: 'target.txt', content: '' } })
+  it('write_file writes exactly zero bytes', async () => {
+    const result = await execute({ id: 'write_file', name: 'write_file', arguments: { path: 'target.txt', content: '' } })
     expect(result.isError).toBe(false)
     expect(existsSync(join(root, 'target.txt'))).toBe(true)
     expect(readFileSync(join(root, 'target.txt'))).toEqual(Buffer.alloc(0))
@@ -60,7 +59,7 @@ describe('file input admission through the real executor', () => {
     ['multi_edit', { edits: [{ old_string: 'remove', new_string: null }] }],
     ['multi_edit', { edits: [] }],
     ['write_file', {}],
-    ['replace_file', { content: null }],
+    ['write_file', { content: null }],
   ])('%s rejects invalid input without changing the file: %j', async (name, args) => {
     writeFileSync(join(root, 'target.txt'), 'remove\r\nkeep')
     const result = await execute({ id: 'invalid', name: name as string, arguments: { path: 'target.txt', ...args as object } })

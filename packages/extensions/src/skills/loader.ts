@@ -2,6 +2,7 @@ import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from '
 import { isAbsolute, join, relative, resolve, sep } from 'path'
 import type { Skill } from '@fluxos/contracts/skillTypes'
 import { getActiveProfilePaths } from '@fluxos/platform/profilePaths'
+import { parseFrontmatter } from '../shared/frontmatter'
 
 export interface LoadedSkill extends Skill {
   source: 'system'
@@ -18,32 +19,19 @@ interface SkillFrontmatter {
   icon?: string
 }
 
-function parseFrontmatter(content: string): { meta: SkillFrontmatter; body: string } {
-  const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/)
-  if (!match) return { meta: {}, body: content }
-
-  const yamlBlock = match[1]
-  const body = match[2]
+function parseSkillFrontmatter(content: string): { meta: SkillFrontmatter; body: string } {
+  const { meta: raw, body } = parseFrontmatter(content)
   const meta: SkillFrontmatter = {}
-
-  for (const line of yamlBlock.split('\n')) {
-    const kv = line.match(/^(\w+):\s*(.+)$/)
-    if (!kv) continue
-    const [, key, value] = kv
-    if (key === 'allowedTools') {
-      try {
-        meta.allowedTools = JSON.parse(value)
-      } catch {
-        meta.allowedTools = value.replace(/[[\]]/g, '').split(',').map(s => s.trim())
-      }
-    } else {
-      const trimmedVal = value.trim()
-      ;(meta as any)[key] = /^(['"])[\s\S]*\1$/.test(trimmedVal)
-        ? trimmedVal.slice(1, -1).replace(/\\"/g, '"')
-        : trimmedVal
-    }
+  if (typeof raw.name === 'string') meta.name = raw.name
+  if (typeof raw.description === 'string') meta.description = raw.description
+  if (typeof raw.whenToUse === 'string') meta.whenToUse = raw.whenToUse
+  if (typeof raw.category === 'string') meta.category = raw.category
+  if (typeof raw.icon === 'string') meta.icon = raw.icon
+  if (Array.isArray(raw.allowedTools)) {
+    meta.allowedTools = raw.allowedTools.map(item => String(item).trim()).filter(Boolean)
+  } else if (typeof raw.allowedTools === 'string' && raw.allowedTools.trim()) {
+    meta.allowedTools = [raw.allowedTools.trim()]
   }
-
   return { meta, body }
 }
 
@@ -62,7 +50,7 @@ function loadSkillFromDir(dirPath: string, allowedRoot: string, source: 'system'
     const realSkillFile = realpathSync(skillFile)
     if (!isContainedInRoot(allowedRoot, realSkillFile)) return null
     const rawContent = readFileSync(realSkillFile, 'utf-8')
-    const { meta, body } = parseFrontmatter(rawContent)
+    const { meta, body } = parseSkillFrontmatter(rawContent)
     const dirName = dirPath.split(/[\\/]/).pop() || 'unknown'
 
     return {

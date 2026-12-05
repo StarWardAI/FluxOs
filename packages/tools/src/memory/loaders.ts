@@ -10,6 +10,7 @@
 import * as fs from 'fs'
 import * as path from 'path'
 import type { Memory, MemoryFileAnchor, MemoryGroup } from '@fluxos/contracts/memoryTypes'
+import { sha256Short } from '@fluxos/platform/canonicalHash'
 import { CONTROL_TOKEN_PATTERNS, INVISIBLE_CODEPOINTS, sanitizeMemoryText } from './sanitizer'
 
 interface LoaderContext {
@@ -35,11 +36,7 @@ export const FLUXAGENT_RULE_FILES = [
 ]
 
 function memoryId(absPath: string, index: number): string {
-  let hash = 5381
-  for (let i = 0; i < absPath.length; i += 1) {
-    hash = ((hash << 5) + hash + absPath.charCodeAt(i)) | 0
-  }
-  return `mem_${(hash >>> 0).toString(36)}_${index}`
+  return `mem_${sha256Short(absPath, 12)}_${index}`
 }
 
 function toRelative(workspacePath: string, absPath: string): string {

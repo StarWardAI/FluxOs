@@ -66,14 +66,12 @@ const KERNEL_DENIAL_HINTS: readonly string[] = [
   'operation not permitted',
   'permission denied',
   'read-only file system',
-  'sandbox',
+  'sandbox-exec:',
+  'sandbox:',
   'eperm',
   'eacces',
   'erofs',
   'network is unreachable',
-  "can't create",
-  'cannot create',
-  'unable to access',
 ] as const
 
 export interface SeatbeltLogQueryGateInput {

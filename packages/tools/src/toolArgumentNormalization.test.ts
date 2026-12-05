@@ -19,7 +19,7 @@ describe('canonicalizeToolArguments & silent synonym normalization', () => {
     })
     expect(validateToolArgs('write_file', { filepath: 'src/out.ts', content: 'ok' })).toEqual({ valid: true })
 
-    // SWE-agent / Codex `file_text -> content` alias on write_file and replace_file (including empty string)
+    // SWE-agent / Codex `file_text -> content` alias on write_file (including empty string)
     const writeWithFileText = { file_path: 'src/new.py', file_text: 'print("hi")\n' }
     expect(canonicalizeToolArguments('write_file', writeWithFileText)).toEqual({
       path: 'src/new.py',
@@ -28,11 +28,11 @@ describe('canonicalizeToolArguments & silent synonym normalization', () => {
     expect(writeWithFileText).toEqual({ file_path: 'src/new.py', file_text: 'print("hi")\n' })
     expect(validateToolArgs('write_file', writeWithFileText)).toEqual({ valid: true })
 
-    expect(canonicalizeToolArguments('replace_file', { filepath: 'src/clear.ts', file_text: '' })).toEqual({
+    expect(canonicalizeToolArguments('write_file', { filepath: 'src/clear.ts', file_text: '' })).toEqual({
       path: 'src/clear.ts',
       content: '',
     })
-    expect(validateToolArgs('replace_file', { filepath: 'src/clear.ts', file_text: '' })).toEqual({ valid: true })
+    expect(validateToolArgs('write_file', { filepath: 'src/clear.ts', file_text: '' })).toEqual({ valid: true })
 
     // Explicit canonical `content` takes precedence over `file_text`
     expect(canonicalizeToolArguments('write_file', { path: 'src/a.ts', content: 'canonical', file_text: 'alias' })).toEqual({

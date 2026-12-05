@@ -29,6 +29,7 @@ import {
 import { exchangeModelRequest, getModelProviderAdapter } from '@fluxos/models/modelProvider'
 import { runModelRequest } from '@fluxos/models/modelRequestOrchestrator'
 import type { ModelSurface } from '@fluxos/models/modelSurface'
+import { canonicalJsonStringify, sha256Short } from '@fluxos/platform/canonicalHash'
 import { getResidentToolsForMode } from '@fluxos/tools/toolRegistry'
 import type { CacheBreakResult, CacheMonitor } from '../cacheMonitor'
 import type { ContextManager } from '../contextManager'
@@ -61,22 +62,7 @@ export type PromptModuleSnapshot = {
 }
 
 export function stableHash(value: unknown): string {
-  const normalize = (input: unknown): unknown => {
-    if (Array.isArray(input)) return input.map(normalize)
-    if (input && typeof input === 'object') {
-      const record = input as Record<string, unknown>
-      const output: Record<string, unknown> = {}
-      for (const key of Object.keys(record).sort()) output[key] = normalize(record[key])
-      return output
-    }
-    return input
-  }
-  const text = JSON.stringify(normalize(value))
-  let hash = 5381
-  for (let i = 0; i < text.length; i++) {
-    hash = ((hash << 5) + hash) + text.charCodeAt(i)
-  }
-  return (hash >>> 0).toString(36)
+  return sha256Short(canonicalJsonStringify(value), 12)
 }
 
 export interface ModelTurnRunnerHost {
@@ -155,6 +141,7 @@ export class ModelTurnRunner {
   modelRequestId = ''
   currentModelRequestRound = 0
   lastTruncatedToolCalls: Array<{ id: string; name: string }> = []
+  private lastPromptModuleHashes = new Map<string, string>()
 
   constructor(private readonly host: ModelTurnRunnerHost) {}
 
@@ -163,6 +150,7 @@ export class ModelTurnRunner {
     this.lastWorldStateMode = null
     this.lastWorldStateWorkflow = ''
     this.emittedFinalDeliveryContractForTurn = false
+    this.lastPromptModuleHashes.clear()
   }
 
   resetRunCounters(): void {
@@ -772,49 +760,27 @@ export class ModelTurnRunner {
         return ''
       }
     }
+    const buildModule = (id: string, label: string, value: unknown, chars: number): PromptModuleSnapshot => {
+      const hash = stableHash(value)
+      const previousHash = this.lastPromptModuleHashes.get(id)
+      const stable = previousHash === undefined || previousHash === hash
+      this.lastPromptModuleHashes.set(id, hash)
+      return { id, label, hash, chars, stable }
+    }
+    const tailMessages = messages.slice(-4)
     const modules: PromptModuleSnapshot[] = [
-      {
-        id: 'system',
-        label: 'System',
-        hash: stableHash(systemPrompt),
-        chars: systemPrompt.length,
-        stable: true,
-      },
-      {
-        id: 'tools',
-        label: 'Tools',
-        hash: stableHash(tools),
-        chars: moduleText(tools).length,
-        stable: true,
-      },
-      {
-        id: 'workspace',
-        label: 'Workspace',
-        hash: stableHash({
-          workspace: this.host.getConfig().workspacePath,
-          memory: workspaceMemoryText,
-        }),
-        chars: workspaceMemoryText?.length || 0,
-        stable: true,
-      },
-      {
-        id: 'context',
-        label: 'Context',
-        hash: stableHash(segments.map(segment => ({
-          start: segment.startMessageId,
-          end: segment.endMessageId,
-          summary: segment.summary,
-        }))),
-        chars: contextChars,
-        stable: false,
-      },
-      {
-        id: 'tail',
-        label: 'Tail',
-        hash: stableHash(messages.slice(-4)),
-        chars: moduleText(messages.slice(-4)).length,
-        stable: false,
-      },
+      buildModule('system', 'System', systemPrompt, systemPrompt.length),
+      buildModule('tools', 'Tools', tools, moduleText(tools).length),
+      buildModule('workspace', 'Workspace', {
+        workspace: this.host.getConfig().workspacePath,
+        memory: workspaceMemoryText,
+      }, workspaceMemoryText?.length || 0),
+      buildModule('context', 'Context', segments.map(segment => ({
+        start: segment.startMessageId,
+        end: segment.endMessageId,
+        summary: segment.summary,
+      })), contextChars),
+      buildModule('tail', 'Tail', tailMessages, moduleText(tailMessages).length),
     ]
     this.host.emitEvent({ type: 'cache:modules', modules })
   }

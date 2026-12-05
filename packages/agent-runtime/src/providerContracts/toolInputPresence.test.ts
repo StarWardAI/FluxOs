@@ -27,7 +27,6 @@ function fillNullable(schema: Schema, value: unknown): unknown {
 
 const validCases: Array<[string, Record<string, unknown>]> = [
   ['write_file', { path: 'a.txt', content: '' }],
-  ['replace_file', { path: 'a.txt', content: '' }],
   ['edit_file', { path: 'a.txt', old_content: 'remove', new_content: '' }],
   ['multi_edit', { path: 'a.txt', edits: [{ old_string: 'remove', new_string: '' }] }],
   ['create_tasks', { tasks: [{ title: 'Task', description: '', priority: 'minor', dependencies: [] }] }],
@@ -44,7 +43,6 @@ const invalidCases: Array<[string, Record<string, unknown>]> = [
   ['write_file', { path: 'a.txt' }],
   ['write_file', { path: 'a.txt', content: null }],
   ['write_file', { path: '', content: '' }],
-  ['replace_file', { path: 'a.txt', content: null }],
   ['edit_file', { path: 'a.txt', old_content: 'remove' }],
   ['edit_file', { path: 'a.txt', old_content: 'remove', new_content: null }],
   ['edit_file', { path: 'a.txt', old_content: '', new_content: 'x' }],

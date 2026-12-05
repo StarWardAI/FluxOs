@@ -13,7 +13,7 @@ import {
   type ProfileRegistrySnapshot,
 } from './types'
 
-const DEFAULT_PROFILE_NAME = '默认资料'
+const DEFAULT_PROFILE_NAME = 'Default'
 const MAX_PROFILE_NAME_LENGTH = 80
 
 export interface InstallationProfileRegistryOptions {

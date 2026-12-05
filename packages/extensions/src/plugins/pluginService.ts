@@ -1,15 +1,13 @@
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
-import { cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { tmpdir } from 'node:os'
+import { cp, lstat, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { HookMatcherRule, HookSecurityWarning } from '@fluxos/contracts/hookTypes'
 import type { PluginManifest, PluginPermission, PluginTool } from '@fluxos/contracts/pluginTypes'
 import { AtomicJsonStore } from '@fluxos/platform/atomicJsonStore'
 import { parseHooksSettingsDocument, type HookEngine } from '../hooks/hookEngine'
 import type { McpClient } from '../mcp/client'
 import type { McpLocalToolDefinition } from '../mcp/types'
-import { BUNDLED_PLUGINS, type BundledPlugin } from './bundledPlugins'
 import { codePluginHostUnavailableReason, PluginHostProcess, unsupportedCodePermissions } from './pluginHost'
 import { assertApprovedPluginPermissions, validatePluginManifest } from './pluginManifestValidation'
 
@@ -171,7 +169,6 @@ export class PluginService {
   private readonly hosts = new Map<string, Map<McpClient, PluginHostProcess>>()
   private readonly mcpClients = new Map<McpClient, { conversationId: string }>()
   private readonly hookEngines = new Set<HookEngine>()
-  private bundledInitialization: Promise<void> | null = null
 
   constructor(
     storePath: string,
@@ -194,8 +191,6 @@ export class PluginService {
   async initialize(mcpClient: McpClient, context: { conversationId: string } = { conversationId: 'plugin-service-default' }): Promise<void> {
     this.mcpClients.set(mcpClient, { conversationId: context.conversationId })
     await mkdir(this.pluginsRoot, { recursive: true, mode: 0o700 })
-    if (!this.bundledInitialization) this.bundledInitialization = this.ensureBundledPlugins()
-    await this.bundledInitialization
     for (const record of this.data.plugins.filter(plugin => plugin.enabled)) {
       try { await this.activate(record.id) } catch (error) { this.setError(record.id, error) }
     }
@@ -289,58 +284,6 @@ export class PluginService {
   async installFromDirectory(sourcePath: string, approvedPermissions: PluginPermission[] = []): Promise<PluginSnapshot> {
     const inspected = await this.inspectDirectory(sourcePath)
     return this.installInspected(inspected.path, inspected.manifest, 'local', approvedPermissions)
-  }
-
-
-
-  private async installBundledPlugin(
-    entry: BundledPlugin,
-    enabled: boolean,
-  ): Promise<PluginSnapshot> {
-    const temporaryDirectory = await mkdtemp(join(tmpdir(), 'fluxagent-plugin-'))
-    try {
-      await writeFile(join(temporaryDirectory, 'plugin.json'), `${JSON.stringify(entry.manifest, null, 2)}\n`, { mode: 0o600 })
-      for (const [path, content] of Object.entries(entry.promptFiles || {})) {
-        const target = resolve(temporaryDirectory, safeRelativePath(path, 'Bundled plugin file'))
-        await mkdir(dirname(target), { recursive: true, mode: 0o700 })
-        await writeFile(target, content, { mode: 0o600 })
-      }
-      const inspected = await this.inspectDirectory(temporaryDirectory)
-      const snapshot = await this.installInspected(inspected.path, inspected.manifest, 'bundled', [])
-      if (!enabled) return snapshot
-      const record = this.requireRecord(entry.manifest.id)
-      record.enabled = true
-      record.updatedAt = Date.now()
-      this.persist()
-      return this.list()
-    } finally {
-      await rm(temporaryDirectory, { recursive: true, force: true })
-    }
-  }
-
-  private async ensureBundledPlugins(): Promise<void> {
-    for (const entry of BUNDLED_PLUGINS) {
-      const existing = this.data.plugins.find(plugin => plugin.id === entry.manifest.id)
-      if (existing) {
-        if (existing.source !== 'bundled') continue
-        try {
-          const installed = await this.inspectDirectory(existing.path)
-          if (installed.manifest.version === entry.manifest.version) {
-            continue
-          }
-        } catch {}
-        const managedRoot = resolve(this.pluginsRoot)
-        const managedPath = resolve(existing.path)
-        const child = relative(managedRoot, managedPath)
-        if (child && child !== '..' && !child.startsWith(`..${sep}`)) await rm(managedPath, { recursive: true, force: true })
-        const enabled = existing.enabled
-        this.data.plugins = this.data.plugins.filter(plugin => plugin.id !== existing.id)
-        this.persist()
-        await this.installBundledPlugin(entry, enabled)
-        continue
-      }
-      await this.installBundledPlugin(entry, entry.enabledByDefault)
-    }
   }
 
   async setEnabled(id: string, enabled: boolean): Promise<PluginSnapshot> {

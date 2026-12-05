@@ -245,12 +245,6 @@ describe('PermissionPipeline', () => {
       expect(result.verdict).toBe('ask')
     })
 
-    it('ask policy asks before whole-file replacement', () => {
-      const pipeline = new PermissionPipeline('ask')
-      const result = pipeline.check('replace_file', { path: 'notes.md', content: 'hello' })
-      expect(result.verdict).toBe('ask')
-    })
-
     it('ask policy asks before command execution', () => {
       const pipeline = new PermissionPipeline('ask')
       const result = pipeline.check('run_command', { command: 'npm test' })

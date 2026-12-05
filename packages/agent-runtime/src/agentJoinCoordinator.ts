@@ -63,7 +63,7 @@ export class AgentJoinCoordinator {
       )
     }
     lines.push('After joining or detaching, produce the final synthesized answer. Preserve the earlier candidate answer as a draft and revise it with the child results.')
-    return lines.join(String.fromCharCode(10))
+    return lines.join('\n')
   }
 }
 

@@ -44,7 +44,6 @@ const WORKSPACE_FILE_TOOL_NAMES = new Set([
   'read_tool_result',
   'read_file',
   'write_file',
-  'replace_file',
   'edit_file',
   'multi_edit',
   'apply_patch',
@@ -697,7 +696,7 @@ export class WorkspaceFileTools {
         if (!overwriteUnread && this.shouldEnforceReadBeforeWrite(basePath, filePath)) {
           if (!observedFiles.hasObserved(filePath, basePath)) {
             return toolFailure(
-              `Error: refusing to overwrite existing unread file "${args.path}". Call read_file first to inspect its current contents, or use edit_file / replace_file after reading.`,
+              `Error: refusing to overwrite existing unread file "${args.path}". Call read_file first to inspect its current contents, or use edit_file after reading.`,
               'validation',
               'none',
             )
@@ -726,44 +725,6 @@ export class WorkspaceFileTools {
         await this.emitFileChangedHook(filePath, 'write_file', basePath, operationSignal)
         const diagBlock = await this.collectPostWriteDiagnosticsBlock(String(args.path), filePath, content)
         return `File written: ${args.path} (File state is current in context — no need to re-read.)${diagBlock ? `\n${diagBlock}` : ''}`
-      }
-
-      case 'replace_file': {
-        const filePath = resolvePath(basePath, args.path as string)
-        const overwriteUnread = args.overwrite_unread === true
-        if (!overwriteUnread && this.shouldEnforceReadBeforeWrite(basePath, filePath) && !observedFiles.hasObserved(filePath, basePath)) {
-          return toolFailure(
-            `Error: refusing to replace existing unread file "${args.path}". Call read_file first to inspect its current contents before calling replace_file.`,
-            'validation',
-            'none',
-          )
-        }
-        const existing = await executor.readFile(filePath)
-        if (!existing.success) {
-          return toolFailure(`Error: replace_file requires an existing file - ${existing.error || 'file not found'}`, 'validation', 'none')
-        }
-        const existingHash = hashText(existing.data || '')
-        const observedSha = !overwriteUnread ? observedFiles.getObservedSha256(filePath, basePath) : undefined
-        if (observedSha && observedSha !== existingHash) {
-          return toolFailure(
-            `Source version changed for ${args.path} since it was last read in this session. Read the target again with read_file before replacing.`,
-            'validation',
-            'none',
-          )
-        }
-        await this.captureBeforeSnapshot(filePath, existing.data ?? null)
-        this.captureCasBeforeMutation(basePath, [filePath])
-        const content = args.content as string
-        const result = await executor.writeFile(filePath, content, {
-          source: 'ai',
-          label: 'AI replace_file',
-          expectedHash: existingHash,
-        })
-        if (!result.success) return fileMutationOutput(result, '')
-        observedFiles.recordMutation(filePath, hashText(content), { workspaceRoot: basePath })
-        await this.emitFileChangedHook(filePath, 'replace_file', basePath, operationSignal)
-        const diagBlock = await this.collectPostWriteDiagnosticsBlock(String(args.path), filePath, content)
-        return `File replaced: ${args.path} (File state is current in context — no need to re-read.)${diagBlock ? `\n${diagBlock}` : ''}`
       }
 
       case 'edit_file':

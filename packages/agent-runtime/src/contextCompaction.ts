@@ -155,7 +155,7 @@ const KNOWN_READ_FILE_TOOLS = new Set([
   'search_content',
   'code_navigation',
 ])
-const KNOWN_WRITE_FILE_TOOLS = new Set(['write_file', 'replace_file'])
+const KNOWN_WRITE_FILE_TOOLS = new Set(['write_file'])
 const KNOWN_EDIT_FILE_TOOLS = new Set(['edit_file', 'multi_edit', 'apply_patch'])
 const KNOWN_DELETE_FILE_TOOLS = new Set(['delete_file'])
 

@@ -1,7 +1,7 @@
 {
   "name": "@fluxos/profiles",
   "version": "1.0.1",
-  "description": "Profile isolation, archives, import, export and migration",
+  "description": "Profile isolation, storage layout, and workspace bindings",
   "type": "module",
   "license": "MIT",
   "sideEffects": false,
@@ -14,66 +14,6 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
-    },
-    "./profileArchive/archiveCrypto": {
-      "types": "./dist/profileArchive/archiveCrypto.d.ts",
-      "import": "./dist/profileArchive/archiveCrypto.js"
-    },
-    "./profileArchive/archivePath": {
-      "types": "./dist/profileArchive/archivePath.d.ts",
-      "import": "./dist/profileArchive/archivePath.js"
-    },
-    "./profileArchive/archiveScanner": {
-      "types": "./dist/profileArchive/archiveScanner.d.ts",
-      "import": "./dist/profileArchive/archiveScanner.js"
-    },
-    "./profileArchive/blobStore": {
-      "types": "./dist/profileArchive/blobStore.d.ts",
-      "import": "./dist/profileArchive/blobStore.js"
-    },
-    "./profileArchive/canonicalJson": {
-      "types": "./dist/profileArchive/canonicalJson.d.ts",
-      "import": "./dist/profileArchive/canonicalJson.js"
-    },
-    "./profileArchive/container": {
-      "types": "./dist/profileArchive/container.d.ts",
-      "import": "./dist/profileArchive/container.js"
-    },
-    "./profileArchive/exportComponents": {
-      "types": "./dist/profileArchive/exportComponents.d.ts",
-      "import": "./dist/profileArchive/exportComponents.js"
-    },
-    "./profileArchive/exportPlanner": {
-      "types": "./dist/profileArchive/exportPlanner.d.ts",
-      "import": "./dist/profileArchive/exportPlanner.js"
-    },
-    "./profileArchive/index": {
-      "types": "./dist/profileArchive/index.d.ts",
-      "import": "./dist/profileArchive/index.js"
-    },
-    "./profileArchive/manifest": {
-      "types": "./dist/profileArchive/manifest.d.ts",
-      "import": "./dist/profileArchive/manifest.js"
-    },
-    "./profileArchive/profileArchiveImporter": {
-      "types": "./dist/profileArchive/profileArchiveImporter.d.ts",
-      "import": "./dist/profileArchive/profileArchiveImporter.js"
-    },
-    "./profileArchive/profileArchiveService": {
-      "types": "./dist/profileArchive/profileArchiveService.d.ts",
-      "import": "./dist/profileArchive/profileArchiveService.js"
-    },
-    "./profileArchive/redaction": {
-      "types": "./dist/profileArchive/redaction.d.ts",
-      "import": "./dist/profileArchive/redaction.js"
-    },
-    "./profileArchive/types": {
-      "types": "./dist/profileArchive/types.d.ts",
-      "import": "./dist/profileArchive/types.js"
-    },
-    "./profileFeatureFlags": {
-      "types": "./dist/profileFeatureFlags.d.ts",
-      "import": "./dist/profileFeatureFlags.js"
     },
     "./profileLifecycleCoordinator": {
       "types": "./dist/profileLifecycleCoordinator.d.ts",

@@ -5,8 +5,6 @@ import { AgentContextCoordinator } from './runtime/agentContextCoordinator'
 import { WorkExecutionTracker } from './workExecutionTracker'
 import { TaskManager } from './taskManager'
 import { collectContinuationHandoffFacts } from './contextCompaction'
-import { projectChildTranscript } from '@fluxos/presentation/childTranscriptProjection'
-import type { ChildTranscriptItem } from '@fluxos/contracts/childAgentTypes'
 
 function fixture(failedIndex = 1) {
   const calls: ToolCall[] = ['one', 'two'].map(turnId => ({ id: 'reused', name: 'read_file', arguments: { path: `${turnId}.ts` },
@@ -43,15 +41,5 @@ describe('operation identities at context and activity boundaries', () => {
     const activities = Object.values(tracker.getSnapshot(new TaskManager()).runs[0]!.activities)
     expect(activities).toHaveLength(2)
     expect(activities.map(activity => activity.status)).toEqual(['completed', 'failed'])
-  })
-  it('joins child transcript results with the original operation in the same execution', () => {
-    const { calls, results } = fixture()
-    const records = calls.flatMap((call, index) => [
-      { id: `call-${index}`, sequence: index * 2, executionId: 'run', timestamp: index, kind: 'tool_call', toolCall: call },
-      { id: `result-${index}`, sequence: index * 2 + 1, executionId: 'run', timestamp: index, kind: 'tool_result', toolResult: results[index]! },
-    ] as ChildTranscriptItem[])
-    const tools = projectChildTranscript(records).flatMap(item => item.kind === 'tools' ? item.tools : [])
-    expect(tools).toHaveLength(2)
-    expect(tools.map(tool => tool.result?.output)).toEqual(['evidence-0', 'evidence-1'])
   })
 })

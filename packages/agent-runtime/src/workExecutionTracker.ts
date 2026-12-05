@@ -12,6 +12,7 @@ import {
   type WorkStep,
   type WorkStepStatus,
 } from '@fluxos/contracts/workExecutionTypes'
+import { canonicalJsonStringify } from '@fluxos/platform/canonicalHash'
 import type { TaskManager } from './taskManager'
 
 const MAX_RETAINED_RUNS = 24
@@ -41,12 +42,7 @@ function activityKind(_toolName: string): WorkActivityKind {
 }
 
 function toolArgumentsSignature(argumentsValue: Record<string, unknown>): string {
-  const normalize = (value: unknown): unknown => {
-    if (Array.isArray(value)) return value.map(normalize)
-    if (!value || typeof value !== 'object') return value
-    return Object.fromEntries(Object.entries(value as Record<string, unknown>).sort(([left], [right]) => left.localeCompare(right)).map(([key, item]) => [key, normalize(item)]))
-  }
-  return JSON.stringify(normalize(argumentsValue))
+  return canonicalJsonStringify(argumentsValue)
 }
 
 function stepStatus(task: TaskNode, tasks: Map<string, TaskNode>, calls: WorkActivity[]): WorkStepStatus {

@@ -19,6 +19,10 @@
       "types": "./dist/atomicJsonStore.d.ts",
       "import": "./dist/atomicJsonStore.js"
     },
+    "./canonicalHash": {
+      "types": "./dist/canonicalHash.d.ts",
+      "import": "./dist/canonicalHash.js"
+    },
     "./envScrubber": {
       "types": "./dist/envScrubber.d.ts",
       "import": "./dist/envScrubber.js"
