@@ -9,7 +9,6 @@ import type { AnyConversationEvent } from '../events/index'
 import type { WorkflowInstanceState } from '@fluxos/contracts/workflowSurfaceTypes'
 import { writeFileAtomicSync } from '@fluxos/platform/fileIO'
 import { RECOVERED_TOOL_RESULT_MESSAGE } from './recoveryMessages'
-import { redactComputerConversation, redactComputerJournalEntry } from '../privacy/computerPrivacy'
 import { getActiveProfilePaths } from '@fluxos/platform/profilePaths'
 import { generatedConversationTitle } from '@fluxos/presentation/conversationTitle'
 
@@ -938,7 +937,7 @@ function replayConversation(id: string, entries: ConversationJournalEntry[], tru
     conversation.recovery.interrupted = true
   }
   normalizeConversationTurns(conversation)
-  return redactComputerConversation(conversation)
+  return conversation
 }
 
 export function appendConversationJournal(id: string, entry: ConversationJournalEntry, root?: string): void {
@@ -947,7 +946,7 @@ export function appendConversationJournal(id: string, entry: ConversationJournal
 
 export function appendConversationJournalBatch(id: string, entries: ConversationJournalEntry[], root?: string): void {
   if (entries.length === 0) return
-  const persistedEntries = entries.map(redactComputerJournalEntry)
+  const persistedEntries = entries
   const filePath = conversationPath(id, 'jsonl', root)
   if (!checkedJournalBoundaries.has(filePath) && existsSync(filePath)) {
     const descriptor = openSync(filePath, 'r')
@@ -987,7 +986,7 @@ export function updateConversationMetadata(meta: ConversationMeta, root?: string
 }
 
 export function saveConversation(conv: PersistedConversation, options: { compact?: boolean } = {}, root?: string): void {
-  const persistedConversation = redactComputerConversation(conv)
+  const persistedConversation = conv
   const entry: ConversationJournalEntry = {
     version: 1,
     type: 'snapshot',

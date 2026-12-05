@@ -8,13 +8,6 @@ import type {
   ToolCall,
   ToolResult,
 } from '@fluxos/contracts/agentTypes'
-import { describeBrowserPermission, describeBrowserToolActivity } from '@fluxos/contracts/browserToolPresentation'
-import {
-  computerToolApprovalLevel,
-  describeComputerPermission,
-  describeComputerToolActivity,
-  isBuiltInComputerTool,
-} from '@fluxos/contracts/computerToolPresentation'
 import type { HookDecision, HookEventName } from '@fluxos/contracts/hookTypes'
 import type { AgentStateProvider } from '@fluxos/contracts/stateTypes'
 import type { ToolPermissionContext } from '@fluxos/contracts/toolAccess'
@@ -36,20 +29,6 @@ import type { ToolDispatchOutput } from './toolDispatchResult'
 import { isFluxOsSpillPath, type ToolOutputStore } from './toolOutputStore'
 
 const DEFAULT_TOOL_RESULT_MAX_CHARS = 20_000
-
-export function describeSemanticToolActivity(
-  name: string,
-  args: Record<string, unknown>,
-  status: 'running' | 'completed' | 'failed',
-) {
-  return describeComputerToolActivity(name, args, status)
-    || describeBrowserToolActivity(name, args, status)
-}
-
-export function describeSemanticToolPermission(name: string, args: Record<string, unknown>) {
-  return describeComputerPermission(name, args)
-    || describeBrowserPermission(name, args)
-}
 
 export interface ToolPermissionAndHookGateHost {
   getConfig(): AgentConfig
@@ -281,22 +260,16 @@ export class ToolPermissionAndHookGate {
       : DEFAULT_TOOL_RESULT_MAX_CHARS
     if (output.length <= maxResultChars) return result
 
-    const privateComputerOutput = isBuiltInComputerTool(toolCall.name)
-    const storedSource = !privateComputerOutput
-      ? this.host.getToolOutputStore().save(output, toolCall, this.host.outputSourceScope())
-      : undefined
+    const storedSource = this.host.getToolOutputStore().save(output, toolCall, this.host.outputSourceScope())
     if (storedSource) {
       storedSource.truncated = true
     }
 
-    if (privateComputerOutput || data?.kind === 'patch') {
+    if (data?.kind === 'patch') {
       const legacySourceNotice = storedSource
         ? ` Read the immutable original using read_tool_result(source_id="${storedSource.id}", offset=0); expiresAt=${storedSource.expiresAt}.`
-        : privateComputerOutput ? ' Computer evidence is ephemeral and is not retained by the generic source reader. Observe the application again.'
         : ' No full output snapshot was retained within the source budget. Use a narrower query or the original file/log reader.'
-      const specialNotice = data?.kind === 'patch'
-        ? `\n… <patch path listing truncated: ${output.length} chars total; full receipt retained in the tool result. Counts and status above are complete. Inspect files before preparing remaining changes; do not blindly retry this patch.${legacySourceNotice}>`
-        : `\n… <output truncated: ${output.length} UTF-16 chars total; model result budget is ${maxResultChars} chars.${legacySourceNotice}>`
+      const specialNotice = `\n… <patch path listing truncated: ${output.length} chars total; full receipt retained in the tool result. Counts and status above are complete. Inspect files before preparing remaining changes; do not blindly retry this patch.${legacySourceNotice}>`
       let previewChars = Math.max(1, maxResultChars - specialNotice.length)
       if (
         output.charCodeAt(previewChars - 1) >= 0xd800
@@ -586,14 +559,10 @@ export class ToolPermissionAndHookGate {
     context: ToolPermissionContext,
   ): {
     result: ReturnType<PermissionPipeline['check']>
-    computerApprovalLevel: ReturnType<typeof computerToolApprovalLevel> | null
     patchHasDelete: boolean
     patchParseError: boolean
   } {
     const permissions = this.host.getPermissions()
-    const computerApprovalLevel = context.trustedHostTool
-      ? computerToolApprovalLevel(toolCall.name, toolCall.arguments)
-      : null
     const permissionArgs = toolCall.name === 'run_command'
       ? { ...toolCall.arguments, approved: false }
       : toolCall.arguments
@@ -635,7 +604,7 @@ export class ToolPermissionAndHookGate {
       }
     }
 
-    return { result, computerApprovalLevel, patchHasDelete, patchParseError }
+    return { result, patchHasDelete, patchParseError }
   }
 
   async checkToolPermission(
@@ -702,7 +671,7 @@ export class ToolPermissionAndHookGate {
       preHook = this.preToolHookOutcomes.get(toolCall)
     }
 
-    let { result, computerApprovalLevel, patchHasDelete, patchParseError } = this.evaluateFullToolPermission(toolCall, context)
+    let { result, patchHasDelete, patchParseError } = this.evaluateFullToolPermission(toolCall, context)
 
     if (result.verdict === 'deny') {
       return {
@@ -714,7 +683,6 @@ export class ToolPermissionAndHookGate {
       }
     }
 
-    const isComputerAction = context.trustedHostTool && isBuiltInComputerTool(toolCall.name)
     const explicitHookAllow = preHook?.explicitDecision === 'allow'
     const explicitHookAsk = preHook?.explicitDecision === 'ask'
 
@@ -732,8 +700,6 @@ export class ToolPermissionAndHookGate {
       && toolCall.name !== 'delete_file'
       && !result.bypassImmune
       && !result.protectedTarget
-      && !computerApprovalLevel
-      && !isComputerAction
       && !result.requiresUnsandboxed
     ) {
       result = { ...result, verdict: 'allow' }
@@ -751,10 +717,7 @@ export class ToolPermissionAndHookGate {
       : toolCall.name === 'write_terminal' && typeof toolCall.arguments.data === 'string'
         ? toolCall.arguments.data
         : undefined
-    let semanticPermission = context.trustedHostTool ? describeSemanticToolPermission(toolCall.name, toolCall.arguments) : undefined
-    let singleUseOnly = isComputerAction
-      || computerApprovalLevel === 'always'
-      || patchHasDelete
+    let singleUseOnly = patchHasDelete
       || result.bypassImmune === true
       || Boolean(result.protectedTarget)
 
@@ -771,7 +734,7 @@ export class ToolPermissionAndHookGate {
           toolName: toolCall.name,
           toolCallId: toolCall.id,
           toolInput: toolCall.arguments,
-          permissionReason: semanticPermission?.reason || result.reason,
+          permissionReason: result.reason,
         }, { signal: operationSignal })
 
         if (permHook.additionalContext?.trim()) {
@@ -805,7 +768,6 @@ export class ToolPermissionAndHookGate {
           toolCall.arguments = normalizedPermInput
           const rechecked = this.evaluateFullToolPermission(toolCall, context)
           result = rechecked.result
-          computerApprovalLevel = rechecked.computerApprovalLevel
           patchHasDelete = rechecked.patchHasDelete
           patchParseError = rechecked.patchParseError
           if (result.verdict === 'deny') {
@@ -822,10 +784,7 @@ export class ToolPermissionAndHookGate {
             : toolCall.name === 'write_terminal' && typeof toolCall.arguments.data === 'string'
               ? toolCall.arguments.data
               : undefined
-          semanticPermission = context.trustedHostTool ? describeSemanticToolPermission(toolCall.name, toolCall.arguments) : undefined
-          singleUseOnly = isComputerAction
-            || computerApprovalLevel === 'always'
-            || patchHasDelete
+          singleUseOnly = patchHasDelete
             || result.bypassImmune === true
             || Boolean(result.protectedTarget)
         }
@@ -862,32 +821,23 @@ export class ToolPermissionAndHookGate {
         requestId: toolCall.id,
         toolName: toolCall.name,
         path: result.protectedTarget || this.extractToolCallPath(toolCall),
-        question: semanticPermission?.question || (toolCall.name === 'write_terminal'
-          ? '允许向终端发送这段输入吗？'
+        question: toolCall.name === 'write_terminal'
+          ? 'Allow sending this input to the terminal?'
           : result.requiresUnsandboxed
-            ? '该命令请求脱离系统沙盒在宿主机执行，允许授权吗？'
+            ? 'This command requests running outside the system sandbox on the host. Allow?'
             : command
-              ? '允许执行这个命令吗？'
-              : `允许执行 ${toolCall.name} 吗？`),
+              ? 'Allow running this command?'
+              : `Allow running ${toolCall.name}?`,
         options: singleUseOnly
           ? ['allow-once', 'deny']
           : ['allow-once', 'allow-run', 'allow-session', 'deny'],
-        reason: semanticPermission?.reason || result.reason || 'Operation requires approval',
+        reason: result.reason || 'Operation requires approval',
         command,
       },
     }, { signal: operationSignal, cancelDecision: 'deny' })
     if (runControl.getSnapshot().paused) await runControl.waitIfPaused()
     if (runControl.getRunSignal()?.aborted) throw runControl.createStopInterruption()
     const decision = this.parsePermissionDecision(response)
-    if (isComputerAction && decision !== 'allow-once' && decision !== 'deny') {
-      return {
-        toolCallId: toolCall.id,
-        name: toolCall.name,
-        output: 'Error: Computer actions can only be approved for this single action.',
-        isError: true,
-        errorKind: 'permission',
-      }
-    }
     if (decision === 'deny') {
       return {
         toolCallId: toolCall.id,
@@ -923,9 +873,8 @@ export class ToolPermissionAndHookGate {
     }
 
     if (interactiveRequests.getSnapshot().pendingCount === 0) {
-      const semanticActivity = describeSemanticToolActivity(toolCall.name, toolCall.arguments, 'running')
       this.host.setRunState('tool_running', {
-        detail: semanticActivity?.detail || `Running ${toolCall.name}`,
+        detail: `Running ${toolCall.name}`,
         activeTool: toolCall.name,
       })
     }

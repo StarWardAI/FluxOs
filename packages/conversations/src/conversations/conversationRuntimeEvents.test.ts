@@ -144,9 +144,9 @@ describe('planConversationRuntimeEvents', () => {
   it('projects canonical runs, approvals, compaction, work activities, artifacts and recovery semantically', () => {
     const value = legacy()
     value.turns[1]!.metadata = { workRunId: 'run-1', thinking: { content: 'Checked the implementation.' } }
-    value.turns[1]!.toolCalls = [{ id: 'browser-1', name: 'browser__navigate', arguments: { url: 'https://example.com' } }]
+    value.turns[1]!.toolCalls = [{ id: 'cmd-1', name: 'run_command', arguments: { command: 'npm test' } }]
     value.turns[1]!.toolResults = [{
-      toolCallId: 'browser-1', name: 'browser__navigate', output: 'ready', isError: false,
+      toolCallId: 'cmd-1', name: 'run_command', output: 'ready', isError: false,
       changeSummary: { path: '/old-machine/project/report.md', operation: 'write' },
       attachments: [{ id: 'artifact-1', type: 'file', path: '/old-machine/project/report.md', mime: 'text/markdown', filename: 'report.md', size: 42 }],
     }]
@@ -159,7 +159,7 @@ describe('planConversationRuntimeEvents', () => {
       runs: [{
         id: 'run-1', conversationId: value.id, objective: 'Finish migration', presentation: 'work', status: 'completed', phase: 'done', rootStepIds: ['step-1'],
         steps: { 'step-1': { id: 'step-1', runId: 'run-1', title: 'Verify', description: '', status: 'completed', parentId: null, childIds: [], dependencyIds: [], order: 0, progress: 1, progressMode: 'explicit', activityIds: ['activity-1'], createdAt: 10, updatedAt: 30, startedAt: 10, completedAt: 30 } },
-        activities: { 'activity-1': { id: 'activity-1', runId: 'run-1', kind: 'computer', title: 'Inspect Preview', status: 'completed', attempt: 1, startedAt: 12, updatedAt: 13, completedAt: 13, result: 'Verified' } },
+        activities: { 'activity-1': { id: 'activity-1', runId: 'run-1', kind: 'tool', title: 'Inspect Preview', status: 'completed', attempt: 1, startedAt: 12, updatedAt: 13, completedAt: 13, result: 'Verified' } },
         startedAt: 10, updatedAt: 30, completedAt: 30, outcome: 'Done',
       }],
     }
@@ -179,8 +179,7 @@ describe('planConversationRuntimeEvents', () => {
     expect(projection.runs).toEqual([expect.objectContaining({ id: ids.normalize('run', 'run-1'), status: 'completed', outcome: 'Done' })])
     expect(projection.items).toEqual(expect.arrayContaining([
       expect.objectContaining({ kind: 'reasoning' }),
-      expect.objectContaining({ kind: 'browser_activity' }),
-      expect.objectContaining({ kind: 'computer_activity' }),
+      expect.objectContaining({ kind: 'command_execution' }),
       expect.objectContaining({ kind: 'file_change' }),
       expect.objectContaining({ kind: 'plan' }),
       expect.objectContaining({ kind: 'approval', status: 'completed' }),

@@ -166,17 +166,26 @@ function buildWorkspaceMemorySection(memory: string): string {
 // Public API
 // ---------------------------------------------------------------------------
 
-export function buildSystemPrompt(mode: AgentMode, options: SystemPromptOptions = {}): string {
+export function buildSystemPrompt(mode?: AgentMode, options: SystemPromptOptions = {}): string {
   if (options.systemPromptOverride) {
     return options.systemPromptOverride
   }
 
   const staticPart = buildStaticSections()
 
-  const dynamicSections: string[] = [
-    buildCollaborationModeSection(mode),
-    buildEnvironmentSection(options),
-  ]
+  const dynamicSections: string[] = []
+  if (mode !== undefined) {
+    dynamicSections.push(buildCollaborationModeSection(mode))
+  }
+
+  const hasExplicitEnvironment = options.workspacePath !== undefined
+    || options.workspaceName !== undefined
+    || options.shell !== undefined
+    || options.platform !== undefined
+    || options.sessionDate !== undefined
+  if (mode !== undefined || hasExplicitEnvironment) {
+    dynamicSections.push(buildEnvironmentSection(options))
+  }
 
   if (options.profileSystemPrompt?.trim()) {
     dynamicSections.push(options.profileSystemPrompt.trim())

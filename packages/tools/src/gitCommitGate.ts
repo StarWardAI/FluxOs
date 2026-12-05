@@ -96,6 +96,14 @@ function hasAllFlagInCommitArgs(subArgs: readonly string[]): boolean {
   return false
 }
 
+const INLINE_ALLOW_SECRET_COMMIT_RE = /(?:^|[;&|(\s])FLUX_ALLOW_SECRET_COMMIT=(?:1|true)(?=\s)/i
+
+function isTruthyEnvOverride(value: string | undefined): boolean {
+  if (!value) return false
+  const normalized = value.trim().toLowerCase()
+  return normalized === '1' || normalized === 'true'
+}
+
 /**
  * Uses the dual-view shell AST to detect real `git commit` invocations while ignoring
  * `git commit` substrings inside `echo "git commit"` or `rg "git commit"`.
@@ -104,6 +112,7 @@ export function detectGitCommitInvocation(
   command: string,
   cwd: string,
   platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
 ): GitCommitCommandDetection {
   const analysis = analyzeShellCommandSecurity(command, { platform })
   for (const argv of analysis.extractedCommands) {
@@ -114,8 +123,8 @@ export function detectGitCommitInvocation(
     const gitParsed = parseGitCliInvocation(argv.slice(1))
     if (gitParsed.subcommand !== 'commit') continue
 
-    const hasExplicitSecretOverride = argv.includes('--allow-secret-commit')
-      || gitParsed.subArgs.includes('--allow-secret-commit')
+    const hasExplicitSecretOverride = isTruthyEnvOverride(env.FLUX_ALLOW_SECRET_COMMIT)
+      || INLINE_ALLOW_SECRET_COMMIT_RE.test(command)
     const includeUnstagedTracked = hasAllFlagInCommitArgs(gitParsed.subArgs)
 
     let effectiveCwd = cwd
@@ -252,9 +261,10 @@ export function inspectGitCommitCommand(
     platform?: NodeJS.Platform
     timeoutMs?: number
     maxDiffBytes?: number
+    env?: NodeJS.ProcessEnv
   } = {},
 ): GitCommitGateResult {
-  const detection = detectGitCommitInvocation(command, cwd, options.platform)
+  const detection = detectGitCommitInvocation(command, cwd, options.platform, options.env)
   if (!detection.invokesGitCommit) {
     return {
       invokesGitCommit: false,

@@ -95,10 +95,6 @@
       "types": "./dist/events/index.d.ts",
       "import": "./dist/events/index.js"
     },
-    "./privacy/computerPrivacy": {
-      "types": "./dist/privacy/computerPrivacy.d.ts",
-      "import": "./dist/privacy/computerPrivacy.js"
-    },
     "./conversations/conversationRuntimeEvents": {
       "types": "./dist/conversations/conversationRuntimeEvents.d.ts",
       "import": "./dist/conversations/conversationRuntimeEvents.js"

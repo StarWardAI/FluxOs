@@ -231,20 +231,23 @@ function renderInjection(
 
   const structuredItems: string[] = []
   let structuredTruncated = false
+  let verbatimTruncated = false
 
   for (const group of orderedGroups) {
     if (truncated) break
     const isVerbatimRuleGroup = group.items.every(item => item.kind === 'rule' && item.readOnly)
     if (isVerbatimRuleGroup) {
+      if (verbatimTruncated) continue
       for (const item of group.items) {
         const sectionText = `<!-- Instruction source: ${group.source} -->\n${item.text}`
         const cost = approxTokens(sectionText)
         const maxRuleAllowance = options?.strictBudget ? budgetTokens : VERBATIM_INSTRUCTION_TOKEN_ALLOWANCE
         if (totalTokensUsed + cost > maxRuleAllowance) {
+          verbatimTruncated = true
           if (options?.strictBudget) {
             truncated = true
-            break
           }
+          break
         }
         sections.push(sectionText)
         totalTokensUsed += cost

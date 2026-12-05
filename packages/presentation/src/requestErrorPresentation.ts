@@ -63,7 +63,7 @@ export function presentRequestError(error: string): string {
 export function requestErrorSummary(error: string): string {
   const normalized = error.toLowerCase()
   if (/unknown variant [`'"]?image_url|image_url.*expected [`'"]?text|image (?:input|content).*(?:not supported|unsupported)|vision.*(?:not supported|unsupported)/.test(normalized)) {
-    return '当前模型不支持图像输入。截图已保留在对话中，请切换支持视觉的模型后重试，或让智能代理继续使用页面文字信息。'
+    return 'The active model does not support image input. Switch to a vision-capable model or continue with text-only context.'
   }
   if (/\bhttp\s+402\b|"(?:code|type|error)"\s*:\s*"insufficient_(?:quota|credits?|balance)"/.test(normalized)) {
     return '你配置的模型 API 拒绝了请求，请检查该连接的服务状态。'

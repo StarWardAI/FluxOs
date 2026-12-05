@@ -1,10 +1,6 @@
 import { REASONING_EFFORTS, type NativeReasoningConfig, type ReasoningEffort } from '@fluxos/contracts/agentTypes'
 import type { ModelCapabilities } from './config'
 import {
-  isDeepSeekFlashFamily,
-  isDeepSeekFlashVariant,
-  isDeepSeekProFamily,
-  isDefaultReasoningFamily,
   looksLikeClaudeModel,
   looksLikeDeepSeekModel,
   looksLikeGlmModel,
@@ -118,38 +114,7 @@ export function getModelReasoningCapabilities(
   const modelKey = normalizeModelKey(model)
   const hasInterleavedReasoningContent = Boolean(discovered?.interleavedReasoningField?.trim())
 
-  if (!discovered?.reasoning) {
-    if (isDeepSeekFlashFamily(model)) {
-      return capabilities('deepseek', 'toggle-effort', ['low', 'medium', 'high', 'max'], {
-        supportsToggle: true,
-        defaultEnabled: isDeepSeekFlashVariant(model),
-        defaultEffort: 'medium',
-        omitTemperature: true,
-        preservesReasoningContent: true,
-        description: 'Hybrid thinking toggle with native reasoning effort levels for DeepSeek Flash/Chat.',
-      })
-    }
-    if (!isDefaultReasoningFamily(model)) return null
-    const defaultEfforts: ReasoningEffort[] = ['low', 'medium', 'high']
-    if (isDeepSeekProFamily(model)) {
-      return capabilities('deepseek', 'toggle-effort', defaultEfforts, {
-        supportsToggle: true,
-        defaultEnabled: true,
-        defaultEffort: 'high',
-        omitTemperature: true,
-        preservesReasoningContent: true,
-        description: 'Default reasoning capabilities inferred from DeepSeek reasoning family.',
-      })
-    }
-    return capabilities('openai', 'effort', defaultEfforts, {
-      supportsToggle: true,
-      defaultEnabled: true,
-      defaultEffort: 'medium',
-      omitTemperature: true,
-      preservesReasoningContent: hasInterleavedReasoningContent,
-      description: 'Default reasoning capabilities inferred from modern reasoning model family.',
-    })
-  }
+  if (!discovered?.reasoning) return null
 
   const isDeepSeek = providerKey === 'deepseek' || looksLikeDeepSeekModel(modelKey)
   const isGlm = providerKey === 'glm' || looksLikeGlmModel(modelKey)

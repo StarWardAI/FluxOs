@@ -968,7 +968,7 @@ export async function discoverModelPresets(
       fetchedAt: Date.now(),
       source: 'fallback',
       stale: false,
-      error: '使用本地模型列表；可手动刷新在线模型。',
+      error: 'Using cached model list; refresh to fetch online models.',
     }
   }
 

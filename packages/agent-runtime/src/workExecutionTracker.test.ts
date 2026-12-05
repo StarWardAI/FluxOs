@@ -156,11 +156,11 @@ describe('WorkExecutionTracker', () => {
   it('counts retries only when the tool arguments describe the same action', () => {
     const tracker = new WorkExecutionTracker('conversation-1')
     tracker.startRun('run-1', 'Research sources')
-    tracker.startTool({ id: 'open-1', name: 'browser__open', arguments: { url: 'https://example.com/one' } })
-    tracker.finishTool({ toolCallId: 'open-1', name: 'browser__open', output: 'ok' })
-    tracker.startTool({ id: 'open-2', name: 'browser__open', arguments: { url: 'https://example.com/two' } })
-    tracker.finishTool({ toolCallId: 'open-2', name: 'browser__open', output: 'ok' })
-    tracker.startTool({ id: 'open-3', name: 'browser__open', arguments: { url: 'https://example.com/one' } })
+    tracker.startTool({ id: 'open-1', name: 'web_fetch', arguments: { url: 'https://example.com/one' } })
+    tracker.finishTool({ toolCallId: 'open-1', name: 'web_fetch', output: 'ok' })
+    tracker.startTool({ id: 'open-2', name: 'web_fetch', arguments: { url: 'https://example.com/two' } })
+    tracker.finishTool({ toolCallId: 'open-2', name: 'web_fetch', output: 'ok' })
+    tracker.startTool({ id: 'open-3', name: 'web_fetch', arguments: { url: 'https://example.com/one' } })
 
     const activities = Object.values(tracker.getSnapshot(new TaskManager()).runs[0].activities)
     expect(activities.map(activity => activity.attempt)).toEqual([1, 1, 2])

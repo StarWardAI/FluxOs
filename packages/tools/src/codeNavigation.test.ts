@@ -64,47 +64,51 @@ describe('real semantic navigation', () => {
     })
   })
 
-  it('resolves Python and Rust structural definitions/references while masking comments and strings, plus Python syntax diagnostics', async () => {
+  it('honestly returns unavailable with search_content fallback for Python and Rust when no LSP server is available', async () => {
     const { root } = fixture()
-    const structuralService = new CodeNavigationService({ lspOptions: { pathEnv: '' } })
+    const noLspService = new CodeNavigationService({ lspOptions: { pathEnv: '' } })
     try {
-      writeFileSync(join(root, 'math_ops.py'), '# compute_score is mentioned in comment\nLABEL = "compute_score in string"\ndef compute_score(x: int) -> int:\n    return x * 2\n')
+      writeFileSync(join(root, 'math_ops.py'), 'def compute_score(x: int) -> int:\n    return x * 2\n')
       writeFileSync(join(root, 'caller.py'), 'from math_ops import compute_score\nresult = compute_score(21)\n')
 
-      const pyDef = await structuralService.run(root, { operation: 'definition', path: join(root, 'caller.py'), line: 2, column: 12 })
+      const pyDef = await noLspService.run(root, { operation: 'definition', path: join(root, 'caller.py'), line: 2, column: 12 })
       expect(pyDef).toMatchObject({
         success: true,
         data: {
-          status: 'structural',
+          status: 'unavailable',
           language: 'python',
-          locations: [expect.objectContaining({ path: join(root, 'math_ops.py'), line: 3, name: 'compute_score' })],
+          locations: [],
+          issues: ['lsp_unavailable'],
+          fallback: { tool: 'search_content', semantic: false },
         },
       })
 
-      const pyRefs = await structuralService.run(root, { operation: 'references', path: join(root, 'math_ops.py'), line: 3, column: 6 })
-      expect(pyRefs.success).toBe(true)
-      // Comment on line 1 and string on line 2 must NOT appear in references
-      expect(pyRefs.data!.locations.some(loc => loc.path.endsWith('math_ops.py') && (loc.line === 1 || loc.line === 2))).toBe(false)
-      expect(pyRefs.data!.locations.some(loc => loc.path.endsWith('caller.py') && loc.line === 2)).toBe(true)
+      const pyRefs = await noLspService.run(root, { operation: 'references', path: join(root, 'math_ops.py'), line: 1, column: 6 })
+      expect(pyRefs).toMatchObject({
+        success: true,
+        data: {
+          status: 'unavailable',
+          language: 'python',
+          locations: [],
+          issues: ['lsp_unavailable'],
+          fallback: { tool: 'search_content', semantic: false },
+        },
+      })
 
-      writeFileSync(join(root, 'broken.py'), 'def broken(\n    return 1\n')
-      const pyDiag = await structuralService.run(root, { operation: 'diagnostics', path: join(root, 'broken.py') })
-      expect(pyDiag.success).toBe(true)
-      expect(pyDiag.data!.locations).toContainEqual(expect.objectContaining({ path: join(root, 'broken.py'), category: 'error' }))
-
-      writeFileSync(join(root, 'engine.rs'), '// run_kernel in comment\npub struct KernelConfig {\n    pub threads: usize,\n}\npub fn run_kernel(cfg: &KernelConfig) -> usize {\n    cfg.threads\n}\n')
-      writeFileSync(join(root, 'main.rs'), 'use crate::engine::{KernelConfig, run_kernel};\nfn main() {\n    let cfg = KernelConfig { threads: 4 };\n    let _ = run_kernel(&cfg);\n}\n')
-      const rsDef = await structuralService.run(root, { operation: 'definition', path: join(root, 'main.rs'), line: 4, column: 14 })
+      writeFileSync(join(root, 'engine.rs'), 'pub fn run_kernel() -> usize { 1 }\n')
+      const rsDef = await noLspService.run(root, { operation: 'definition', path: join(root, 'engine.rs'), line: 1, column: 10 })
       expect(rsDef).toMatchObject({
         success: true,
         data: {
-          status: 'structural',
+          status: 'unavailable',
           language: 'rust',
-          locations: [expect.objectContaining({ path: join(root, 'engine.rs'), line: 5, name: 'run_kernel' })],
+          locations: [],
+          issues: ['lsp_unavailable'],
+          fallback: { tool: 'search_content', semantic: false },
         },
       })
     } finally {
-      await structuralService.shutdown()
+      await noLspService.shutdown()
     }
   })
 
@@ -584,14 +588,16 @@ describe('real semantic navigation', () => {
       })
     }
 
-    // Java definition still works structurally
+    // Java definition also honestly returns unavailable when no LSP server is installed
     const javaDef = await executor.navigateCode({ operation: 'definition', path: javaFile, line: 4, column: 15 })
     expect(javaDef).toMatchObject({
       success: true,
       data: {
-        status: 'structural',
+        status: 'unavailable',
         language: 'java',
-        locations: [expect.objectContaining({ path: javaFile, line: 4, name: 'Engine' })],
+        locations: [],
+        issues: ['lsp_unavailable'],
+        fallback: { tool: 'search_content', semantic: false },
       },
     })
 

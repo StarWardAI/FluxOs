@@ -249,7 +249,7 @@ export function collectContinuationHandoffFacts(
         })
       }
 
-      if (call.name === 'ask_user' || call.name === 'request_user_input') {
+      if (call.name === 'ask_user') {
         const question = typeof call.arguments.question === 'string'
           ? call.arguments.question
           : safeJson(call.arguments.questions, 2_000)
@@ -344,7 +344,7 @@ function renderTurn(turn: AgentTurn, index: number, compressLargeResults = true)
     for (const result of turn.toolResults) {
       const output = result.output || ''
       const compressed = compressLargeResults && output.length > 48_000
-        ? compressToolResult(result.name, output, { maxChars: 80_000 }).compressed
+        ? compressToolResult(result.name, output, { maxChars: 48_000 }).compressed
         : output
       parts.push(`<tool_result call_id="${result.toolCallId}" name="${result.name}" error="${result.isError ? 'true' : 'false'}" execution="${toolResultExecutionStatus(result)}">\n${compressed}\n</tool_result>`)
       if (result.changeSummary) parts.push(`<change_summary>${safeJson(result.changeSummary, 4_000)}</change_summary>`)
@@ -639,9 +639,16 @@ const COMPACT_HANDOFF_SUMMARY_CHARS = 7_000
 
 export function handoffDocumentWithoutSummary(handoff: ContextHandoff): string | undefined {
   const summary = limitText(handoff.modelSummary, COMPACT_HANDOFF_SUMMARY_CHARS)
-  const section = `\n${HANDOFF_SUMMARY_HEADING}\n${summary}\n`
+  if (!summary) return undefined
+  const spacedSection = `\n\n${HANDOFF_SUMMARY_HEADING}\n\n${summary}\n`
   // Keep the persisted document's exact framing and redaction outside this section.
-  if (summary && handoff.compactDocument.includes(section)) return handoff.compactDocument.replace(section, '\n')
+  if (handoff.compactDocument.includes(spacedSection)) {
+    return handoff.compactDocument.replace(spacedSection, '\n')
+  }
+  const compactSection = `\n${HANDOFF_SUMMARY_HEADING}\n${summary}\n`
+  if (handoff.compactDocument.includes(compactSection)) {
+    return handoff.compactDocument.replace(compactSection, '\n')
+  }
   return undefined
 }
 
@@ -717,11 +724,11 @@ function handoffDocument(
     '## Workspace Snapshot',
     '',
     facts.workspace.path ? `Workspace: ${facts.workspace.path}` : 'Workspace: unknown',
-    facts.workspace.activeTask ? `\nActive task:\n${limitText(facts.workspace.activeTask, compact ? 2_400 : 8_000)}` : '',
-    facts.workspace.taskTree ? `\nTask tree:\n${limitText(facts.workspace.taskTree, compact ? 2_400 : 8_000)}` : '',
-    facts.workspace.gitStatus ? `\nGit status:\n${limitText(facts.workspace.gitStatus, compact ? 3_600 : 12_000)}` : '',
-    facts.workspace.memory ? `\nWorkspace rules/memory:\n${limitText(facts.workspace.memory, compact ? 2_400 : 8_000)}` : '',
-  ].filter(value => value !== '')
+    facts.workspace.activeTask ? `\nActive task:\n${limitText(facts.workspace.activeTask, compact ? 2_400 : 8_000)}` : null,
+    facts.workspace.taskTree ? `\nTask tree:\n${limitText(facts.workspace.taskTree, compact ? 2_400 : 8_000)}` : null,
+    facts.workspace.gitStatus ? `\nGit status:\n${limitText(facts.workspace.gitStatus, compact ? 3_600 : 12_000)}` : null,
+    facts.workspace.memory ? `\nWorkspace rules/memory:\n${limitText(facts.workspace.memory, compact ? 2_400 : 8_000)}` : null,
+  ].filter((value): value is string => value !== null)
   return limitText(lines.join('\n'), compact ? 20_000 : 64_000)
 }
 

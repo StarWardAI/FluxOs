@@ -27,26 +27,6 @@
       "types": "./dist/apiKeyPresentation.d.ts",
       "import": "./dist/apiKeyPresentation.js"
     },
-    "./browserToolPresentation": {
-      "types": "./dist/browserToolPresentation.d.ts",
-      "import": "./dist/browserToolPresentation.js"
-    },
-    "./browserTypes": {
-      "types": "./dist/browserTypes.d.ts",
-      "import": "./dist/browserTypes.js"
-    },
-    "./computerPrivacy": {
-      "types": "./dist/computerPrivacy.d.ts",
-      "import": "./dist/computerPrivacy.js"
-    },
-    "./computerToolPresentation": {
-      "types": "./dist/computerToolPresentation.d.ts",
-      "import": "./dist/computerToolPresentation.js"
-    },
-    "./computerTypes": {
-      "types": "./dist/computerTypes.d.ts",
-      "import": "./dist/computerTypes.js"
-    },
     "./conversationEvent": {
       "types": "./dist/conversationEvent.d.ts",
       "import": "./dist/conversationEvent.js"

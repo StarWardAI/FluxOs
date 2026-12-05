@@ -7,7 +7,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Worker } from 'node:worker_threads'
 import type { AgentTurn, ToolCall, ToolResult } from '@fluxos/contracts/agentTypes'
-import { COMPUTER_DETAIL_REDACTED, COMPUTER_RESULT_REDACTED } from '@fluxos/contracts/computerPrivacy'
 import type { ToolExecutor } from '@fluxos/contracts/toolExecutor'
 import { McpClient } from '@fluxos/extensions/mcp/client'
 import { AgentEngine, countTurnContextChars, downgradeReasoningEffort, splitTurnsForCompaction, type AgentEventType } from './agentEngine'
@@ -556,253 +555,6 @@ describe('AgentEngine MCP dispatch', () => {
       ]) },
     })
     engine.destroy()
-  })
-
-  it('runs selected browser observation silently and asks naturally before page changes', async () => {
-    const workspace = process.cwd()
-    const stateProvider = new DefaultAgentStateProvider({
-      provider: 'custom',
-      apiKey: 'test',
-      baseUrl: 'http://example.test',
-      model: 'test-model',
-      contextWindow: 100_000,
-      maxTokens: 4096,
-    }, workspace)
-    const engine = new AgentEngine({
-      mode: 'vibe',
-      approvalPolicy: 'ask',
-      workspacePath: workspace,
-    }, new NodeToolExecutor(workspace), stateProvider)
-    const callTool = vi.fn(async (_server: string, toolName: string) => ({ content: `${toolName} complete`, isError: false }))
-    const tools = [
-      {
-        name: 'browser__observe',
-        hostPolicy: { isReadOnly: true, isDestructive: false, isConcurrencySafe: false, resources: [{ kind: 'browser', access: 'read', scope: 'host' }] },
-        serverName: 'browser',
-        description: 'Observe',
-        inputSchema: { type: 'object', properties: {}, additionalProperties: false },
-        annotations: { readOnlyHint: true },
-      },
-      {
-        name: 'browser__click',
-        hostPolicy: { isReadOnly: false, isDestructive: true, isConcurrencySafe: false, resources: [{ kind: 'browser', access: 'write', scope: 'host' }] },
-        serverName: 'browser',
-        description: 'Click',
-        inputSchema: { type: 'object', properties: { ref: { type: 'string' } }, required: ['ref'], additionalProperties: false },
-        annotations: { readOnlyHint: false, destructiveHint: true },
-      },
-    ]
-    engine.setMcpClient({
-      getAllTools: () => tools,
-      searchTools: () => tools,
-      callTool,
-    } as unknown as McpClient)
-    const requests: Array<Extract<AgentEventType, { type: 'ask:user' }>> = []
-    engine.subscribe(event => {
-      if (event.type !== 'ask:user') return
-      requests.push(event)
-      engine.submitAskUserResponse('allow-once', event.requestId)
-    })
-    const executeSingleTool = (engine as unknown as {
-      executeSingleTool: (toolCall: ToolCall) => Promise<ToolResult>
-    }).executeSingleTool.bind(engine)
-
-    try {
-      await expect(executeSingleTool({ id: 'observe-1', name: 'browser__observe', arguments: {} }))
-        .resolves.toMatchObject({ isError: false, output: 'observe complete' })
-      expect(requests).toHaveLength(0)
-
-      await expect(executeSingleTool({ id: 'click-1', name: 'browser__click', arguments: { ref: 'e1' } }))
-        .resolves.toMatchObject({ isError: false, output: 'click complete' })
-      expect(requests).toHaveLength(1)
-      expect(requests[0]).toMatchObject({
-        question: '允许 FluxAgent 点击当前网页中的内容吗？',
-        reason: '这会与当前网页交互，并可能改变页面状态。',
-      })
-      expect(requests[0]?.question).not.toContain('browser__click')
-    } finally {
-      engine.destroy()
-    }
-  })
-
-  it('uses semantic computer approvals and keeps high-impact actions one-shot', async () => {
-    const workspace = process.cwd()
-    const stateProvider = new DefaultAgentStateProvider({
-      provider: 'custom',
-      apiKey: 'test',
-      baseUrl: 'http://example.test',
-      model: 'test-model',
-      contextWindow: 100_000,
-      maxTokens: 4096,
-    }, workspace)
-    const engine = new AgentEngine({
-      mode: 'vibe',
-      approvalPolicy: 'ask',
-      workspacePath: workspace,
-    }, {} as ToolExecutor, stateProvider)
-    const client = new McpClient()
-    client.registerLocalServer({ name: 'computer', tools: ['observe', 'click', 'type_text'].map(name => ({
-      name, description: 'Trusted computer fixture', inputSchema: { type: 'object' },
-      hostPolicy: { isReadOnly: name === 'observe', isDestructive: name !== 'observe', isConcurrencySafe: false,
-        resources: [{ kind: 'computer' as const, access: name === 'observe' ? 'read' as const : 'write' as const, scope: 'host' as const }] },
-    })), handler: async () => 'fixture' })
-    engine.setMcpClient(client)
-    const requests: Array<Extract<AgentEventType, { type: 'ask:user' }>> = []
-    engine.subscribe(event => {
-      if (event.type !== 'ask:user') return
-      requests.push(event)
-      engine.submitAskUserResponse('allow-once', event.requestId)
-    })
-    const checkToolPermission = (engine as unknown as {
-      checkToolPermission: (toolCall: ToolCall) => Promise<ToolResult | null>
-    }).checkToolPermission.bind(engine)
-
-    try {
-      await expect(checkToolPermission({ id: 'observe-1', name: 'computer__observe', arguments: {} }))
-        .resolves.toBeNull()
-      expect(requests).toHaveLength(0)
-
-      await expect(checkToolPermission({
-        id: 'click-1',
-        name: 'computer__click',
-        arguments: { app_name: 'Keynote', bundle_id: 'com.apple.Keynote' },
-      })).resolves.toBeNull()
-      expect(requests[0]).toMatchObject({
-        question: '允许 FluxAgent 在 Keynote 中点击内容吗？',
-        reason: '这会与目标应用交互，并可能改变应用状态。',
-        options: ['allow-once', 'deny'],
-      })
-
-      engine.setApprovalPolicy('full')
-      await expect(checkToolPermission({
-        id: 'destructive-1',
-        name: 'computer__click',
-        arguments: { app_name: 'Safari', safety_class: 'destructive' },
-      })).resolves.toBeNull()
-      expect(requests[1]).toMatchObject({
-        question: '允许 FluxAgent 在 Safari 中点击内容吗？',
-        reason: '这可能删除或覆盖内容，完成后可能难以恢复。',
-        options: ['allow-once', 'deny'],
-      })
-
-      await expect(checkToolPermission({
-        id: 'payment-1',
-        name: 'computer__click',
-        arguments: { app_name: 'Safari', safety_class: 'payment' },
-      })).resolves.toMatchObject({ isError: true, errorKind: 'permission' })
-
-      await expect(checkToolPermission({
-        id: 'credential-1',
-        name: 'computer__type_text',
-        arguments: { app_name: 'Safari', field_type: 'password' },
-      })).resolves.toMatchObject({ isError: true, errorKind: 'permission' })
-      expect(requests).toHaveLength(2)
-    } finally {
-      engine.destroy()
-    }
-  })
-
-  it('expires raw computer payloads from the live session and compacted context', () => {
-    const workspace = process.cwd()
-    const stateProvider = new DefaultAgentStateProvider({
-      provider: 'custom',
-      apiKey: 'test',
-      baseUrl: 'http://example.test',
-      model: 'test-model',
-      contextWindow: 100_000,
-      maxTokens: 4096,
-    }, workspace)
-    const engine = new AgentEngine({
-      mode: 'vibe',
-      approvalPolicy: 'ask',
-      workspacePath: workspace,
-    }, {} as ToolExecutor, stateProvider)
-    const toolCall: ToolCall = {
-      id: 'computer-private-1',
-      name: 'computer__type_text',
-      arguments: {
-        text: 'PRIVATE_TYPED_TEXT',
-        observation_id: 'PRIVATE_OBSERVATION',
-        x: 321.25,
-        y: 654.75,
-      },
-    }
-    const toolResult: ToolResult = {
-      toolCallId: toolCall.id,
-      name: toolCall.name,
-      output: JSON.stringify({ value: 'PRIVATE_AX_VALUE', pid: 424242 }),
-      isError: false,
-      attachments: [{
-        id: 'computer-image-1',
-        type: 'image',
-        path: '/private/tmp/computer-frame.png',
-        mime: 'image/png',
-        filename: 'computer-frame.png',
-        size: 128,
-      }],
-    }
-    const assistantTurn: AgentTurn = {
-      id: 'assistant-private-1',
-      role: 'assistant',
-      content: '',
-      timestamp: 1,
-      toolCalls: [toolCall],
-    }
-    const resultTurn: AgentTurn = {
-      id: 'result-private-1',
-      role: 'tool_result',
-      content: toolResult.output,
-      timestamp: 2,
-      toolResults: [toolResult],
-    }
-
-    try {
-      engine.getSession().turns.push(assistantTurn, resultTurn)
-      engine.setContextReservoir([{
-        id: 'reservoir-private-1',
-        startMessageId: assistantTurn.id,
-        endMessageId: resultTurn.id,
-        turns: [assistantTurn, resultTurn],
-        source: 'compact',
-        originalCharCount: 500,
-      }])
-      engine.setContextSegments([{
-        startMessageId: assistantTurn.id,
-        endMessageId: resultTurn.id,
-        coveredTurnIds: [assistantTurn.id, resultTurn.id],
-        summary: 'PRIVATE_AX_VALUE from /private/tmp/computer-frame.png',
-        isModelGenerated: true,
-        originalCharCount: 500,
-        isValid: true,
-      }])
-
-      engine.expireComputerToolPayloads()
-
-      const serialized = JSON.stringify({
-        turns: engine.getSession().turns,
-        reservoir: engine.getContextReservoir(),
-        segments: engine.getContextSegments(),
-      })
-      for (const secret of [
-        'PRIVATE_TYPED_TEXT',
-        'PRIVATE_OBSERVATION',
-        'PRIVATE_AX_VALUE',
-        '/private/tmp/computer-frame.png',
-        '424242',
-        '321.25',
-        '654.75',
-      ]) expect(serialized).not.toContain(secret)
-      expect(engine.getSession().turns[0]?.toolCalls?.[0]?.arguments).toEqual({})
-      expect(engine.getSession().turns[1]?.toolResults?.[0]).toMatchObject({
-        output: COMPUTER_RESULT_REDACTED,
-      })
-      expect(engine.getSession().turns[1]?.toolResults?.[0]?.attachments).toBeUndefined()
-      expect(engine.getContextSegments()[0]?.summary).toBe(
-        `${COMPUTER_DETAIL_REDACTED} from ${COMPUTER_DETAIL_REDACTED}`,
-      )
-    } finally {
-      engine.destroy()
-    }
   })
 })
 
@@ -2467,7 +2219,7 @@ describe('AgentEngine permission requests', () => {
         type: 'ask:user',
         requestId: 'capability-approval-1',
         toolName: 'capabilities__request',
-        question: '允许执行 capabilities__request 吗？',
+        question: 'Allow running capabilities__request?',
         reason: 'MCP tools require explicit approval before sharing data or taking action',
       })])
     } finally {
@@ -3294,7 +3046,7 @@ describe('AgentEngine model protocol compatibility', () => {
     let calls = 0
     const harness = createProtocolHarness('custom', 'gpt-5.6-sol', async (_url, _headers, _body, onLine) => {
       calls += 1
-      if (calls === 1) return { success: false, status: 400, error: 'Unsupported parameter: prompt_cache_options' }
+      if (calls === 1) return { success: false, status: 400, error: 'Unsupported parameter: prompt_cache_retention' }
       onLine('data: ' + JSON.stringify({ type: 'response.completed', response: {
         id: 'response-measured', usage: { input_tokens: 1200, output_tokens: 50, input_tokens_details: { cached_tokens: 1000 }, output_tokens_details: { reasoning_tokens: 20 } },
         output: [{ type: 'message', content: [{ type: 'output_text', text: 'done' }] }],
@@ -3381,12 +3133,12 @@ describe('AgentEngine model protocol compatibility', () => {
         { id: 'u2', role: 'user', content: 'latest', timestamp: 3 },
       )
       await harness.callModel()
-      expect(requestBody?.system).toHaveLength(2)
+      expect(requestBody?.system).toHaveLength(1)
       expect(requestBody?.system.every((block: Record<string, any>) => Boolean(block.cache_control))).toBe(true)
       const cacheMarkedMessages = requestBody?.messages.filter((message: Record<string, any>) =>
         JSON.stringify(message.content).includes('cache_control'))
-      expect(cacheMarkedMessages).toHaveLength(1)
-      expect(JSON.stringify(cacheMarkedMessages[0])).toContain('latest')
+      expect(cacheMarkedMessages).toHaveLength(2)
+      expect(JSON.stringify(cacheMarkedMessages.at(-1))).toContain('latest')
     } finally {
       harness.engine.destroy()
     }
@@ -3810,7 +3562,7 @@ describe('AgentEngine model protocol compatibility', () => {
 
       expect(harness.executor.streamMessage).toHaveBeenCalledOnce()
       expect(requestBody?.prompt_cache_key).toMatch(/^tf:gpt-5\.6-sol:/)
-      expect(requestBody?.prompt_cache_options).toEqual({ ttl: '30m' })
+      expect(requestBody?.prompt_cache_retention).toBe('24h')
       expect(requestBody?.text).toEqual({ verbosity: 'low' })
       expect(requestBody?.reasoning).toMatchObject({ summary: 'detailed' })
       expect(turn.content).toBe('Visible answer.')
@@ -3954,7 +3706,7 @@ describe('AgentEngine model protocol compatibility', () => {
       bodies.push(JSON.parse(body))
       fingerprints.push(createHash('sha256').update(body).digest('hex'))
       if (bodies.length === 2) {
-        return { success: false, status: 400, error: 'HTTP 400: Unsupported parameter: prompt_cache_options' }
+        return { success: false, status: 400, error: 'HTTP 400: Unsupported parameter: prompt_cache_retention' }
       }
       onLine('data: ' + JSON.stringify({
         type: 'response.completed',
@@ -3971,9 +3723,9 @@ describe('AgentEngine model protocol compatibility', () => {
       await harness.callModel()
 
       expect(bodies).toHaveLength(3)
-      expect(bodies[0].prompt_cache_options).toEqual({ ttl: '30m' })
-      expect(bodies[1].prompt_cache_options).toEqual({ ttl: '30m' })
-      expect(bodies[2].prompt_cache_options).toBeUndefined()
+      expect(bodies[0].prompt_cache_retention).toBe('24h')
+      expect(bodies[1].prompt_cache_retention).toBe('24h')
+      expect(bodies[2].prompt_cache_retention).toBeUndefined()
       const dispatched = new Map(harness.events.flatMap(event =>
         event.type === 'model:request' && event.request.status === 'running'
           ? [[event.request.id, event.request.requestFingerprint] as const] : []))
@@ -4646,6 +4398,31 @@ describe('WorldStateDelta and tool output spill integration invariants', () => {
       const deltaTurnsAfterModeSwitch = engine.getSession().turns.filter(t => t.metadata?.internalKind === 'world_state_delta')
       expect(deltaTurnsAfterModeSwitch).toHaveLength(2)
       expect(deltaTurnsAfterModeSwitch[1]!.content).toBe('<system-reminder>\n<collaboration_mode>\nmode: plan\n</collaboration_mode>\n</system-reminder>')
+
+      // Change enabled skills -> Turn 7 emits ONLY available_skills delta, while system prompt stays 100% byte-identical!
+      engine.setEnabledSkills([{
+        id: 'review',
+        name: 'Review',
+        command: '/review',
+        description: 'Review code changes',
+      }])
+      await engine.run('review changes')
+      const deltaTurnsAfterSkills = engine.getSession().turns.filter(t => t.metadata?.internalKind === 'world_state_delta')
+      expect(deltaTurnsAfterSkills).toHaveLength(3)
+      expect(deltaTurnsAfterSkills[2]!.content).toBe('<system-reminder>\n<available_skills>\nreview: Review code changes\n</available_skills>\n</system-reminder>')
+
+      // Verify KV-cache invariance: the system prompt across all 7 requests is 100% byte-identical
+      // and never duplicates <collaboration_mode>, <environment>, or <available_skills>.
+      expect(requestBodies).toHaveLength(7)
+      const systemPrompts = requestBodies.map(body =>
+        body.messages.find((m: Record<string, unknown>) => m.role === 'system')?.content as string
+      )
+      for (const sys of systemPrompts) {
+        expect(sys).toBe(systemPrompts[0])
+        expect(sys).not.toContain('<collaboration_mode')
+        expect(sys).not.toContain('<environment>')
+        expect(sys).not.toContain('<available_skills>')
+      }
     } finally {
       engine.destroy()
       rmSync(root, { recursive: true, force: true })

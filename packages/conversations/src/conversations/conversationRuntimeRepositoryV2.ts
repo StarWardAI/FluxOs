@@ -15,7 +15,6 @@ import type { AnyAppendConversationEventV2Input, ConversationItemV2, Conversatio
 import type { ConversationMeta, PersistedConversation } from './types'
 import type { AnyConversationEvent } from '@fluxos/contracts/conversationEvent'
 import type { WorkActivity, WorkExecutionSnapshot, WorkRun, WorkRunStatus, WorkStep, WorkStepStatus } from '@fluxos/contracts/workExecutionTypes'
-import { redactComputerCanonicalEvent } from '../privacy/computerPrivacy'
 
 export type CanonicalConversationContext = Pick<PersistedConversation,
   'id' | 'title' | 'titleSource' | 'createdAt' | 'updatedAt' | 'mode' | 'provider' | 'model'>
@@ -109,22 +108,6 @@ function semanticToolItem(
   result?: ToolResult,
 ): ConversationItemV2 | null {
   const base = { schemaVersion: 1 as const, conversationId, runId, turnId, status, createdAt: at, updatedAt: at }
-  if (toolName.startsWith('browser__')) {
-    return {
-      ...base,
-      id: scopedId('browser-activity', toolCallId),
-      kind: 'browser_activity',
-      payload: { action: toolName.slice('browser__'.length), url: stringValue(args.url), title: stringValue(args.title), result: output },
-    }
-  }
-  if (toolName.startsWith('computer__')) {
-    return {
-      ...base,
-      id: scopedId('computer-activity', toolCallId),
-      kind: 'computer_activity',
-      payload: { action: toolName.slice('computer__'.length), application: stringValue(args.application) ?? stringValue(args.app) ?? stringValue(args.name), result: output },
-    }
-  }
   const command = stringValue(args.command) ?? stringValue(args.cmd) ?? (result?.data?.kind === 'command' ? stringValue(result.data.command) : undefined)
   if (command && (toolName === 'run_command' || toolName === 'write_stdin' || toolName === 'read_terminal' || result?.data?.kind === 'command')) {
     return {
@@ -236,7 +219,7 @@ function workExecutionFromProjectionV2(projection: ConversationTranscriptProject
       const result = sessionId ? sessionResults.get(sessionId) ?? original : original
       const status = result ? toolResultExecutionStatus({ ...result.payload, name: result.payload.toolName })
         : call.status === 'running' ? 'cancelled' : call.status === 'failed' ? 'failed' : 'completed'
-      const kind = call.payload.toolName.startsWith('browser__') ? 'browser' : call.payload.toolName.startsWith('computer__') ? 'computer' : 'tool'
+      const kind = 'tool' as const
       const activity: WorkActivity = {
         id: `activity-${call.payload.toolCallId}`,
         runId: run.id,
@@ -670,10 +653,8 @@ export class ConversationRuntimeRepositoryV2 {
       || event.type === 'context.compaction' && event.payload.state.phase === 'completed'
       || event.type === 'runtime.event' && ['active:task', 'task:system', 'task:update', 'context:segment_created'].includes(event.payload.kind)) return
     const conversation = typeof context === 'function' ? context() : context
-    const rawToolProposalArgs = event.type === 'tool.proposed' ? event.payload.toolCall.arguments : undefined
-    const redactedEvent = redactComputerCanonicalEvent(event)
     const inputs = this.repository.selectProjection(conversation.id,
-      projection => this.planCanonical(redactedEvent, conversation, projection, rawToolProposalArgs))
+      projection => this.planCanonical(event, conversation, projection))
     if (inputs.length) this.repository.append(inputs)
   }
 
@@ -1018,15 +999,7 @@ export class ConversationRuntimeRepositoryV2 {
         const id = scopedId('tool-call', tool.operationIdentity ? toolCallId : tool.id)
         const item: ConversationItemV2 = { schemaVersion: 1, id, conversationId: conversation.id, runId: common.runId, turnId: common.turnId, kind: 'tool_call', status: 'running', createdAt: event.at, updatedAt: event.at, payload: { toolCallId, toolName: tool.name, arguments: structuredClone(tool.arguments), ...(tool.modelInvocation ? { modelInvocation: structuredClone(tool.modelInvocation) } : {}), ...(tool.operationIdentity ? { operationIdentity: structuredClone(tool.operationIdentity) } : {}), pathRefs: portablePathRefsForToolValue(this.workspacePath, this.workspaceId, tool.arguments), requiresReview: true } }
         inputs.push({ ...common, eventId: canonicalEventId(event), itemId: id, type: 'item.created', payload: { item } })
-        const semanticArgs = tool.name.startsWith('computer__') && rawToolProposalArgs
-          ? {
-              application: stringValue(rawToolProposalArgs.application)
-                ?? stringValue(rawToolProposalArgs.app)
-                ?? stringValue(rawToolProposalArgs.app_name)
-                ?? stringValue(rawToolProposalArgs.appName),
-            }
-          : tool.arguments
-        const semantic = semanticToolItem(conversation.id, common.runId, common.turnId, toolCallId, tool.name, semanticArgs, 'running', event.at, scopedId)
+        const semantic = semanticToolItem(conversation.id, common.runId, common.turnId, toolCallId, tool.name, tool.arguments, 'running', event.at, scopedId)
         if (semantic) upsertItem(semantic, 'semantic-tool')
         break
       }
@@ -1040,17 +1013,7 @@ export class ConversationRuntimeRepositoryV2 {
         const call = projection.items.find(candidate => candidate.kind === 'tool_call' && candidate.payload.toolCallId === toolCallId)
         if (call) inputs.push({ ...common, eventId: canonicalEventId(event, 'call-completed'), itemId: call.id,
           type: 'item.completed', payload: { status: toolResultCallStatus(result), completedAt: event.at } })
-        const existingComputerActivity = result.name.startsWith('computer__')
-          ? projection.items.find(candidate => candidate.id === scopedId('computer-activity', toolCallId) && candidate.kind === 'computer_activity')
-          : undefined
-        const args = call?.kind === 'tool_call'
-          ? {
-              ...call.payload.arguments,
-              ...(existingComputerActivity?.kind === 'computer_activity' && existingComputerActivity.payload.application
-                ? { application: existingComputerActivity.payload.application }
-                : {}),
-            }
-          : {}
+        const args = call?.kind === 'tool_call' ? { ...call.payload.arguments } : {}
         const semantic = semanticToolItem(conversation.id, common.runId, common.turnId, toolCallId, result.name, args, toolResultCallStatus(result), event.at, scopedId, result.output, result)
         if (semantic) upsertItem(semantic, 'semantic-tool')
         if (result.changeSummary) {

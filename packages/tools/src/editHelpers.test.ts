@@ -76,7 +76,7 @@ describe('stripLineNumberPrefix', () => {
   })
 })
 
-describe('applyEdit & 8-stage progressive cascade', () => {
+describe('applyEdit & 6-stage deterministic cascade', () => {
   it.each([undefined, null, 0, false, {}])('rejects invalid new content %j', value => {
     expect(applyEdit('hello', 'hello', value as unknown as string, false, 'a.ts')).toEqual({ error: expect.stringContaining('new_string must be a string') })
   })
@@ -115,7 +115,7 @@ describe('applyEdit & 8-stage progressive cascade', () => {
     expect(applyEdit('only foo here', 'foo', 'bar', true, 'a.ts')).toEqual({ content: 'only bar here', replacements: 1 })
     expect('error' in applyEdit('no match', 'foo', 'bar', true, 'a.ts')).toBe(true)
 
-    // Fuzzy stages (e.g. quote_normalized / block_anchor) must NOT run when replace_all=true
+    // Non-exact stages (e.g. quote_normalized) must NOT run when replace_all=true
     const curlySrc = 'const a = “hello”\nconst b = “hello”\n'
     expect('error' in applyEdit(curlySrc, 'const a = "hello"', 'const a = "hi"', true, 'a.ts')).toBe(true)
   })
@@ -197,7 +197,7 @@ describe('applyEdit & 8-stage progressive cascade', () => {
     ).toBe("const msg = 'world'")
   })
 
-  it('Stage 5 (escape_normalized): unescapes over-escaped \\n, \\t, and \\" sequences when unique', () => {
+  it('does NOT silently unescape over-escaped \\n, \\t, or \\" sequences', () => {
     const src = 'function greet() {\n\treturn "hello"\n}\n'
     const res = applyEditWithStage(
       src,
@@ -206,14 +206,13 @@ describe('applyEdit & 8-stage progressive cascade', () => {
       false,
       'greet.ts',
     )
-    expect(res).toEqual({
-      content: 'function greet() {\n\treturn "flux"\n}\n',
-      replacements: 1,
-      stage: 'escape_normalized',
-    })
+    expect('error' in res).toBe(true)
+    if ('error' in res) {
+      expect(res.error).toContain('old_string not found in greet.ts')
+    }
   })
 
-  it('Stage 6 (line_trimmed): matches lines with trailing whitespace while preserving trailing newline', () => {
+  it('Stage 5 (line_trimmed): matches lines with trailing whitespace while preserving trailing newline', () => {
     const src = 'export function calc() {   \n  const val = 10\t  \n  return val\n}\n'
     const res = applyEditWithStage(
       src,
@@ -229,7 +228,7 @@ describe('applyEdit & 8-stage progressive cascade', () => {
     })
   })
 
-  it('Stage 7 (indentation_flexible): auto-reindents new_content and rejects ambiguous shifted blocks', () => {
+  it('Stage 6 (indentation_flexible): auto-reindents new_content and rejects ambiguous shifted blocks', () => {
     const src = [
       'class Engine {',
       '  run() {',
@@ -282,7 +281,7 @@ describe('applyEdit & 8-stage progressive cascade', () => {
     expect('error' in dupRes && dupRes.error).toMatch(/2 indentation-shifted occurrences/)
   })
 
-  it('Stage 8 (block_anchor): matches exact first/last anchors with middle similarity >= 0.8 and rejects ambiguity or replace_all=true', () => {
+  it('strictly rejects mismatched middle lines instead of fuzzy block-anchor overwriting', () => {
     const src = [
       'export function computeBudget(tokens: number, reserve: number): number {',
       '  // Ensure non-negative effective budget window',
@@ -292,7 +291,8 @@ describe('applyEdit & 8-stage progressive cascade', () => {
       '',
     ].join('\n')
 
-    // Model has a slight typo in the middle comment ("budget" -> "limit") while anchors match & middle similarity > 0.85
+    // Even with exact first/last anchors and a single-word mismatch in the middle,
+    // applyEditWithStage must reject rather than silently overwriting mismatched lines.
     const oldSnippet = [
       'export function computeBudget(tokens: number, reserve: number): number {',
       '  // Ensure non-negative effective limit window',
@@ -308,21 +308,12 @@ describe('applyEdit & 8-stage progressive cascade', () => {
       '}',
     ].join('\n')
 
-    // Disabled when replace_all=true
-    expect('error' in applyEditWithStage(src, oldSnippet, newSnippet, true, 'budget.ts')).toBe(true)
-
-    // Succeeds via block_anchor when replace_all=false
     const res = applyEditWithStage(src, oldSnippet, newSnippet, false, 'budget.ts')
-    expect(res).toEqual({
-      content: `${newSnippet}\n`,
-      replacements: 1,
-      stage: 'block_anchor',
-    })
-
-    // Ambiguous block_anchor matches across two identical blocks are rejected cleanly
-    const ambiguousSrc = `${src}\n${src}`
-    const ambigRes = applyEditWithStage(ambiguousSrc, oldSnippet, newSnippet, false, 'budget.ts')
-    expect('error' in ambigRes && ambigRes.error).toMatch(/2 ambiguous block-anchor occurrences/)
+    expect('error' in res).toBe(true)
+    if ('error' in res) {
+      expect(res.error).toContain('old_string not found in budget.ts')
+      expect(res.error).toContain('Closest match in budget.ts')
+    }
   })
 
   it('emits L1: numbered closest-match lines and already-applied hints on miss', () => {

@@ -74,25 +74,25 @@ describe('CacheMonitor', () => {
     }
   })
 
-  it('uses the GPT-5.6 30-minute lifetime when diagnosing unchanged prompts', () => {
+  it('uses the default 5-minute TTL threshold when diagnosing unchanged prompts', () => {
     vi.useFakeTimers()
     try {
       const monitor = new CacheMonitor()
 
-      monitor.recordPromptState(snapshot('stable system', 'gpt-5.6-sol'))
+      monitor.recordPromptState(snapshot('stable system', 'gpt-5.4'))
       expect(monitor.checkCacheBreak(20_000, 0, 25_000).broken).toBe(false)
 
-      vi.advanceTimersByTime(6 * 60 * 1000)
-      monitor.recordPromptState(snapshot('stable system', 'gpt-5.6-sol'))
+      vi.advanceTimersByTime(3 * 60 * 1000)
+      monitor.recordPromptState(snapshot('stable system', 'gpt-5.4'))
       const earlyDrop = monitor.checkCacheBreak(10_000, 0, 25_000)
       expect(earlyDrop.likelyTtlExpiry).toBe(false)
-      expect(earlyDrop.reason).toContain('<30min gap')
+      expect(earlyDrop.reason).toContain('<5min gap')
 
-      vi.advanceTimersByTime(31 * 60 * 1000)
-      monitor.recordPromptState(snapshot('stable system', 'gpt-5.6-sol'))
+      vi.advanceTimersByTime(6 * 60 * 1000)
+      monitor.recordPromptState(snapshot('stable system', 'gpt-5.4'))
       const expired = monitor.checkCacheBreak(5_000, 0, 25_000)
       expect(expired.likelyTtlExpiry).toBe(true)
-      expect(expired.reason).toContain('30m+ TTL')
+      expect(expired.reason).toContain('5min TTL')
     } finally {
       vi.useRealTimers()
     }

@@ -16,7 +16,7 @@
  * jailbreak prose — that is brittle and out of scope for a sanitizer.
  */
 
-const CONTROL_TOKEN_PATTERNS: RegExp[] = [
+export const CONTROL_TOKEN_PATTERNS: readonly RegExp[] = [
   // Chat-template control tokens used by various model families.
   /<\|im_start\|>/gi,
   /<\|im_end\|>/gi,
@@ -47,13 +47,12 @@ const CONTROL_TOKEN_PATTERNS: RegExp[] = [
   /<workspace_memory[^>]*>/gi,
   /<\/workspace_memory>/gi,
   /<\/?memory[^>]*>/gi,
-  /<\/?tool_retry_hint>/gi,
-  /<\/?evidence_policy>/gi,
+  /<\/?system-reminder[^>]*>/gi,
 ]
 
 /** Zero-width and bidi-control codepoints that can hide payloads in plain
  *  text. We strip the dangerous subset, not all whitespace. */
-const INVISIBLE_CODEPOINTS = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g
+export const INVISIBLE_CODEPOINTS = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g
 
 /** Hard cap per memory text body, chosen so that a workspace cannot
  *  exhaust the model context with a single hostile line. */

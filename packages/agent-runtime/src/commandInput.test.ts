@@ -34,7 +34,7 @@ describe('command input normalization', () => {
       } })
       expect(result.isError).toBe(false)
       expect(result.data).toMatchObject({ kind: 'command', stdout: '["你好 spaced",""]', process: { state: 'exited', exitCode: 0 } })
-      expect(executor.getRuntimeTaskManager().listTasks({ kind: 'shell' })[0]?.presentation).toMatchObject({ kind: 'work', title: '执行工作步骤' })
+      expect(executor.getRuntimeTaskManager().listTasks({ kind: 'shell' })[0]?.presentation).toMatchObject({ kind: 'work', title: 'Run task step' })
     } finally { h.engine.destroy(); rmSync(root, { recursive: true, force: true }) }
   }, 40_000)
   it.each([false, true])('executes background=%s with env entries and no display obligations', async background => {
@@ -50,15 +50,15 @@ describe('command input normalization', () => {
       expect(env).toEqual(JSON.parse('{"QUERY":"word space","EMPTY":"","__proto__":"literal"}'))
       expect(Object.getPrototypeOf(env)).toBe(Object.prototype)
       const presentation = background ? invocation[4] : invocation[7]
-      expect(presentation).toMatchObject({ kind: 'work', title: '执行工作步骤' })
+      expect(presentation).toMatchObject({ kind: 'work', title: 'Run task step' })
     } finally { h.engine.destroy() }
   })
 
   it.each([
-    [{ display_kind: 'check' }, { kind: 'check', title: '检查执行结果' }],
+    [{ display_kind: 'check' }, { kind: 'check', title: 'Verify execution result' }],
     [{ display_title: '自定义工作' }, { kind: 'work', title: '自定义工作' }],
-    [{ preview_url: 'http://localhost:3000' }, { kind: 'service', title: '运行本地服务' }],
-    [{ display_kind: null, display_title: null, env: null }, { kind: 'work', title: '执行工作步骤' }],
+    [{ preview_url: 'http://localhost:3000' }, { kind: 'service', title: 'Run local service' }],
+    [{ display_kind: null, display_title: null, env: null }, { kind: 'work', title: 'Run task step' }],
   ])('uses structured intent for omitted presentation fields: %j', async (overrides, expected) => {
     const h = harness()
     try {

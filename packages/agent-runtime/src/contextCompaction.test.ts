@@ -9,6 +9,7 @@ import {
   buildDeterministicContinuationSummary,
   collectContinuationHandoffFacts,
   continuationSummaryTokenBudget,
+  handoffDocumentWithoutSummary,
   validateContinuationSummary,
 } from './contextCompaction'
 
@@ -171,5 +172,41 @@ describe('context compaction compiler', () => {
     expect(extractModelResponseText('openai_chat', JSON.stringify({ choices: [{ message: { content: 'chat summary' } }] }))).toBe('chat summary')
     expect(extractModelResponseText('openai_responses', JSON.stringify({ output_text: 'responses summary' }))).toBe('responses summary')
     expect(extractModelResponseText('anthropic_messages', JSON.stringify({ content: [{ type: 'text', text: 'anthropic summary' }] }))).toBe('anthropic summary')
+  })
+
+  it('compresses oversized tool results to <= 48_000 chars and preserves Markdown blank lines in handoffDocument', () => {
+    const hugeOutput = Array.from({ length: 1_200 }, (_, i) => `line-${i}: ${'x'.repeat(50)}`).join('\n')
+    expect(hugeOutput.length).toBeGreaterThan(48_000)
+    const evidence = buildContinuationEvidence([{
+      id: 't-huge',
+      role: 'tool_result',
+      content: '',
+      timestamp: 1,
+      toolResults: [{ toolCallId: 'c1', name: 'run_command', output: hugeOutput, isError: false }],
+    }], [], { workspacePath: '/repo' })
+    const match = /<tool_result[^>]*>\n([\s\S]*?)\n<\/tool_result>/.exec(evidence)
+    expect(match).not.toBeNull()
+    expect(match![1]!.length).toBeLessThanOrEqual(48_000)
+    expect(match![1]).toContain('omitted')
+
+    const facts = collectContinuationHandoffFacts(turns, [], { workspacePath: '/repo' })
+    const summary = buildDeterministicContinuationSummary(facts)
+    const handoff = buildContextHandoff({
+      oldTurns: turns,
+      recentTurns: [],
+      workspace: { workspacePath: '/repo' },
+      modelSummary: summary,
+      startMessageId: 'a1',
+      endMessageId: 't1',
+      source: 'compact',
+      summarySource: 'deterministic',
+      facts,
+    })
+    expect(handoff.document).toContain('# FluxAgent Development Handoff\n\nRevision: 1')
+    expect(handoff.document).toContain('\n\n## Resume Contract\n\n')
+    const withoutSummary = handoffDocumentWithoutSummary(handoff)
+    expect(withoutSummary).toBeDefined()
+    expect(withoutSummary).not.toContain('## Development Delivery Summary')
+    expect(withoutSummary).toContain('## Original Goal')
   })
 })

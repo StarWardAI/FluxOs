@@ -7,7 +7,6 @@ import type {
   HookPayload,
   HookSecurityWarning,
 } from '@fluxos/contracts/hookTypes'
-import { globMatch, normalizeHookResultObject } from './fluxScriptHookRunner'
 import type { HookOutputSpiller } from './hookOutputSpiller'
 
 export const DEFAULT_HOOK_TIMEOUT_MS = 15_000
@@ -19,6 +18,162 @@ export const MAX_MATCHER_PATTERN_LENGTH = 512
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+export function globToRegExpSource(pattern: string): string {
+  let regex = '^'
+  let i = 0
+  while (i < pattern.length) {
+    const ch = pattern[i]!
+    if (ch === '*') {
+      if (pattern[i + 1] === '*') {
+        if (pattern[i + 2] === '/') {
+          regex += '(?:.*/)?'
+          i += 3
+          continue
+        }
+        regex += '.*'
+        i += 2
+        continue
+      }
+      regex += '[^/]*'
+      i += 1
+      continue
+    }
+    if (ch === '?') {
+      regex += '[^/]'
+      i += 1
+      continue
+    }
+    if (ch === '{') {
+      const closeIdx = pattern.indexOf('}', i + 1)
+      if (closeIdx > i + 1) {
+        const alternatives = pattern
+          .slice(i + 1, closeIdx)
+          .split(',')
+          .map(part => part.replace(/[|\\{}()[\]^$+?.]/g, '\\$&'))
+        regex += `(?:${alternatives.join('|')})`
+        i = closeIdx + 1
+        continue
+      }
+    }
+    if ('|\\{}()[\]^$+?.'.includes(ch)) {
+      regex += `\\${ch}`
+    } else {
+      regex += ch
+    }
+    i += 1
+  }
+  regex += '$'
+  return regex
+}
+
+export function globMatch(value: string, pattern: string): boolean {
+  if (typeof value !== 'string' || typeof pattern !== 'string') return false
+  if (pattern.length > MAX_MATCHER_PATTERN_LENGTH) return false
+  if (pattern === '*') return true
+  const normalizedValue = value.replaceAll('\\', '/')
+  const normalizedPattern = pattern.replaceAll('\\', '/')
+  try {
+    const re = new RegExp(globToRegExpSource(normalizedPattern))
+    if (re.test(normalizedValue)) return true
+    if (!normalizedPattern.includes('/')) {
+      const slashIdx = normalizedValue.lastIndexOf('/')
+      const base = slashIdx >= 0 ? normalizedValue.slice(slashIdx + 1) : normalizedValue
+      return re.test(base)
+    }
+    return false
+  } catch {
+    return false
+  }
+}
+
+export function normalizeHookResultObject(raw: unknown): HookEvaluationResult {
+  if (raw === null || raw === undefined) return {}
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    return trimmed ? { additionalContext: trimmed } : {}
+  }
+  if (!isPlainObject(raw)) return {}
+
+  const nested = isPlainObject(raw.hookSpecificOutput) ? raw.hookSpecificOutput : undefined
+  const result: HookEvaluationResult = {}
+
+  const rawDecision = raw.decision ?? raw.permissionDecision ?? nested?.permissionDecision
+  if (
+    rawDecision === 'allow'
+    || rawDecision === 'deny'
+    || rawDecision === 'ask'
+    || rawDecision === 'block'
+  ) {
+    result.decision = rawDecision as HookDecision
+  }
+
+  const candidateUpdatedInput = isPlainObject(raw.updatedInput)
+    ? raw.updatedInput
+    : isPlainObject(nested?.updatedInput)
+      ? nested.updatedInput
+      : undefined
+  if (candidateUpdatedInput) {
+    result.updatedInput = { ...candidateUpdatedInput }
+  }
+
+  const candidateUpdatedOutput = typeof raw.updatedToolOutput === 'string'
+    ? raw.updatedToolOutput
+    : typeof raw.updatedMCPToolOutput === 'string'
+      ? raw.updatedMCPToolOutput
+      : typeof nested?.updatedToolOutput === 'string'
+        ? nested.updatedToolOutput
+        : typeof nested?.updatedMCPToolOutput === 'string'
+          ? nested.updatedMCPToolOutput
+          : undefined
+  if (candidateUpdatedOutput !== undefined) {
+    result.updatedToolOutput = candidateUpdatedOutput
+  }
+
+  const candidateContext = typeof raw.additionalContext === 'string' && raw.additionalContext.trim()
+    ? raw.additionalContext.trim()
+    : typeof nested?.additionalContext === 'string' && nested.additionalContext.trim()
+      ? nested.additionalContext.trim()
+      : undefined
+  if (candidateContext) {
+    result.additionalContext = candidateContext
+  }
+
+  const candidateReason = typeof raw.reason === 'string' && raw.reason.trim()
+    ? raw.reason.trim()
+    : typeof raw.permissionDecisionReason === 'string' && raw.permissionDecisionReason.trim()
+      ? raw.permissionDecisionReason.trim()
+      : typeof nested?.permissionDecisionReason === 'string' && nested.permissionDecisionReason.trim()
+        ? nested.permissionDecisionReason.trim()
+        : undefined
+  if (candidateReason) {
+    result.reason = candidateReason
+  }
+
+  if (typeof raw.stopped === 'boolean') {
+    result.stopped = raw.stopped
+  } else if (raw.continue === false) {
+    result.stopped = true
+  }
+
+  if (typeof raw.stopHookActive === 'boolean') {
+    result.stopHookActive = raw.stopHookActive
+  }
+
+  const candidateWorktreePath = typeof raw.worktreePath === 'string' && raw.worktreePath.trim()
+    ? raw.worktreePath.trim()
+    : typeof raw.worktreePathOverride === 'string' && raw.worktreePathOverride.trim()
+      ? raw.worktreePathOverride.trim()
+      : typeof nested?.worktreePath === 'string' && nested.worktreePath.trim()
+        ? nested.worktreePath.trim()
+        : undefined
+  if (candidateWorktreePath) {
+    result.worktreePath = candidateWorktreePath
+    result.worktreePathOverride = candidateWorktreePath
+  }
+
+  return result
 }
 
 export function isTeardownHookEvent(event: HookEventName): boolean {
@@ -276,10 +431,10 @@ export function computeOnceHandlerKey(rule: HookMatcherRule, handler: HookHandle
   if (handler.type === 'http') {
     return `${base}:${handler.url}:${handler.if ?? ''}`
   }
-  if (handler.type === 'flux_script') {
-    return `${base}:${handler.scriptPath ?? ''}:${handler.code ?? ''}:${handler.if ?? ''}`
+  if (handler.type === 'callback') {
+    return `${base}:${handler.id ?? ''}:${handler.if ?? ''}`
   }
-  return `${base}:${handler.id ?? ''}:${handler.if ?? ''}`
+  return base
 }
 
 export function cloneHookPayload(payload: HookPayload): HookPayload {

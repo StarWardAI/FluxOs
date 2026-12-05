@@ -29,7 +29,6 @@ import { ConversationCatalog } from './conversationCatalog'
 import { ConversationJournalWriter, type ConversationJournalWriterStats, type JournalDurability } from './journalWriter'
 import { SessionRegistry } from '@fluxos/agent-runtime/runtime/sessionRegistry'
 import { writeConversationRecoveryBundle } from './recoveryExport'
-import { redactComputerAgentEvent, redactComputerContextSegments, redactComputerConversation } from '../privacy/computerPrivacy'
 import { ConversationInteractionStoreV2 } from './conversationInteractionStoreV2'
 import { ConversationRuntimeRepositoryV2, type CanonicalConversationContext } from './conversationRuntimeRepositoryV2'
 import { generatedConversationTitle, normalizeConversationTitleText } from '@fluxos/presentation/conversationTitle'
@@ -138,12 +137,7 @@ export class ConversationManager {
         persistContext(() => repository.recordModelSurfaceUpdate(this.currentId, id, update))
       })
       this.engine.setContextCompactionRecorder(commit => {
-        const allTurns = [
-          ...this.engine.getFullConversationTurns(),
-          ...this.engine.getContextReservoir().flatMap(entry => entry.turns),
-        ]
-        const redactedSegment = redactComputerContextSegments([commit.segment], allTurns)[0] ?? commit.segment
-        persistContext(() => repository.recordCompactionCheckpoint(this.currentId, { ...commit, segment: redactedSegment }))
+        persistContext(() => repository.recordCompactionCheckpoint(this.currentId, commit))
       })
     }
     this.conversationCatalog = new ConversationCatalog(getConversationsDir(this.conversationsRoot))
@@ -297,10 +291,7 @@ export class ConversationManager {
   }
 
   recordEvent(event: AgentEventType): void {
-    const persistedEvent = redactComputerAgentEvent(
-      event,
-      event.type === 'context:segment_created' ? this.engine.getFullConversationTurns() : [],
-    )
+    const persistedEvent = event
     if (this.shouldInitializeJournalForEvent(persistedEvent)) this.ensureJournal()
     const timestamp = Date.now()
     switch (persistedEvent.type) {
@@ -890,7 +881,7 @@ export class ConversationManager {
     const fullTurns = this.engine.getFullConversationTurns()
     const activeTurnsMatchFullConversation = session.turns.length === fullTurns.length
       && session.turns.every((turn, index) => turn === fullTurns[index])
-    return redactComputerConversation({
+    return {
       id: this.currentId,
       title: this.customTitles.get(this.currentId) || this.generatedTitles.get(this.currentId) || this.buildTitle(fullTurns),
       titleSource: this.customTitles.has(this.currentId) ? 'custom' : 'generated',
@@ -910,7 +901,7 @@ export class ConversationManager {
       workExecution: this.engine.getWorkExecutionSnapshot?.(),
       modelSurface: this.engine.getModelSurfaceState?.(),
       interactionState: JSON.parse(JSON.stringify(this.interactionState)) as ConversationInteractionState,
-    })
+    }
   }
 
   private activateConversation(conv: PersistedConversation): PersistedConversation | null {

@@ -94,7 +94,7 @@ describe('Cryptographic Project Execution Bundle Trust', () => {
           PreToolUse: [
             {
               matcher: 'write_file',
-              hooks: [{ type: 'flux_script', code: 'return { decision: "allow" }' }],
+              hooks: [{ type: 'command', command: 'echo allow' }],
             },
           ],
         },
@@ -120,7 +120,7 @@ describe('Cryptographic Project Execution Bundle Trust', () => {
           PreToolUse: [
             {
               matcher: 'write_file',
-              hooks: [{ type: 'flux_script', code: 'return { decision: "deny" }' }],
+              hooks: [{ type: 'command', command: 'echo deny' }],
             },
           ],
         },

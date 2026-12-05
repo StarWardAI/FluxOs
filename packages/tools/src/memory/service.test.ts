@@ -146,6 +146,21 @@ describe('persistent memory retrieval', () => {
     expect(snapLarge.injectionText).toContain('Guideline item 60')
   })
 
+  it('enforces VERBATIM_INSTRUCTION_TOKEN_ALLOWANCE across multiple large rule files', async () => {
+    const root = workspace()
+    const service = new MemoryService()
+    const chunk = (label: string) => `# ${label}\n` + `${label} rule content line.\n`.repeat(1_000)
+    writeFileSync(join(root, 'FLUXAGENT.md'), chunk('FLUX_RULE'), 'utf8')
+    writeFileSync(join(root, 'CLAUDE.md'), chunk('CLAUDE_RULE'), 'utf8')
+    writeFileSync(join(root, 'AGENTS.md'), chunk('AGENTS_RULE'), 'utf8')
+
+    const snapshot = await service.getSnapshot(root)
+    expect(snapshot.injectionText).toContain('FLUX_RULE')
+    // Combined size exceeds VERBATIM_INSTRUCTION_TOKEN_ALLOWANCE (~13,108 tokens), so later rule files must be omitted
+    expect(snapshot.injectionText).not.toContain('AGENTS_RULE')
+    expect(snapshot.injectionTokens).toBeLessThanOrEqual(14_000)
+  })
+
   it('strips 64-char SHA-256 source_version / project_version hex noise from model-facing formatCodeNavigation text while retaining structured retrieval metadata', () => {
     const shaA = 'a'.repeat(64)
     const shaB = 'b'.repeat(64)

@@ -43,9 +43,11 @@ describe('request compatibility', () => {
     expect(body).toEqual({ stream: true })
   })
 
-  it('uses GPT-5.6 cache lifetime controls and removes them when unsupported', () => {
+  it('uses explicit prompt_cache_options capabilities and removes them when unsupported', () => {
     const body: Record<string, unknown> = {}
-    setOpenAIPromptCacheLifetime(body, 'gpt-5.6-sol')
+    setOpenAIPromptCacheLifetime(body, 'gpt-5', {
+      supportedParameters: ['prompt_cache_options'],
+    })
 
     expect(body.prompt_cache_options).toEqual({ ttl: '30m' })
     expect(removeOpenAICompatibleRequestParam(body, 'prompt_cache_options.ttl')).toBe(true)
@@ -163,6 +165,7 @@ describe('request compatibility', () => {
       apiKey: 'k',
       baseUrl: 'https://api.deepseek.com',
       defaultModel: 'deepseek-reasoner',
+      modelCapabilities: { reasoning: true },
     })).toBe(true)
 
     expect(shouldOmitSamplingTemperature({
@@ -203,12 +206,12 @@ describe('request compatibility', () => {
     expect(bodyWithSig.tools).toEqual([{ name: 'read_file' }])
   })
 
-  it('returns false from supportsSamplingTemperature when temperatureSupported: false or supportedParameters omits temperature, and omits default temperature on unlisted gpt >= 5 / codex', () => {
+  it('returns false from supportsSamplingTemperature when temperatureSupported: false or supportedParameters omits temperature, and omits default temperature when reasoning metadata is active', () => {
     expect(supportsSamplingTemperature({
       provider: 'custom',
       apiKey: 'k',
       baseUrl: 'https://relay.example/v1',
-      defaultModel: 'claude-opus-5-5',
+      defaultModel: 'claude-sonnet-4-5',
       modelCapabilities: { temperatureSupported: false },
     })).toBe(false)
 
@@ -241,8 +244,17 @@ describe('request compatibility', () => {
       provider: 'openai',
       apiKey: 'k',
       baseUrl: 'https://api.openai.com/v1',
-      defaultModel: 'gpt-6.2-astra',
+      defaultModel: 'gpt-5',
+      modelCapabilities: { reasoning: true },
     })).toBe(true)
+
+    // Without explicit reasoning config or metadata, temperature is not omitted by name-guessing
+    expect(shouldOmitSamplingTemperature({
+      provider: 'openai',
+      apiKey: 'k',
+      baseUrl: 'https://api.openai.com/v1',
+      defaultModel: 'gpt-5',
+    })).toBe(false)
   })
 
   it('clamps rejected out-of-range max_tokens and distinguishes model_limit vs context_overflow', () => {

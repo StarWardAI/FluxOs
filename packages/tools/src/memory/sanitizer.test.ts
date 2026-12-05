@@ -43,8 +43,8 @@ describe('sanitizeMemoryText', () => {
       expect(result).toBe('Hello world');
     });
 
-    it('should remove evidence_policy tags', () => {
-      const result = sanitizeMemoryText('Hello <evidence_policy>world</evidence_policy>');
+    it('should remove system-reminder tags', () => {
+      const result = sanitizeMemoryText('Hello <system-reminder>world</system-reminder>');
       expect(result).toBe('Hello world');
     });
 

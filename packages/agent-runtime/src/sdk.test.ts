@@ -565,7 +565,9 @@ describe('FluxOs Programmable SDK', () => {
 
     expect(res.turns).toBe(1)
     expect(capturedBodies).toHaveLength(1)
-    const systemMsg = JSON.stringify(capturedBodies[0]?.messages ?? [])
-    expect(systemMsg).toContain('collaboration_mode name=\\"plan\\"')
+    const wireMessages = capturedBodies[0]?.messages ?? []
+    const systemMsg = wireMessages.find(m => m.role === 'system')?.content as string
+    expect(systemMsg).not.toContain('<collaboration_mode')
+    expect(JSON.stringify(wireMessages)).toContain('<collaboration_mode>\\nmode: plan\\n</collaboration_mode>')
   })
 })

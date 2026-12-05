@@ -57,8 +57,7 @@ export function childToolGroupLabel(tools: readonly ChildToolActivity[]): string
   for (const { call } of tools) {
     const verb = ['read_file', 'list_directory', 'read_web_source'].includes(call.name) ? '读取'
       : ['search_files', 'search_content', 'web_search'].includes(call.name) ? '搜索'
-      : call.name === 'web_fetch' || call.name.startsWith('browser__') ? '浏览网页'
-      : call.name.startsWith('computer__') ? '操作电脑'
+      : call.name === 'web_fetch' ? '浏览网页'
       : call.name === 'run_command' ? '运行命令'
       : ['write_file', 'replace_file', 'edit_file', 'multi_edit', 'apply_patch'].includes(call.name) ? '编辑文件'
       : '使用工具'

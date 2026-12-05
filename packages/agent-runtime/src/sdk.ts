@@ -28,6 +28,7 @@ import {
   type FluxAgentProfile,
 } from '@fluxos/models/profile'
 import { writeFileAtomicSync } from '@fluxos/platform/fileIO'
+import { validateSchemaValue } from '@fluxos/platform/schemaValidation'
 import type { AgentEventType } from './agentEngine'
 import { createAgentRuntime } from './runtime/agentRuntime'
 import { createSessionId } from './runtime/sessionRegistry'
@@ -176,170 +177,13 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function deepEqual(left: unknown, right: unknown): boolean {
-  if (Object.is(left, right)) return true
-  if (Array.isArray(left) && Array.isArray(right)) {
-    return left.length === right.length && left.every((item, idx) => deepEqual(item, right[idx]))
-  }
-  if (isPlainObject(left) && isPlainObject(right)) {
-    const leftKeys = Object.keys(left)
-    const rightKeys = Object.keys(right)
-    return (
-      leftKeys.length === rightKeys.length
-      && leftKeys.every(key => Object.prototype.hasOwnProperty.call(right, key) && deepEqual(left[key], right[key]))
-    )
-  }
-  return false
-}
-
-function matchesJsonType(value: unknown, expectedType: string): boolean {
-  switch (expectedType) {
-    case 'object':
-      return isPlainObject(value)
-    case 'array':
-      return Array.isArray(value)
-    case 'string':
-      return typeof value === 'string'
-    case 'number':
-      return typeof value === 'number' && Number.isFinite(value)
-    case 'integer':
-      return typeof value === 'number' && Number.isInteger(value)
-    case 'boolean':
-      return typeof value === 'boolean'
-    case 'null':
-      return value === null
-    default:
-      return true
-  }
-}
-
 export function validateSdkJsonSchema(
   value: unknown,
   schema: Record<string, unknown>,
   path = '$',
 ): string[] {
-  const errors: string[] = []
-
-  if (schema.type !== undefined) {
-    const expectedTypes = Array.isArray(schema.type)
-      ? schema.type.filter((item): item is string => typeof item === 'string')
-      : typeof schema.type === 'string'
-        ? [schema.type]
-        : []
-    if (expectedTypes.length > 0 && !expectedTypes.some(expected => matchesJsonType(value, expected))) {
-      const actual = value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value
-      errors.push(`${path}: expected type ${expectedTypes.join(' | ')}, got ${actual}`)
-      return errors
-    }
-  }
-
-  if (Object.prototype.hasOwnProperty.call(schema, 'const') && !deepEqual(value, schema.const)) {
-    errors.push(`${path}: expected const ${JSON.stringify(schema.const)}`)
-  }
-
-  if (Array.isArray(schema.enum) && !schema.enum.some(candidate => deepEqual(value, candidate))) {
-    errors.push(`${path}: value ${JSON.stringify(value)} is not in enum [${schema.enum.map(v => JSON.stringify(v)).join(', ')}]`)
-  }
-
-  if (typeof value === 'string') {
-    if (typeof schema.minLength === 'number' && value.length < schema.minLength) {
-      errors.push(`${path}: string length ${value.length} < minLength ${schema.minLength}`)
-    }
-    if (typeof schema.maxLength === 'number' && value.length > schema.maxLength) {
-      errors.push(`${path}: string length ${value.length} > maxLength ${schema.maxLength}`)
-    }
-    if (typeof schema.pattern === 'string') {
-      try {
-        if (!new RegExp(schema.pattern).test(value)) {
-          errors.push(`${path}: string does not match pattern /${schema.pattern}/`)
-        }
-      } catch {
-        // Ignore invalid caller regex syntax
-      }
-    }
-  }
-
-  if (typeof value === 'number' && Number.isFinite(value)) {
-    if (typeof schema.minimum === 'number' && value < schema.minimum) {
-      errors.push(`${path}: ${value} < minimum ${schema.minimum}`)
-    }
-    if (typeof schema.maximum === 'number' && value > schema.maximum) {
-      errors.push(`${path}: ${value} > maximum ${schema.maximum}`)
-    }
-  }
-
-  if (isPlainObject(value)) {
-    if (Array.isArray(schema.required)) {
-      for (const reqKey of schema.required) {
-        if (typeof reqKey === 'string' && !Object.prototype.hasOwnProperty.call(value, reqKey)) {
-          errors.push(`${path}.${reqKey}: missing required property`)
-        }
-      }
-    }
-    const properties = isPlainObject(schema.properties) ? schema.properties : undefined
-    if (properties) {
-      for (const [propKey, propSchema] of Object.entries(properties)) {
-        if (Object.prototype.hasOwnProperty.call(value, propKey) && isPlainObject(propSchema)) {
-          errors.push(...validateSdkJsonSchema(value[propKey], propSchema, `${path}.${propKey}`))
-        }
-      }
-    }
-    if (schema.additionalProperties === false && properties) {
-      for (const key of Object.keys(value)) {
-        if (!Object.prototype.hasOwnProperty.call(properties, key)) {
-          errors.push(`${path}.${key}: unexpected additional property`)
-        }
-      }
-    } else if (isPlainObject(schema.additionalProperties)) {
-      for (const key of Object.keys(value)) {
-        if (!properties || !Object.prototype.hasOwnProperty.call(properties, key)) {
-          errors.push(...validateSdkJsonSchema(value[key], schema.additionalProperties, `${path}.${key}`))
-        }
-      }
-    }
-  }
-
-  if (Array.isArray(value)) {
-    if (typeof schema.minItems === 'number' && value.length < schema.minItems) {
-      errors.push(`${path}: array length ${value.length} < minItems ${schema.minItems}`)
-    }
-    if (typeof schema.maxItems === 'number' && value.length > schema.maxItems) {
-      errors.push(`${path}: array length ${value.length} > maxItems ${schema.maxItems}`)
-    }
-    if (isPlainObject(schema.items)) {
-      const itemSchema = schema.items
-      value.forEach((element, idx) => {
-        errors.push(...validateSdkJsonSchema(element, itemSchema, `${path}[${idx}]`))
-      })
-    } else if (Array.isArray(schema.items)) {
-      schema.items.forEach((tupleSchema, idx) => {
-        if (idx < value.length && isPlainObject(tupleSchema)) {
-          errors.push(...validateSdkJsonSchema(value[idx], tupleSchema, `${path}[${idx}]`))
-        }
-      })
-    }
-  }
-
-  if (Array.isArray(schema.allOf)) {
-    for (const branch of schema.allOf) {
-      if (isPlainObject(branch)) errors.push(...validateSdkJsonSchema(value, branch, path))
-    }
-  }
-  if (Array.isArray(schema.anyOf) && schema.anyOf.length > 0) {
-    const branches = schema.anyOf.filter(isPlainObject)
-    if (branches.length > 0 && !branches.some(branch => validateSdkJsonSchema(value, branch, path).length === 0)) {
-      errors.push(`${path}: did not match any schema in anyOf`)
-    }
-  }
-  if (Array.isArray(schema.oneOf) && schema.oneOf.length > 0) {
-    const branches = schema.oneOf.filter(isPlainObject)
-    const matched = branches.filter(branch => validateSdkJsonSchema(value, branch, path).length === 0).length
-    if (branches.length > 0 && matched !== 1) {
-      errors.push(`${path}: expected exactly 1 matching schema in oneOf, matched ${matched}`)
-    }
-  }
-
-  return errors
+  const result = validateSchemaValue(schema, value, path)
+  return result.valid ? [] : [result.error ?? `${path}: schema validation failed`]
 }
 
 export function stripJsonCodeFence(rawText: string): string {
@@ -411,12 +255,13 @@ function toAbortError(signal?: AbortSignal): Error {
   return fallback
 }
 
-function isAbortLikeError(error: unknown): boolean {
+function isAbortLikeError(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true
   if (!error) return false
   if ((error as { aborted?: boolean }).aborted === true) return true
   if (error instanceof Error && error.name === 'AbortError') return true
-  const message = error instanceof Error ? error.message : String(error)
-  return /abort|stopped|interrupted/i.test(message)
+  if (typeof DOMException !== 'undefined' && error instanceof DOMException && error.name === 'AbortError') return true
+  return false
 }
 
 function resolveEnvModelFallback(providerHint?: FluxAgentProvider): {
@@ -881,7 +726,7 @@ export async function* query<TOutput = unknown>(
           channel.fail(toAbortError(options.signal))
           return
         }
-        if (stoppedForMaxTurns && isAbortLikeError(error)) {
+        if (stoppedForMaxTurns && isAbortLikeError(error, options.signal)) {
           runTurns = runtime.engine.getSession().turns
           channel.close()
           return

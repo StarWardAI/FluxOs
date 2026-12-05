@@ -162,4 +162,57 @@ describe('ShellSecurityAnalyzer', () => {
     expect(psReadOnly.verdict).toBe('allow')
     expect(psReadOnly.isReadOnly).toBe(true)
   })
+
+  it('avoids false denies/flags on inert search, echo, and git commit message arguments while still catching real commands', () => {
+    // Harmless search/print commands mentioning dangerous keywords must NOT be falsely denied or flagged
+    const rgMkfs = analyzeShellCommandSecurity('rg "mkfs" src/', { platform: 'linux' })
+    expect(rgMkfs.verdict).toBe('allow')
+    expect(rgMkfs.isReadOnly).toBe(true)
+
+    const grepFormat = analyzeShellCommandSecurity('grep "format C:" docs/readme.md', { platform: 'linux' })
+    expect(grepFormat.verdict).toBe('allow')
+    expect(grepFormat.isReadOnly).toBe(true)
+
+    const rgDrop = analyzeShellCommandSecurity('rg "DROP TABLE" src/', { platform: 'linux' })
+    expect(rgDrop.verdict).toBe('allow')
+    expect(rgDrop.isReadOnly).toBe(true)
+
+    const echoTruncate = analyzeShellCommandSecurity('echo "avoid TRUNCATE TABLE in migrations"', { platform: 'linux' })
+    expect(echoTruncate.verdict).toBe('allow')
+    expect(echoTruncate.isReadOnly).toBe(true)
+
+    const rgHomeLiteral = analyzeShellCommandSecurity("rg '$HOME' src/", { platform: 'linux' })
+    expect(rgHomeLiteral.verdict).toBe('allow')
+    expect(rgHomeLiteral.isReadOnly).toBe(true)
+
+    // git commit -m "avoid DROP TABLE" should be classified as git:commit, NOT sql:drop
+    const gitCommitDrop = analyzeShellCommandSecurity('git commit -m "avoid DROP TABLE"', { platform: 'linux' })
+    expect(gitCommitDrop.verdict).toBe('ask')
+    expect(gitCommitDrop.patternKey).toBe('git:commit')
+
+    // Real destructive/SQL/dynamic-path commands must still be caught!
+    expect(analyzeShellCommandSecurity('mkfs /dev/sda', { platform: 'linux' }).verdict).toBe('deny')
+    expect(analyzeShellCommandSecurity('mkfs.ext4 /dev/sda1', { platform: 'linux' }).verdict).toBe('deny')
+    expect(analyzeShellCommandSecurity('format C:', { platform: 'win32' }).verdict).toBe('deny')
+
+    const psqlDrop = analyzeShellCommandSecurity('psql -c "DROP TABLE users"', { platform: 'linux' })
+    expect(psqlDrop.verdict).toBe('ask')
+    expect(psqlDrop.patternKey).toBe('sql:drop')
+
+    const pipedSql = analyzeShellCommandSecurity('echo "DROP TABLE users" | psql', { platform: 'linux' })
+    expect(pipedSql.verdict).toBe('ask')
+    expect(pipedSql.patternKey).toBe('sql:drop')
+
+    const sqliteTruncate = analyzeShellCommandSecurity('sqlite3 app.db "TRUNCATE TABLE logs"', { platform: 'linux' })
+    expect(sqliteTruncate.verdict).toBe('ask')
+    expect(sqliteTruncate.patternKey).toBe('sql:truncate')
+
+    const catHome = analyzeShellCommandSecurity('cat "$HOME/.bashrc"', { platform: 'linux' })
+    expect(catHome.verdict).toBe('ask')
+    expect(catHome.patternKey).toBe('path:dynamic-home')
+
+    const rgTildeTarget = analyzeShellCommandSecurity('rg "secret" ~/notes', { platform: 'linux' })
+    expect(rgTildeTarget.verdict).toBe('ask')
+    expect(rgTildeTarget.patternKey).toBe('path:dynamic-home')
+  })
 })

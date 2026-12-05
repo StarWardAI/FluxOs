@@ -106,4 +106,31 @@ describe('Live git commit Staged Credential Firewall', () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it('does not honor broken --allow-secret-commit CLI flag, and supports explicit FLUX_ALLOW_SECRET_COMMIT=1 override', () => {
+    const dir = initTempGitRepo()
+    try {
+      writeFileSync(join(dir, '.env'), 'OPENAI_API_KEY=sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456\n', 'utf-8')
+      execFileSync('git', ['add', '.env'], { cwd: dir })
+
+      // Non-existent git CLI flag must NOT bypass the gate
+      const flagRes = inspectGitCommitCommand('git commit --allow-secret-commit -m "wip"', dir)
+      expect(flagRes.invokesGitCommit).toBe(true)
+      expect(flagRes.blocked).toBe(true)
+
+      // Inline env var override bypasses cleanly
+      const inlineEnvRes = inspectGitCommitCommand('FLUX_ALLOW_SECRET_COMMIT=1 git commit -m "wip"', dir)
+      expect(inlineEnvRes.invokesGitCommit).toBe(true)
+      expect(inlineEnvRes.blocked).toBe(false)
+
+      // Process/options env var override bypasses cleanly
+      const optionsEnvRes = inspectGitCommitCommand('git commit -m "wip"', dir, {
+        env: { FLUX_ALLOW_SECRET_COMMIT: '1' },
+      })
+      expect(optionsEnvRes.invokesGitCommit).toBe(true)
+      expect(optionsEnvRes.blocked).toBe(false)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

@@ -5,6 +5,7 @@ import type { ContextPolicyProfile } from './contextPolicy'
 import { blockingContextLimit, resolveContextPolicyProfile } from './contextPolicy'
 import { countContextMessageTokens, countContextTextTokens } from '@fluxos/models/contextBudgetTokens'
 import { handoffDocumentWithoutSummary } from './contextCompaction'
+import { truncateHeadTailUtf16 } from './tokenCompressor'
 
 // ==================== Context Manager ====================
 
@@ -149,10 +150,10 @@ export class ContextManager {
       { role: 'system', content: systemPrompt },
     ]
     if (wireHandoff) {
-      prefix.push(this.contextMessage(wireHandoff, provider))
+      prefix.push(this.contextMessage(wireHandoff))
     }
     if (history.text) {
-      prefix.push(this.contextMessage(history.text, provider))
+      prefix.push(this.contextMessage(history.text))
     }
     const nonSystemTurns = turns.filter(t => t.role !== 'system')
     const selectedVisionAttachmentIds = supportsVision ? selectVisionAttachmentIds(nonSystemTurns) : new Set<string>()
@@ -170,7 +171,6 @@ export class ContextManager {
       turnCosts: costs.slice(prefix.length),
       systemMessage: prefix[0]!,
       baseTokens: costs[0]!,
-      provider,
       segments,
       handoffContext,
       handoffWithoutSummary,
@@ -186,7 +186,6 @@ export class ContextManager {
     turnCosts: number[]
     systemMessage: Record<string, unknown>
     baseTokens: number
-    provider: 'openai' | 'anthropic'
     segments?: RenderedContextSegments
     handoffContext: string
     handoffWithoutSummary: string
@@ -194,7 +193,7 @@ export class ContextManager {
     policyProfile: ContextPolicyProfile
     signal?: AbortSignal
   }): Promise<Array<Record<string, unknown>>> {
-    const { nonSystemTurns, turnMessages, turnCosts, systemMessage, baseTokens, provider,
+    const { nonSystemTurns, turnMessages, turnCosts, systemMessage, baseTokens,
       segments, handoffContext, handoffWithoutSummary, inputBudget, policyProfile, signal } = params
     const messages: Array<Record<string, unknown>> = [systemMessage]
     const costs = [baseTokens]
@@ -231,10 +230,10 @@ export class ContextManager {
     const segmentBudget = Math.max(0, Math.min(policyProfile.maxSegmentTokens, Math.floor(inputBudget * 0.25)))
     const history = this.renderSegments(segments, segmentBudget)
     if (handoffContext) {
-      summaryMessages.push(this.contextMessage(handoffContext, provider))
+      summaryMessages.push(this.contextMessage(handoffContext))
     }
     if (history.text) {
-      summaryMessages.push(this.contextMessage(history.text, provider))
+      summaryMessages.push(this.contextMessage(history.text))
     }
 
     if (omittedTurns.length > 0) {
@@ -242,11 +241,11 @@ export class ContextManager {
         '<windowed_history_summary>',
         `${omittedTurns.length} older live turn${omittedTurns.length === 1 ? '' : 's'} omitted from this request to fit the active model context window. Re-read files or inspect history when exact evidence is needed.`,
         '</windowed_history_summary>',
-      ].join('\n'), provider))
+      ].join('\n')))
     }
 
     const shorterHandoff = history.includesHandoffSummary && handoffWithoutSummary
-      ? this.contextMessage(handoffWithoutSummary, provider) : undefined
+      ? this.contextMessage(handoffWithoutSummary) : undefined
     const summaryCosts = await countContextMessageTokens(shorterHandoff ? [...summaryMessages, shorterHandoff] : summaryMessages, signal)
     signal?.throwIfAborted()
     if (shorterHandoff) {
@@ -335,53 +334,135 @@ export class ContextManager {
     inputBudget: number,
     signal?: AbortSignal,
   ): Promise<Array<Record<string, unknown>>> {
-    const maxChars = Math.max(1_200, Math.floor(inputBudget * 2))
-    for (let index = messages.length - 1; index >= 0 && totalTokens > inputBudget; index -= 1) {
-      const message = messages[index]!
+    const MIN_SHRUNK_TOOL_CHARS = 512
+    const TRUNCATION_SUFFIX = '\n<truncated_for_active_context_window />'
+
+    const measureToolMessageChars = (message: Record<string, unknown>): number => {
       if (message.role === 'tool' && typeof message.content === 'string') {
-        if (message.content.length <= maxChars) continue
-        const shortened = { ...message, content: `${message.content.slice(0, maxChars)}\n<truncated_for_active_context_window />` }
-        const [newCost] = await countContextMessageTokens([shortened], signal)
-        signal?.throwIfAborted()
-        messages[index] = shortened
-        totalTokens += newCost! - costs[index]!
-        costs[index] = newCost!
-        continue
+        return message.content.length
       }
       if (message.role === 'user' && Array.isArray(message.content)) {
+        let chars = 0
+        for (const block of message.content as Array<Record<string, unknown>>) {
+          if (!block || typeof block !== 'object' || block.type !== 'tool_result') continue
+          if (typeof block.content === 'string') {
+            chars += block.content.length
+          } else if (Array.isArray(block.content)) {
+            for (const part of block.content as Array<Record<string, unknown>>) {
+              if (part && typeof part === 'object' && part.type === 'text' && typeof part.text === 'string') {
+                chars += part.text.length
+              }
+            }
+          }
+        }
+        return chars
+      }
+      return 0
+    }
+
+    const truncateToolText = (text: string, maxChars: number): string => {
+      if (text.length <= maxChars) return text
+      const bodyBudget = Math.max(64, maxChars - TRUNCATION_SUFFIX.length)
+      const truncated = truncateHeadTailUtf16(text, bodyBudget)
+      return truncated.truncated ? `${truncated.text}${TRUNCATION_SUFFIX}` : text
+    }
+
+    const exhausted = new Set<number>()
+    const maxPasses = Math.max(8, messages.length * 3)
+
+    for (let pass = 0; pass < maxPasses && totalTokens > inputBudget; pass += 1) {
+      let targetIndex = -1
+      let largestCost = -1
+      let targetChars = 0
+
+      for (let index = 0; index < messages.length; index += 1) {
+        if (exhausted.has(index)) continue
+        const chars = measureToolMessageChars(messages[index]!)
+        if (chars <= MIN_SHRUNK_TOOL_CHARS) continue
+        const cost = costs[index] ?? 0
+        if (cost > largestCost) {
+          largestCost = cost
+          targetIndex = index
+          targetChars = chars
+        }
+      }
+
+      if (targetIndex < 0) break
+
+      const message = messages[targetIndex]!
+      const currentCost = costs[targetIndex] ?? 0
+      const excessTokens = totalTokens - inputBudget
+      const desiredTokens = Math.max(128, currentCost - excessTokens)
+      const charsPerToken = currentCost > 0 ? targetChars / currentCost : 3
+      const nextTotalChars = Math.max(
+        MIN_SHRUNK_TOOL_CHARS,
+        Math.min(targetChars - 1, Math.floor(desiredTokens * charsPerToken * 0.85)),
+      )
+
+      let shortened: Record<string, unknown> | null = null
+      if (message.role === 'tool' && typeof message.content === 'string') {
+        const nextContent = truncateToolText(message.content, nextTotalChars)
+        if (nextContent.length < message.content.length) {
+          shortened = { ...message, content: nextContent }
+        }
+      } else if (message.role === 'user' && Array.isArray(message.content)) {
+        const ratio = nextTotalChars / Math.max(1, targetChars)
         let changed = false
         const nextBlocks = (message.content as Array<Record<string, unknown>>).map(block => {
           if (!block || typeof block !== 'object' || block.type !== 'tool_result') return block
-          if (typeof block.content === 'string' && block.content.length > maxChars) {
-            changed = true
-            return { ...block, content: `${block.content.slice(0, maxChars)}\n<truncated_for_active_context_window />` }
+          if (typeof block.content === 'string') {
+            const cap = Math.max(MIN_SHRUNK_TOOL_CHARS, Math.floor(block.content.length * ratio))
+            const nextContent = truncateToolText(block.content, cap)
+            if (nextContent.length < block.content.length) {
+              changed = true
+              return { ...block, content: nextContent }
+            }
+            return block
           }
           if (Array.isArray(block.content)) {
+            let innerChanged = false
             const inner = (block.content as Array<Record<string, unknown>>).map(part => {
-              if (part && typeof part === 'object' && part.type === 'text' && typeof part.text === 'string' && part.text.length > maxChars) {
-                changed = true
-                return { ...part, text: `${part.text.slice(0, maxChars)}\n<truncated_for_active_context_window />` }
+              if (part && typeof part === 'object' && part.type === 'text' && typeof part.text === 'string') {
+                const cap = Math.max(MIN_SHRUNK_TOOL_CHARS, Math.floor(part.text.length * ratio))
+                const nextText = truncateToolText(part.text, cap)
+                if (nextText.length < part.text.length) {
+                  innerChanged = true
+                  return { ...part, text: nextText }
+                }
               }
               return part
             })
-            return changed ? { ...block, content: inner } : block
+            if (innerChanged) {
+              changed = true
+              return { ...block, content: inner }
+            }
           }
           return block
         })
-        if (!changed) continue
-        const shortened = { ...message, content: nextBlocks }
-        const [newCost] = await countContextMessageTokens([shortened], signal)
-        signal?.throwIfAborted()
-        messages[index] = shortened
-        totalTokens += newCost! - costs[index]!
-        costs[index] = newCost!
+        if (changed) {
+          shortened = { ...message, content: nextBlocks }
+        }
+      }
+
+      if (!shortened) {
+        exhausted.add(targetIndex)
+        continue
+      }
+
+      const [newCost] = await countContextMessageTokens([shortened], signal)
+      signal?.throwIfAborted()
+      messages[targetIndex] = shortened
+      totalTokens += newCost! - currentCost
+      costs[targetIndex] = newCost!
+      if (newCost! >= currentCost || measureToolMessageChars(shortened) <= MIN_SHRUNK_TOOL_CHARS) {
+        exhausted.add(targetIndex)
       }
     }
+
     return messages
   }
 
-  private contextMessage(text: string, provider: 'openai' | 'anthropic'): Record<string, unknown> {
-    void provider
+  private contextMessage(text: string): Record<string, unknown> {
     return {
       role: 'user',
       content: text,
@@ -415,11 +496,11 @@ export class ContextManager {
   }
 
   /**
-   * Restore a baseline input token count after rollback.
-   * Used when restoreFromMessages rewinds the conversation — we re-estimate
-   * the ground-truth occupancy so the context bar reflects the rewound state.
+   * Clears the cached provider usage snapshot after conversation rollback or rewind.
+   * Subsequent occupancy reads report `unknown` until the next provider response
+   * supplies authoritative token usage.
    */
-  restoreBaseline(_turns: AgentTurn[], _systemPrompt: string): void {
+  restoreBaseline(_turns?: AgentTurn[], _systemPrompt?: string): void {
     this.currentContextUsage = null
   }
 

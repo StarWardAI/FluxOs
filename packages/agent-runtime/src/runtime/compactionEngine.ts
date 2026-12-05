@@ -9,7 +9,6 @@ import type {
   ToolCall,
   ToolResult,
 } from '@fluxos/contracts/agentTypes'
-import { redactComputerSegment } from '@fluxos/contracts/computerPrivacy'
 import type { HookEventName } from '@fluxos/contracts/hookTypes'
 import type {
   AgentStateProvider,
@@ -214,10 +213,27 @@ export class CompactionEngine {
       return providerTokens
     }
     const tailTurns = turns.slice(lastUsageIndex + 1)
+    const modelFacingTexts: string[] = []
+    for (const turn of tailTurns) {
+      if (turn.content) modelFacingTexts.push(turn.content)
+      for (const tc of turn.toolCalls ?? []) {
+        if (tc.name) modelFacingTexts.push(tc.name)
+        if (tc.arguments && Object.keys(tc.arguments).length > 0) {
+          modelFacingTexts.push(JSON.stringify(tc.arguments))
+        }
+      }
+      for (const tr of turn.toolResults ?? []) {
+        if (tr.output) modelFacingTexts.push(tr.output)
+      }
+    }
+    if (modelFacingTexts.length === 0) {
+      return providerTokens
+    }
     const signal = this.host.getRunControl().getOperationSignal()
-    const [tailCount] = await countContextTextTokens([JSON.stringify(tailTurns)], signal)
+    const counts = await countContextTextTokens(modelFacingTexts, signal)
     signal?.throwIfAborted()
-    return providerTokens + tailCount!
+    const tailTokens = counts.reduce((sum, count) => sum + count, 0) + tailTurns.length * 4
+    return providerTokens + tailTokens
   }
 
   async prepareContextWindow(): Promise<void> {
@@ -496,7 +512,7 @@ export class CompactionEngine {
 
       const activeTurns = [...session.turns.filter(turn => turn.role === 'system'), ...recentTurns]
       const preservedFiles = speculativePreservedFiles ?? coord.collectPreservedFiles(oldTurns)
-      const recordedSegment = redactComputerSegment(nextSegment, oldTurns)
+      const recordedSegment = nextSegment
       coord.updateCompactionState('completed', {
         progress: 1,
         summarySource: summaryResult.source,

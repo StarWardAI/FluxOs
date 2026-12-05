@@ -8,58 +8,18 @@ import {
 import type { ModelCapabilities } from './config'
 
 describe('modelRegistry', () => {
-  it('does not infer reasoning for non-default-reasoning families without catalog metadata, while providing safe defaults for unlisted default-reasoning families', () => {
+  it('relies on explicit metadata and does not regex-guess reasoning capabilities from model names', () => {
     expect(getModelReasoningCapabilities('gpt-4.1')).toBeNull()
-    expect(getModelReasoningCapabilities('gpt-5-chat-latest')).toBeNull()
-    expect(getModelReasoningCapabilities('claude-opus-5', 'anthropic')).toBeNull()
-    expect(getModelReasoningCapabilities('vendor/deepseek-future', 'deepseek')).toBeNull()
-    expect(getModelReasoningCapabilities('vendor/glm-future', 'glm')).toBeNull()
-    expect(getModelReasoningCapabilities('vendor/kimi-future', 'kimi')).toBeNull()
+    expect(getModelReasoningCapabilities('gpt-5')).toBeNull()
+    expect(getModelReasoningCapabilities('o3')).toBeNull()
+    expect(getModelReasoningCapabilities('deepseek-reasoner', 'deepseek')).toBeNull()
+    expect(getModelReasoningCapabilities('deepseek-flash', 'deepseek')).toBeNull()
+    expect(getModelReasoningCapabilities('deepseek-chat', 'deepseek')).toBeNull()
+    expect(getModelReasoningCapabilities('claude-sonnet-4-5', 'anthropic')).toBeNull()
+    expect(getModelReasoningCapabilities('vendor/glm-model', 'glm')).toBeNull()
+    expect(getModelReasoningCapabilities('vendor/kimi-model', 'kimi')).toBeNull()
     expect(getModelReasoningCapabilities('vendor/open-model', 'openai')).toBeNull()
-
-    // Unlisted default-reasoning families (gpt >= 5, o-series, codex, deepseek-reasoner/pro) retain ['low', 'medium', 'high']
-    expect(getModelReasoningCapabilities('gpt-6.2-astra')).toMatchObject({
-      family: 'openai',
-      control: 'effort',
-      efforts: ['low', 'medium', 'high'],
-      omitTemperature: true,
-    })
-    expect(resolveNativeReasoningRequest('gpt-6.2-astra', { enabled: true, effort: 'high' }, 'custom')).toMatchObject({
-      enabled: true,
-      reasoningEffort: 'high',
-      omitTemperature: true,
-    })
-    expect(getModelReasoningCapabilities('o3')).toMatchObject({
-      family: 'openai',
-      control: 'effort',
-      efforts: ['low', 'medium', 'high'],
-    })
-    expect(getModelReasoningCapabilities('deepseek-v4-reasoner')).toMatchObject({
-      family: 'deepseek',
-      control: 'toggle-effort',
-      efforts: ['low', 'medium', 'high'],
-      preservesReasoningContent: true,
-    })
-    // Modern DeepSeek hybrid Flash/Chat models expose toggle-effort even without catalog discovery metadata
-    expect(getModelReasoningCapabilities('deepseek-flash', 'deepseek')).toMatchObject({
-      family: 'deepseek',
-      control: 'toggle-effort',
-      supportsToggle: true,
-      defaultEnabled: true,
-      defaultEffort: 'medium',
-      efforts: ['low', 'medium', 'high', 'max'],
-      omitTemperature: true,
-      preservesReasoningContent: true,
-    })
-    expect(resolveNativeReasoningRequest('deepseek-flash', { enabled: true, effort: 'high' }, 'deepseek')).toMatchObject({
-      enabled: true,
-      thinking: { type: 'enabled' },
-      reasoningEffort: 'high',
-      omitTemperature: true,
-    })
-    expect(getModelReasoningCapabilities('deepseek-chat', 'deepseek')?.defaultEnabled).toBe(false)
-    // Explicit reasoning: false overrides family fallback
-    expect(getModelReasoningCapabilities('gpt-6.2-astra', 'openai', { reasoning: false })).toBeNull()
+    expect(getModelReasoningCapabilities('gpt-5', 'openai', { reasoning: false })).toBeNull()
   })
 
   it('uses reasoning effort metadata advertised by an API', () => {
@@ -180,10 +140,10 @@ describe('modelRegistry', () => {
       supportedParameters: ['adaptive_thinking'],
     }
 
-    const capabilities = getModelReasoningCapabilities('claude-opus-5-5', 'custom', discovered)
+    const capabilities = getModelReasoningCapabilities('claude-sonnet-4-5', 'custom', discovered)
     expect(capabilities).toMatchObject({ control: 'adaptive', omitTemperature: true })
 
-    const request = resolveNativeReasoningRequest('claude-opus-5-5', { enabled: true }, 'custom', discovered)
+    const request = resolveNativeReasoningRequest('claude-sonnet-4-5', { enabled: true }, 'custom', discovered)
     expect(request).toMatchObject({ enabled: true, omitTemperature: true, thinking: { type: 'adaptive' } })
     expect(request?.thinking).not.toHaveProperty('budget_tokens')
   })
@@ -193,14 +153,13 @@ describe('modelRegistry', () => {
       reasoning: true,
       supportedParameters: ['adaptive_thinking'],
     }
-    const request = resolveNativeReasoningRequest('claude-opus-5-5', { enabled: false }, 'custom', discovered)
+    const request = resolveNativeReasoningRequest('claude-sonnet-4-5', { enabled: false }, 'custom', discovered)
     expect(request).toMatchObject({ enabled: false, omitTemperature: false })
     expect(request?.thinking).toBeUndefined()
   })
 
-  it('uses forward-only version gating across Claude 5+/6+, GLM 5.3+/6+, Kimi K3+, DeepSeek V5+, and stranger models', () => {
-    // Future Claude / Messages stranger models default to adaptive thinking + modern effort range unless budget-only
-    expect(getModelReasoningCapabilities('claude-opus-6-2', 'anthropic', { reasoning: true, reasoningToggle: true })).toMatchObject({
+  it('maps explicit reasoning metadata to provider wire controls across Anthropic, GLM, DeepSeek, Kimi, and custom gateways', () => {
+    expect(getModelReasoningCapabilities('claude-sonnet-4-5', 'anthropic', { reasoning: true, reasoningToggle: true })).toMatchObject({
       control: 'adaptive',
       efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
       defaultEffort: 'high',
@@ -214,32 +173,24 @@ describe('modelRegistry', () => {
       efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
     })
 
-    // GLM 5.3 / GLM 6+ & DeepSeek V5+ use modern toggle-effort without legacy caps
-    expect(getModelReasoningCapabilities('glm-5.3', 'glm', { reasoning: true })).toMatchObject({
+    expect(getModelReasoningCapabilities('glm-4.5', 'glm', { reasoning: true })).toMatchObject({
       family: 'glm',
       control: 'toggle-effort',
       efforts: ['low', 'high', 'max'],
       preservesReasoningContent: true,
     })
-    expect(getModelReasoningCapabilities('glm-6', 'custom', { reasoning: true })).toMatchObject({
-      family: 'glm',
-      control: 'toggle-effort',
-      efforts: ['low', 'high', 'max'],
-    })
-    expect(getModelReasoningCapabilities('deepseek-v5-pro', 'deepseek', { reasoning: true })).toMatchObject({
+    expect(getModelReasoningCapabilities('deepseek-reasoner', 'deepseek', { reasoning: true })).toMatchObject({
       family: 'deepseek',
       control: 'toggle-effort',
       efforts: ['low', 'high', 'max'],
     })
-
-    // Kimi K3 / K4+ & stranger interleaved models preserve reasoning_content
-    expect(getModelReasoningCapabilities('kimi-k4', 'kimi', { reasoning: true })).toMatchObject({
+    expect(getModelReasoningCapabilities('kimi-k2', 'kimi', { reasoning: true })).toMatchObject({
       family: 'kimi',
       control: 'effort',
       efforts: ['low', 'high', 'max'],
       preservesReasoningContent: true,
     })
-    expect(getModelReasoningCapabilities('nebula-7-reasoner', 'custom', {
+    expect(getModelReasoningCapabilities('custom-reasoner', 'custom', {
       reasoning: true,
       interleavedReasoningField: 'reasoning_content',
     })).toMatchObject({

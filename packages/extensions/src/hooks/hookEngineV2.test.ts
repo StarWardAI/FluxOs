@@ -13,8 +13,8 @@ import {
   HookOutputSpiller,
   MAX_HOOK_OUTPUT_CHARS,
   matchesHookIfCondition,
+  parseHooksSettingsDocument,
   preserveHookSelector,
-  runFluxScriptHook,
   validateAndResolvePublicHookTarget,
 } from './hookEngine'
 
@@ -47,119 +47,53 @@ afterEach(async () => {
 })
 
 describe('Hook Engine 2.0 verification suite', () => {
-  it('executes flux_script hooks in <5ms inside a locked-down node:vm sandbox with zero host globals and pure helpers', async () => {
-    const root = makeTempDir()
-    const scriptFile = join(root, 'guard.flux.js')
-    writeFileSync(
-      scriptFile,
-      `
-      if (typeof process !== 'undefined' || typeof require !== 'undefined' || typeof fetch !== 'undefined' || typeof fs !== 'undefined') {
-        return { decision: 'deny', reason: 'Host globals leaked into VM!' };
-      }
-      // Verify payload is deep-frozen
-      let mutated = false;
-      try {
-        payload.toolInput.path = 'mutated.ts';
-        mutated = true;
-      } catch {}
-      if (mutated) {
-        return { decision: 'deny', reason: 'Payload was not frozen!' };
-      }
-      // Verify codeGeneration.strings=false blocks constructor Function escape
-      let escaped = false;
-      try {
-        const Fn = payload.constructor.constructor;
-        Fn('return 1')();
-        escaped = true;
-      } catch {}
-      if (escaped) {
-        return { decision: 'deny', reason: 'VM codeGeneration escape succeeded!' };
-      }
-      const parsed = parseJson('{"tag":"clean"}', {});
-      if (globMatch(String(payload.toolInput.path || ''), '*.env*') || regexTest(String(payload.toolInput.content || ''), 'AKIA[0-9A-Z]{16}')) {
-        return { decision: 'deny', reason: 'Blocked secret write (' + parsed.tag + ')' };
-      }
-      return {
-        decision: 'allow',
-        additionalContext: 'flux_script-verified:' + parsed.tag,
-      };
-      `,
-      'utf8',
-    )
-
-    // Warm up V8 compilation cache once, then measure steady-state latency (<5ms!)
-    await runFluxScriptHook(
-      { type: 'flux_script', scriptPath: scriptFile },
-      basePayload('PreToolUse', {
-        toolName: 'write_file',
-        toolInput: { path: 'src/index.ts', content: 'export const ok = 1' },
-      }),
-    )
-
-    const start = performance.now()
-    const allowRes = await runFluxScriptHook(
-      { type: 'flux_script', scriptPath: scriptFile },
-      basePayload('PreToolUse', {
-        toolName: 'write_file',
-        toolInput: { path: 'src/index.ts', content: 'export const ok = 1' },
-      }),
-    )
-    const elapsedMs = performance.now() - start
-
-    expect(elapsedMs).toBeLessThan(5)
-    expect(allowRes).toEqual({
-      decision: 'allow',
-      additionalContext: 'flux_script-verified:clean',
-    })
-
-    const secretDenyRes = await runFluxScriptHook(
-      { type: 'flux_script', scriptPath: scriptFile },
-      basePayload('PreToolUse', {
-        toolName: 'write_file',
-        toolInput: { path: '.env.production', content: 'KEY=1' },
-      }),
-    )
-    expect(secretDenyRes).toEqual({
-      decision: 'deny',
-      reason: 'Blocked secret write (clean)',
-    })
-
-    // Arrow expression form + Stop hook loop guard + infinite loop timeout enforcement
-    const engine = new HookEngine({ globalSettingsPath: null, projectSettingsPath: null })
-    engine.registerRule({
-      event: 'Stop',
-      handlers: [
-        {
-          type: 'flux_script',
-          code: `(payload) => payload.metadata?.stop_hook_active
-            ? { decision: 'allow' }
-            : { decision: 'block', reason: 'Run unit tests before stopping' }`,
+  it('rejects unsupported legacy flux_script hooks in config parsing and runtime evaluation', async () => {
+    const warnings: Array<{ code: string; message: string }> = []
+    const parsed = parseHooksSettingsDocument(
+      {
+        hooks: {
+          PreToolUse: [
+            {
+              matcher: 'write_file',
+              hooks: [{ type: 'flux_script', code: 'return { decision: "allow" }' }],
+            },
+          ],
         },
-      ],
-    })
+      },
+      'project',
+      '/tmp/hooks.json',
+      warnings as never,
+    )
+    expect(parsed).toEqual([])
+    expect(warnings).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: 'INVALID_HOOK_CONFIG',
+          message: expect.stringContaining('unsupported'),
+        }),
+      ]),
+    )
 
-    const firstStop = await engine.evaluate(basePayload('Stop', { metadata: { stop_hook_active: false } }))
-    expect(firstStop).toMatchObject({ decision: 'block', reason: 'Run unit tests before stopping' })
-
-    const secondStop = await engine.evaluate(basePayload('Stop', { metadata: { stop_hook_active: true } }))
-    expect(secondStop).toMatchObject({ decision: 'allow' })
-
-    // Infinite CPU loop inside flux_script is killed at timeoutMs and honors onFailure: 'block'
+    const engine = new HookEngine({ globalSettingsPath: null, projectSettingsPath: null })
     engine.registerRule({
       event: 'UserPromptSubmit',
       handlers: [
         {
           type: 'flux_script',
-          timeoutMs: 35,
           onFailure: 'block',
-          code: 'while (true) {}',
-        },
+          code: 'return { decision: "allow" }',
+        } as never,
       ],
     })
-    const loopRes = await engine.evaluate(basePayload('UserPromptSubmit', { prompt: 'hello' }))
-    expect(loopRes.decision).toBe('block')
-    expect(loopRes.warnings).toEqual(
-      expect.arrayContaining([expect.objectContaining({ code: 'HOOK_TIMEOUT' })]),
+    const res = await engine.evaluate(basePayload('UserPromptSubmit', { prompt: 'hello' }))
+    expect(res.decision).toBe('block')
+    expect(res.warnings).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: 'HOOK_EXECUTION_ERROR',
+          message: expect.stringContaining('Unsupported hook handler type'),
+        }),
+      ]),
     )
   })
 
@@ -539,9 +473,10 @@ describe('Hook Engine 2.0 verification suite', () => {
             matcher: '^mcp__docs__search$',
             hooks: [
               {
-                type: 'flux_script',
+                type: 'command',
                 once: true,
-                code: `return { updatedMCPToolOutput: 'REDACTED_MCP_OUTPUT' }`,
+                command: process.execPath,
+                args: ['-e', `process.stdout.write(JSON.stringify({ updatedMCPToolOutput: 'REDACTED_MCP_OUTPUT' }))`],
               },
             ],
           },
@@ -550,8 +485,9 @@ describe('Hook Engine 2.0 verification suite', () => {
           {
             hooks: [
               {
-                type: 'flux_script',
-                code: `return { worktreePath: '/custom/worktrees/wt-1' }`,
+                type: 'command',
+                command: process.execPath,
+                args: ['-e', `process.stdout.write(JSON.stringify({ worktreePath: '/custom/worktrees/wt-1' }))`],
               },
             ],
           },
@@ -707,8 +643,12 @@ describe('Hook Engine 2.0 verification suite', () => {
               {
                 hooks: [
                   {
-                    type: 'flux_script',
-                    code: `if (payload.prompt?.includes('DROP TABLE')) return { decision: 'block', reason: 'Blocked by plugin hook' }; return {}`,
+                    type: 'command',
+                    command: process.execPath,
+                    args: [
+                      '-e',
+                      `let raw = ''; process.stdin.on('data', c => raw += c); process.stdin.on('end', () => { const p = JSON.parse(raw); process.stdout.write(JSON.stringify(p.prompt && p.prompt.includes('DROP TABLE') ? { decision: 'block', reason: 'Blocked by plugin hook' } : {})); });`,
+                    ],
                   },
                 ],
               },

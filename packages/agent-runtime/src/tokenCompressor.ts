@@ -13,8 +13,6 @@ const MIN_TEXT_FOR_COMPRESSION = 800
 export interface CompressOptions {
   /** Target retention ratio (0-1) when `maxChars` is not explicitly provided. Defaults to 0.5. */
   targetRatio?: number
-  /** Kept for caller compatibility. */
-  headTailKeep?: number
   /** Maximum UTF-16 character length allowed for the compressed output. */
   maxChars?: number
 }
@@ -24,7 +22,7 @@ export interface CompressionReport {
   originalLength: number
   compressedLength: number
   ratio: number
-  method: 'skipped' | 'line_prune' | 'span_fold'
+  method: 'skipped' | 'head_tail'
 }
 
 export interface HeadTailTruncationResult {
@@ -151,7 +149,7 @@ export function truncateHeadTailUtf16(text: string, maxChars: number): HeadTailT
 }
 
 export function compressToolResult(
-  toolName: string,
+  _toolName: string,
   output: string,
   options: CompressOptions = {},
 ): CompressionReport {
@@ -177,13 +175,7 @@ export function compressToolResult(
     }
   }
 
-  switch (toolName) {
-    case 'read_file':
-    case 'read_file_range':
-      return headTailCompress(output, options, 'span_fold')
-    default:
-      return headTailCompress(output, options, 'line_prune')
-  }
+  return headTailCompress(output, options)
 }
 
 function resolveCharBudget(textLength: number, options: CompressOptions): number {
@@ -197,7 +189,6 @@ function resolveCharBudget(textLength: number, options: CompressOptions): number
 function headTailCompress(
   text: string,
   options: CompressOptions,
-  method: 'line_prune' | 'span_fold',
 ): CompressionReport {
   const budget = resolveCharBudget(text.length, options)
   const truncated = truncateHeadTailUtf16(text, budget)
@@ -210,7 +201,7 @@ function headTailCompress(
       method: 'skipped',
     }
   }
-  return buildReport(text, truncated.text, method)
+  return buildReport(text, truncated.text, 'head_tail')
 }
 
 function buildReport(

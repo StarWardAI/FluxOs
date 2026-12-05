@@ -20,7 +20,7 @@ describe('tokenCompressor (50/50 Head+Tail UTF-16 truncation)', () => {
       ...Array.from({ length: 30 }, (_, i) => `tail line ${i}`),
     ].join('\n')
     const r = compressToolResult('read_file', body, { maxChars: 1200 })
-    expect(r.method).toBe('span_fold')
+    expect(r.method).toBe('head_tail')
     expect(r.compressed.length).toBeLessThanOrEqual(1200)
     expect(r.compressed).toContain('header line 0')
     expect(r.compressed).toContain('header line 10')
@@ -31,7 +31,7 @@ describe('tokenCompressor (50/50 Head+Tail UTF-16 truncation)', () => {
   it('truncates oversized search_content output via clean 50/50 head+tail without regex re-parsing', () => {
     const hits = Array.from({ length: 60 }, (_, i) => `src/foo/bar${i % 5}.ts:${10 + i}: match content ${i}`).join('\n')
     const res = compressToolResult('search_content', hits, { maxChars: 1000 })
-    expect(res.method).toBe('line_prune')
+    expect(res.method).toBe('head_tail')
     expect(res.compressed.length).toBeLessThanOrEqual(1000)
     expect(res.compressed).toContain('src/foo/bar0.ts:10: match content 0')
     expect(res.compressed).toContain('src/foo/bar4.ts:69: match content 59')
@@ -55,7 +55,7 @@ describe('tokenCompressor (50/50 Head+Tail UTF-16 truncation)', () => {
     ]
     const fullLog = lines.join('\n')
     const r = compressToolResult('run_command', fullLog, { maxChars: 2400 })
-    expect(r.method).toBe('line_prune')
+    expect(r.method).toBe('head_tail')
     expect(r.compressed.length).toBeLessThanOrEqual(2400)
     expect(r.compressed).toContain('============================= test session starts ==============================')
     expect(r.compressed).toContain('E       AssertionError: assert 42 == 0')

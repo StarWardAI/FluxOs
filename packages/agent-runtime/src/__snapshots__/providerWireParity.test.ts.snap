@@ -677,9 +677,6 @@ exports[`provider wire parity frozen before adapter extraction > openai_chat / o
       "model": "gpt-6.2-astra",
       "parallel_tool_calls": true,
       "prompt_cache_key": "tf:gpt-6.2-astra:7c3b7h:1loyg2v",
-      "prompt_cache_options": {
-        "ttl": "30m",
-      },
       "reasoning_effort": "high",
       "stream": true,
       "stream_options": {
@@ -1047,9 +1044,6 @@ exports[`provider wire parity frozen before adapter extraction > openai_response
       "model": "gpt-6.2-astra",
       "parallel_tool_calls": true,
       "prompt_cache_key": "tf:gpt-6.2-astra:7c3b7h:18rhv9z",
-      "prompt_cache_options": {
-        "ttl": "30m",
-      },
       "reasoning": {
         "effort": "high",
         "summary": "detailed",
@@ -1235,9 +1229,6 @@ exports[`provider wire parity frozen before adapter extraction > openai_response
       "model": "gpt-6.2-astra",
       "parallel_tool_calls": false,
       "prompt_cache_key": "tf:gpt-6.2-astra:7c3b7h:1ea9y9u",
-      "prompt_cache_options": {
-        "ttl": "30m",
-      },
       "reasoning": {
         "effort": "high",
         "summary": "detailed",

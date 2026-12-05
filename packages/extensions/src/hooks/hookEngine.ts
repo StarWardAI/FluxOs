@@ -51,7 +51,6 @@ import {
   type HttpHookTransportFn,
 } from './httpHookTransport'
 
-export * from './fluxScriptHookRunner'
 export * from './hookOutputSpiller'
 export * from './httpHookTransport'
 export * from './hookMatcher'

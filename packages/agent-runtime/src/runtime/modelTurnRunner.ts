@@ -374,7 +374,15 @@ export class ModelTurnRunner {
       const subagentsText = this.host.getAgentDefinitions()
         .map(agent => `${agent.id}: ${agent.description}`)
         .join('\n')
+      const sessionAnchorDate = (() => {
+        const d = new Date(session.createdAt || Date.now())
+        const yyyy = d.getFullYear()
+        const mm = String(d.getMonth() + 1).padStart(2, '0')
+        const dd = String(d.getDate()).padStart(2, '0')
+        return `${yyyy}-${mm}-${dd}`
+      })()
       const workspaceEnvParts = [
+        `date: ${sessionAnchorDate}`,
         `workspace: ${wsPath || '(none)'}`,
         `shell: ${shellId}`,
         subagentsText ? `available_subagents:\n${subagentsText}` : '',
@@ -447,23 +455,14 @@ export class ModelTurnRunner {
       this.lastWorldStateWorkflow = currentWorkflowContext
     }
 
-    const sessionAnchorDate = (() => {
-      const d = new Date(session.createdAt || Date.now())
-      const yyyy = d.getFullYear()
-      const mm = String(d.getMonth() + 1).padStart(2, '0')
-      const dd = String(d.getDate()).padStart(2, '0')
-      return `${yyyy}-${mm}-${dd}`
-    })()
-    const systemPrompt = buildSystemPrompt(config.mode, {
-      workspacePath: config.workspacePath,
-      workspaceName: config.workspaceName,
+    // WorldStateDeltaTracker owns dynamic session state (mode, workspace, shell,
+    // date, available_skills) via append-only <system-reminder> user turns so the
+    // system prompt stays 100% static and KV-cache-invariant across the session.
+    const systemPrompt = buildSystemPrompt(undefined, {
       systemPromptOverride: config.systemPromptOverride,
       profileSystemPrompt: config.profileSystemPrompt,
-      enabledSkills: config.enabledSkills,
       provider: activeConfig.provider,
       modelId: activeConfig.defaultModel,
-      shell: config.shell,
-      sessionDate: sessionAnchorDate,
     })
 
     const startTime = Date.now()

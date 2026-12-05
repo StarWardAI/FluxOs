@@ -48,16 +48,6 @@ describe('model-visible result continuation', () => {
     expect(handler).toHaveBeenCalledTimes(1)
   })
 
-  it('does not retain computer evidence in the generic output reader', async () => {
-    const h = harness(); const client = new McpClient()
-    client.registerLocalServer({ name: 'computer', tools: [{ name: 'observe', description: 'Computer fixture', inputSchema: { type: 'object' } }], handler: async () => 'private evidence'.repeat(5000) })
-    h.engine.setMcpClient(client)
-    const result = await h.call('computer__observe', {})
-    expect(result.isError).toBe(false)
-    expect(result.outputSource).toBeUndefined()
-    expect(result.output).toContain('Computer evidence is ephemeral')
-  })
-
   it('does not turn a current source into another session or tool execution', async () => {
     const h = harness(); const other = harness(); const handler = vi.fn(async () => 'large output'.repeat(10000)); const client = new McpClient()
     client.registerLocalServer({ name: 'fixture', tools: [{ name: 'read', description: 'Read fixture', inputSchema: { type: 'object' } }], handler })

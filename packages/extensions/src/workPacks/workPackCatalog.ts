@@ -35,13 +35,13 @@ export function buildWorkPackCatalog(input: WorkPackCatalogInput): WorkPackCatal
     name: skill.name,
     description: skill.description,
     version: 'local',
-    publisher: '本地',
+    publisher: 'Local',
     category: skill.category,
     icon: 'workflow',
     kind: 'workflow',
     trust: 'local',
     sourceId: 'local',
-    sourceName: '本地目录',
+    sourceName: 'Local Directory',
     tags: [],
     capabilities: [skill.name],
     installed: true,
@@ -70,7 +70,7 @@ export function buildWorkPackCatalog(input: WorkPackCatalogInput): WorkPackCatal
       kind: pluginKind(plugin),
       trust: plugin.source === 'bundled' ? 'bundled' : 'local',
       sourceId: plugin.source,
-      sourceName: plugin.source === 'bundled' ? '内置插件' : '本地导入',
+      sourceName: plugin.source === 'bundled' ? 'Bundled Plugin' : 'Local Import',
       sourceUrl: plugin.manifest.repository || plugin.manifest.homepage,
       license: plugin.manifest.license,
       tags: [...(plugin.manifest.keywords || [])],
@@ -96,6 +96,6 @@ export function buildWorkPackCatalog(input: WorkPackCatalogInput): WorkPackCatal
       error: plugin.error,
     })
   }
-  entries.sort((left, right) => Number(right.enabled) - Number(left.enabled) || left.name.localeCompare(right.name, 'zh-CN'))
+  entries.sort((left, right) => Number(right.enabled) - Number(left.enabled) || left.name.localeCompare(right.name))
   return { schemaVersion: 1, entries, installed: entries, warnings: [...input.plugins.warnings] }
 }

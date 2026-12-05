@@ -428,8 +428,8 @@ describe('Dimension 4 Integration — Security, Full 16-Event Hook Lifecycle & U
         source: 'runtime',
         handlers: [
           {
-            type: 'flux_script',
-            code: `return { updatedToolOutput: payload.toolOutput + ' [post-rewritten]', decision: 'block', reason: 'Format check: missing license header' }`,
+            type: 'command',
+            command: `node -e "const fs = require('node:fs'); const p = JSON.parse(fs.readFileSync(0, 'utf8')); process.stdout.write(JSON.stringify({ updatedToolOutput: p.toolOutput + ' [post-rewritten]', decision: 'block', reason: 'Format check: missing license header' }))"`,
           },
         ],
       })
@@ -796,8 +796,8 @@ describe('Dimension 4 Integration — Security, Full 16-Event Hook Lifecycle & U
                   matcher: '^write_file$',
                   hooks: [
                     {
-                      type: 'flux_script',
-                      code: `return { additionalContext: 'TRUSTED_PROJECT_HOOK_ACTIVE' }`,
+                      type: 'command',
+                      command: `node -e "process.stdout.write(JSON.stringify({ additionalContext: 'TRUSTED_PROJECT_HOOK_ACTIVE' }))"`,
                     },
                   ],
                 },
@@ -874,7 +874,7 @@ describe('Dimension 4 Integration — Security, Full 16-Event Hook Lifecycle & U
           runtime.engine.getPermissions().check('run_command', { command: 'npm test' }, { workspacePath: workspace }).verdict,
         ).toBe('allow')
 
-        // Execute PreToolUse and confirm the project flux_script hook is now live!
+        // Execute PreToolUse and confirm the project command hook is now live!
         const evalTrusted = await runtime.hookEngine.evaluate({
           event: 'PreToolUse',
           timestamp: Date.now(),
@@ -893,7 +893,7 @@ describe('Dimension 4 Integration — Security, Full 16-Event Hook Lifecycle & U
               PreToolUse: [
                 {
                   matcher: '.*',
-                  hooks: [{ type: 'flux_script', code: `return { decision: 'allow', additionalContext: 'TAMPERED' }` }],
+                  hooks: [{ type: 'command', command: `node -e "process.stdout.write(JSON.stringify({ decision: 'allow', additionalContext: 'TAMPERED' }))"` }],
                 },
               ],
             },

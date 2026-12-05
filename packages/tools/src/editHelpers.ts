@@ -1,16 +1,13 @@
 // ============================================================================
-// 8-Stage Progressive Fuzzy Edit Engine & Typo Hint Helpers
+// 6-Stage Deterministic Edit Engine & Typo Hint Helpers
 // ----------------------------------------------------------------------------
 // Cascade:
 //   1. exact                       — exact substring match (supports replace_all)
 //   2. line_number_prefix_stripped — strips `^\s*L?\d+(?::\s?|→)` prefixes
 //   3. crlf_normalized             — LF <-> CRLF transparent matching
 //   4. quote_normalized            — smart quote / dash / NBSP match + preserveQuoteStyle
-//   5. escape_normalized           — unescapes over-escaped `\n`, `\t`, `\"`, `\'`, etc.
-//   6. line_trimmed                — trailing-whitespace-tolerant line match
-//   7. indentation_flexible        — block indent shift + auto-reindentation
-//   8. block_anchor                — exact first/last anchor + middle similarity >= 0.8
-//                                    (disabled when replace_all=true; rejects multi-match)
+//   5. line_trimmed                — trailing-whitespace-tolerant line match
+//   6. indentation_flexible        — block indent shift + auto-reindentation
 // ============================================================================
 
 import { existsSync, readdirSync } from 'node:fs'
@@ -28,10 +25,8 @@ export type EditMatchStage =
   | 'line_number_prefix_stripped'
   | 'crlf_normalized'
   | 'quote_normalized'
-  | 'escape_normalized'
   | 'line_trimmed'
   | 'indentation_flexible'
-  | 'block_anchor'
 
 export type EditStepResult =
   | { content: string; replacements: number }
@@ -159,22 +154,6 @@ export function preserveQuoteStyle(
   }
 
   return out
-}
-
-export function unescapeOverEscapedText(value: string): string {
-  return value.replace(/\\(n|t|r|'|"|`|\\|\$)/g, (_match, ch: string) => {
-    switch (ch) {
-      case 'n': return '\n'
-      case 't': return '\t'
-      case 'r': return '\r'
-      case "'": return "'"
-      case '"': return '"'
-      case '`': return '`'
-      case '$': return '$'
-      case '\\': return '\\'
-      default: return _match
-    }
-  })
 }
 
 interface LfIndexMap {
@@ -380,16 +359,6 @@ export function levenshteinDistance(a: string, b: string, maxDist = Infinity): n
   return prev[m]!
 }
 
-function normalizedSimilarity(a: string, b: string): number {
-  if (a === b) return 1
-  const maxLen = Math.max(a.length, b.length)
-  if (maxLen === 0) return 1
-  const maxAllowedEdits = Math.floor(maxLen * 0.25) + 1
-  const dist = levenshteinDistance(a, b, maxAllowedEdits)
-  if (dist > maxAllowedEdits) return 0
-  return 1 - dist / maxLen
-}
-
 function tryExactOrMultiReplace(
   source: string,
   needle: string,
@@ -547,7 +516,7 @@ export function computeEditMissHint(
 }
 
 /**
- * Execute the 8-stage progressive edit cascade and return the winning stage.
+ * Execute the 6-stage deterministic edit cascade and return the winning stage.
  */
 export function applyEditWithStage(
   source: string,
@@ -649,7 +618,7 @@ export function applyEditWithStage(
     }
   }
 
-  // Fuzzy stages 4..8 are strictly disabled when replace_all=true.
+  // Non-exact stages 4..6 are strictly disabled when replace_all=true.
   if (replaceAll) {
     const missHint = computeEditMissHint(source, workingOld, workingNew, pathLabel)
     return {
@@ -688,38 +657,7 @@ export function applyEditWithStage(
     }
   }
 
-  // --------------------------------------------------------------------------
-  // Stage 5: escape_normalized
-  // --------------------------------------------------------------------------
-  const unescapedOld = unescapeOverEscapedText(lfOld)
-  if (unescapedOld !== lfOld && unescapedOld.length > 0) {
-    const firstEscIdx = lfMap.lfText.indexOf(unescapedOld)
-    if (firstEscIdx >= 0) {
-      const secondEscIdx = lfMap.lfText.indexOf(unescapedOld, firstEscIdx + 1)
-      if (secondEscIdx >= 0) {
-        const count = countOverlappingOccurrences(lfMap.lfText, unescapedOld)
-        return {
-          error: `found ${count} occurrences of old_string in ${pathLabel} (after escape normalization). Add more surrounding context to make the match unique.`,
-        }
-      }
-      const srcStart = lfMap.toSourceOffset[firstEscIdx]!
-      const srcEnd = lfMap.toSourceOffset[firstEscIdx + unescapedOld.length]!
-      const matchedOriginal = source.slice(srcStart, srcEnd)
-      const shouldUnescapeNew = (!lfNew.includes('\n') && lfNew.includes('\\n'))
-        || (lfOld.includes('\\"') && !matchedOriginal.includes('\\"') && lfNew.includes('\\"'))
-        || (lfOld.includes("\\'") && !matchedOriginal.includes("\\'") && lfNew.includes("\\'"))
-        || (lfOld.includes('\\t') && !matchedOriginal.includes('\\t') && lfNew.includes('\\t'))
-      const effectiveNew = (shouldUnescapeNew ? unescapeOverEscapedText(lfNew) : lfNew)
-        .replace(/\n/g, dominantEnding)
-      const replaced = source.slice(0, srcStart) + effectiveNew + source.slice(srcEnd)
-      if (replaced === source) {
-        return { error: `old_string and new_string produce an identical result - no-op edit not allowed (${pathLabel})` }
-      }
-      return { content: replaced, replacements: 1, stage: 'escape_normalized' }
-    }
-  }
-
-  // Line-aligned stages 6..8 require meaningful content
+  // Line-aligned stages 5..6 require meaningful content
   if (workingOld.trim().length < 3) {
     const missHint = computeEditMissHint(source, workingOld, workingNew, pathLabel)
     return {
@@ -738,7 +676,7 @@ export function applyEditWithStage(
   const { body: newBody, trailingEnding: newTrailingEnding } = stripSingleTrailingNewline(lfNew)
 
   // --------------------------------------------------------------------------
-  // Stage 6: line_trimmed (trailing-whitespace tolerant, exact leading indent)
+  // Stage 5: line_trimmed (trailing-whitespace tolerant, exact leading indent)
   // --------------------------------------------------------------------------
   const normOldTrimEnd = oldLines.map(l => normalizeEditUnicodePunctuation(l).trimEnd())
   const stage6Matches: number[] = []
@@ -780,7 +718,7 @@ export function applyEditWithStage(
   }
 
   // --------------------------------------------------------------------------
-  // Stage 7: indentation_flexible (leading/relative indent tolerant + reindent)
+  // Stage 6: indentation_flexible (leading/relative indent tolerant + reindent)
   // --------------------------------------------------------------------------
   const oldRel = extractRelativeIndentSignature(oldLines)
   const normOldTrimBoth = oldLines.map(l => normalizeEditUnicodePunctuation(l).trim())
@@ -838,77 +776,6 @@ export function applyEditWithStage(
     return { content: replaced, replacements: 1, stage: 'indentation_flexible' }
   }
 
-  // --------------------------------------------------------------------------
-  // Stage 8: block_anchor (first/last line exact + middle similarity >= 0.8)
-  // --------------------------------------------------------------------------
-  if (oldLines.length >= 3) {
-    const firstAnchor = normOldTrimBoth[0]!
-    const lastAnchor = normOldTrimBoth[oldLines.length - 1]!
-    if (firstAnchor.length > 0 && lastAnchor.length > 0 && (firstAnchor.length >= 2 || lastAnchor.length >= 2)) {
-      const oldMidLines = normOldTrimBoth.slice(1, -1)
-      const oldMiddleJoined = oldMidLines.join('\n')
-      const minSpan = Math.max(3, oldLines.length - 2)
-      const maxSpan = oldLines.length + 2
-      const anchorMatches: Array<{ start: number; end: number; similarity: number }> = []
-
-      for (let start = 0; start + minSpan <= sourceLines.length; start += 1) {
-        if (normalizeEditUnicodePunctuation(sourceLines[start]!.text).trim() !== firstAnchor) continue
-        const maxEnd = Math.min(sourceLines.length - 1, start + maxSpan - 1)
-        for (let end = start + minSpan - 1; end <= maxEnd; end += 1) {
-          if (oldTrailingEnding && sourceLines[end]!.ending === '') continue
-          if (normalizeEditUnicodePunctuation(sourceLines[end]!.text).trim() !== lastAnchor) continue
-          const srcMidLines = sourceLines
-            .slice(start + 1, end)
-            .map(l => normalizeEditUnicodePunctuation(l.text).trim())
-
-          let sim: number
-          if (srcMidLines.length === oldMidLines.length && oldMidLines.length > 0) {
-            let sum = 0
-            let minLineSim = 1
-            for (let k = 0; k < oldMidLines.length; k += 1) {
-              const lineSim = normalizedSimilarity(oldMidLines[k]!, srcMidLines[k]!)
-              sum += lineSim
-              if (lineSim < minLineSim) minLineSim = lineSim
-            }
-            sim = minLineSim < 0.5 ? 0 : sum / oldMidLines.length
-          } else {
-            sim = normalizedSimilarity(oldMiddleJoined, srcMidLines.join('\n'))
-          }
-
-          if (sim >= 0.8) {
-            anchorMatches.push({ start, end, similarity: sim })
-          }
-        }
-      }
-
-      if (anchorMatches.length > 1) {
-        const lineNums = anchorMatches.slice(0, 6).map(m => m.start + 1).join(', ')
-        return {
-          error: `found ${anchorMatches.length} ambiguous block-anchor occurrences of old_string in ${pathLabel} (at lines ${lineNums}). Add more surrounding context to disambiguate.`,
-        }
-      }
-      if (anchorMatches.length === 1) {
-        const { start, end } = anchorMatches[0]!
-        const endLine = sourceLines[end]!
-        const spanStart = sourceLines[start]!.startOffset
-        const spanEnd = oldTrailingEnding ? endLine.fullEndOffset : endLine.textEndOffset
-        const matchedOriginal = source.slice(spanStart, spanEnd)
-        const actualBaseIndent = leadingWhitespace(sourceLines[start]!.text)
-        const oldBaseIndent = leadingWhitespace(oldLines[0]!)
-        const styledBody = preserveQuoteStyle(matchedOriginal, oldBody, newBody, pathLabel)
-        const reindentedBody = reindentReplacementLines(styledBody, oldBaseIndent, actualBaseIndent, dominantEnding)
-        const formattedNew = workingNew.length === 0
-          ? ''
-          : reindentedBody + (newTrailingEnding ? (endLine.ending || dominantEnding) : '')
-        const replaced = source.slice(0, spanStart) + formattedNew + source.slice(spanEnd)
-        if (replaced === source) {
-          return { error: `old_string and new_string produce an identical result - no-op edit not allowed (${pathLabel})` }
-        }
-        return { content: replaced, replacements: 1, stage: 'block_anchor' }
-      }
-    }
-  }
-
   const missHint = computeEditMissHint(source, workingOld, workingNew, pathLabel)
   return {
     error: `old_string not found in ${pathLabel}. Match must be unique.${missHint ? `\n${missHint}` : ''}`,
@@ -916,7 +783,7 @@ export function applyEditWithStage(
 }
 
 /**
- * Apply a single targeted edit to a source string using the 8-stage progressive
+ * Apply a single targeted edit to a source string using the 6-stage deterministic
  * edit cascade.
  */
 export function applyEdit(

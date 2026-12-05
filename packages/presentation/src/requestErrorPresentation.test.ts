@@ -35,7 +35,7 @@ describe('request error presentation', () => {
 
   it('turns a text-only image rejection into a useful model capability action', () => {
     expect(presentRequestError('Failed to deserialize the JSON body into the target type: messages[16]: unknown variant `image_url`, expected `text`'))
-      .toBe('当前模型不支持图像输入。截图已保留在对话中，请切换支持视觉的模型后重试，或让智能代理继续使用页面文字信息。\n上游返回：Failed to deserialize the JSON body into the target type: messages[16]: unknown variant `image_url`, expected `text`')
+      .toBe('The active model does not support image input. Switch to a vision-capable model or continue with text-only context.\n上游返回：Failed to deserialize the JSON body into the target type: messages[16]: unknown variant `image_url`, expected `text`')
   })
 
   it('extracts one real upstream reason from protocol fallbacks', () => {

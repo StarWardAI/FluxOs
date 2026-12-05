@@ -147,4 +147,17 @@ describe('buildSystemPrompt', () => {
     expect(pinnedDynamic).toContain('<date>2026-12-31</date>')
     expect(pinnedStatic).toBe(dayOneStatic)
   })
+
+  it('omits dynamic collaboration_mode, environment, and available_skills when mode and environment fields are omitted for KV-cache-invariant callers', () => {
+    const prompt = buildSystemPrompt(undefined, {
+      provider: 'openai',
+      modelId: 'gpt-4o',
+    })
+    expect(prompt).toContain('<identity>')
+    expect(prompt).toContain('<contracts>')
+    expect(prompt).not.toContain(SYSTEM_STATIC_BOUNDARY)
+    expect(prompt).not.toContain('<collaboration_mode')
+    expect(prompt).not.toContain('<environment>')
+    expect(prompt).not.toContain('<available_skills>')
+  })
 })

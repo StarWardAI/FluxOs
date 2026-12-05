@@ -139,22 +139,6 @@ export interface HttpHookHandlerConfig {
   timeoutMs?: number
 }
 
-export interface FluxScriptHookHandlerConfig {
-  type: 'flux_script'
-  /** Inline JS code evaluated inside a locked-down node:vm context. */
-  code?: string
-  /** Script file path resolved relative to plugin root or workspace root. */
-  scriptPath?: string
-  /** Fast pre-evaluation permission-rule filter. */
-  if?: string
-  /** Fire at most once per HookEngine session and self-retire. */
-  once?: boolean
-  /** Timeout in milliseconds (default: 500ms, max: 5,000ms). */
-  timeoutMs?: number
-  /** Behavior when script throws or times out (default: 'continue'). */
-  onFailure?: HookFailurePolicy
-}
-
 export interface CallbackHookHandlerConfig {
   type: 'callback'
   id?: string
@@ -168,13 +152,11 @@ export interface CallbackHookHandlerConfig {
 export type HookHandlerConfig =
   | CommandHookHandlerConfig
   | HttpHookHandlerConfig
-  | FluxScriptHookHandlerConfig
   | CallbackHookHandlerConfig
 
 export type SerializableHookHandlerConfig =
   | CommandHookHandlerConfig
   | HttpHookHandlerConfig
-  | FluxScriptHookHandlerConfig
 
 export interface HookMatcherRule {
   id?: string

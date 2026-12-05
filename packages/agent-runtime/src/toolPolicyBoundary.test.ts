@@ -33,17 +33,17 @@ describe('tool authorization boundary', () => {
     })
     const result = await h.internal.executeSingleTool({ id: 'spoof', name: `${server}__observe`, arguments: {} })
     expect(result).toMatchObject({ isError: true, errorKind: 'permission' })
-    expect(requests).toEqual([`允许执行 ${server}__observe 吗？`])
+    expect(requests).toEqual([`Allow running ${server}__observe?`])
     expect(h.handler).not.toHaveBeenCalled()
   })
 
   it('keeps native grants separate from external tools with the same name', () => {
     const permissions = new PermissionPipeline('ask')
-    permissions.grantRun('browser__click', {}, { trustedHostTool: true })
-    expect(permissions.check('browser__click', {}, { trustedHostTool: true }).verdict).toBe('allow')
-    expect(permissions.check('browser__click', {}).verdict).toBe('ask')
-    expect(permissions.check('computer__observe', {}).verdict).toBe('ask')
-    expect(permissions.check('computer__observe', {}, { trustedHostTool: true }).verdict).toBe('allow')
+    permissions.grantRun('host__action', {}, { trustedHostTool: true })
+    expect(permissions.check('host__action', {}, { trustedHostTool: true }).verdict).toBe('allow')
+    expect(permissions.check('host__action', {}).verdict).toBe('ask')
+    expect(permissions.check('host__inspect', {}).verdict).toBe('ask')
+    expect(permissions.check('host__inspect', {}, { trustedHostTool: true, isReadOnly: true }).verdict).toBe('allow')
   })
 
   it('matches policy globs without treating literal server-name dots as regex', () => {
@@ -79,7 +79,7 @@ describe('tool authorization boundary', () => {
     permissions.grantSession('files__read', {})
     permissions.grantRun('write_file', { path: 'a', content: 'a' })
     permissions.loadRules([{ toolPattern: '*', verdict: 'deny', source: 'user', reason: 'revoked' }])
-    for (const name of ['files__read', 'write_file', 'computer__observe', 'browser__observe']) {
+    for (const name of ['files__read', 'write_file', 'host__inspect']) {
       expect(permissions.check(name, { path: 'a', content: 'a' }).verdict).toBe('deny')
     }
   })

@@ -4,7 +4,6 @@ import { existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { isAbsolute, join, relative, sep } from 'node:path'
 import { cleanupOrPreserveWorktree, writeFileAtomicSync } from '@fluxos/platform'
-import { redactComputerTurns, redactComputerContextSegments, redactComputerReservoir } from '@fluxos/contracts/computerPrivacy'
 import { AGENT_COLORS, normalizeChildName, type ChildAgentSnapshot, type ChildAgentDetail, type ChildTranscriptItem, type ChildCapabilityMode, type ChildWorkspaceIsolation } from '@fluxos/contracts/childAgentTypes'
 import type { AgentTurn, AgentConfig, CapabilityProfile, NativeReasoningConfig } from '@fluxos/contracts/agentTypes'
 import type { HookEventName } from '@fluxos/contracts/hookTypes'
@@ -213,7 +212,7 @@ export class ChildAgentController {
       }
     } else {
       this.assertNameAvailable(launch.name, launch.ownerSessionId)
-      const seededTurns = launch.forkedTurns?.length ? redactComputerTurns(structuredClone(launch.forkedTurns)) : []
+      const seededTurns = launch.forkedTurns?.length ? structuredClone(launch.forkedTurns) : []
       record = { schemaVersion: 2, snapshot: {
         agentId: launch.agentId, ownerSessionId: launch.ownerSessionId, name: normalizeChildName(launch.name),
         roleId: launch.roleId, roleLabel: launch.roleLabel,
@@ -340,15 +339,12 @@ export class ChildAgentController {
       }
       if (event.type === 'turn:complete') record!.snapshot.streamingText = undefined
       if (event.type === 'turn:start' || event.type === 'turn:complete') {
-        if (!event.turn.metadata?.internal) this.item(record!, launch.executionId, { kind: 'message', turn: redactComputerTurns([event.turn])[0]! })
+        if (!event.turn.metadata?.internal) this.item(record!, launch.executionId, { kind: 'message', turn: structuredClone(event.turn) })
         if (event.type === 'turn:complete' && event.turn.role === 'assistant') modelTurns++
       } else if (event.type === 'tool:call') {
-        // Computer payloads are redacted by the same contract used by root history.
-        const safe = redactComputerTurns([{ id: event.toolCall.id, role: 'assistant', content: '', timestamp: Date.now(), toolCalls: [event.toolCall] }])[0]!
-        this.item(record!, launch.executionId, { kind: 'tool_call', toolCall: safe.toolCalls![0]! })
+        this.item(record!, launch.executionId, { kind: 'tool_call', toolCall: structuredClone(event.toolCall) })
       } else if (event.type === 'tool:result') {
-        const safe = redactComputerTurns([{ id: event.toolResult.toolCallId, role: 'tool_result', content: '', timestamp: Date.now(), toolResults: [event.toolResult] }])[0]!
-        this.item(record!, launch.executionId, { kind: 'tool_result', toolResult: safe.toolResults![0]! })
+        this.item(record!, launch.executionId, { kind: 'tool_result', toolResult: structuredClone(event.toolResult) })
       } else if (event.type === 'run:state') {
         record!.snapshot.lastActivity = event.state.detail || event.state.phase
         this.item(record!, launch.executionId, { kind: 'status', phase: event.state.phase, detail: event.state.detail })
@@ -360,10 +356,10 @@ export class ChildAgentController {
       if (['turn:start', 'turn:complete', 'tool:call', 'tool:result', 'ask:user', 'approval:state', 'input:state', 'context:compaction_completed'].includes(event.type)) {
         const previousTurns = record!.turns
         const previousMessages = record!.messages
-        record!.turns = redactComputerTurns(child.getSession().turns)
+        record!.turns = structuredClone(child.getSession().turns)
         record!.messages = reconcileChildMessages(record!.messages, record!.turns)
-        record!.segments = redactComputerContextSegments(child.getContextSegments(), child.getFullConversationTurns())
-        record!.reservoir = redactComputerReservoir(child.getContextReservoir())
+        record!.segments = structuredClone(child.getContextSegments())
+        record!.reservoir = structuredClone(child.getContextReservoir())
         try { this.save(record!) }
         catch (error) { record!.turns = previousTurns; record!.messages = previousMessages; throw error }
       }
@@ -552,10 +548,10 @@ export class ChildAgentController {
       for (const timer of requestTimers.values()) clearTimeout(timer)
       signal.removeEventListener('abort', abort)
       handle.unsubscribe()
-      record.turns = redactComputerTurns(child.getSession().turns)
+      record.turns = structuredClone(child.getSession().turns)
       record.messages = reconcileChildMessages(record.messages, record.turns)
-      record.segments = redactComputerContextSegments(child.getContextSegments(), child.getFullConversationTurns())
-      record.reservoir = redactComputerReservoir(child.getContextReservoir())
+      record.segments = structuredClone(child.getContextSegments())
+      record.reservoir = structuredClone(child.getContextReservoir())
       record.snapshot.streamingText = undefined
       if (!this.closing.has(launch.agentId)) record.snapshot.state = 'idle'
       record.snapshot.pendingRequests = []

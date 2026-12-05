@@ -24,9 +24,129 @@ import {
 import { normalizeHeadBinary, unwrapTokensAggressive } from './shellSecurity/commandUnwrapper'
 import {
   detectParserDifferentialIssues,
+  parseGitCliInvocation,
   shellDialectForInterpreter,
   stripSafeSingleQuotedHeredocs,
 } from './shellSecurity/gitAndSegments'
+
+const DROP_SQL_RE = /\bDROP\s+(?:TABLE|DATABASE)\b/i
+const TRUNCATE_SQL_RE = /\bTRUNCATE\s+TABLE\b/i
+const TILDE_PATH_TOKEN_RE = /^~(?:[\\/]|$)/
+
+const INERT_TEXT_PRINT_COMMANDS = new Set([
+  'echo',
+  'printf',
+  'write-output',
+])
+
+const INERT_TEXT_SEARCH_COMMANDS = new Set([
+  'rg',
+  'grep',
+  'egrep',
+  'fgrep',
+  'ag',
+  'ack',
+  'select-string',
+  'sls',
+])
+
+const INERT_GIT_TEXT_SUBCOMMANDS = new Set([
+  'commit',
+  'log',
+  'grep',
+  'show',
+  'diff',
+  'tag',
+  'status',
+  'branch',
+])
+
+function isInertTextArgCommand(argv: readonly string[]): boolean {
+  if (argv.length === 0) return false
+  const cmd = normalizeHeadBinary(argv[0]!)
+  if (INERT_TEXT_PRINT_COMMANDS.has(cmd) || INERT_TEXT_SEARCH_COMMANDS.has(cmd)) return true
+  if (cmd === 'git') {
+    const gitParsed = parseGitCliInvocation(argv.slice(1))
+    return INERT_GIT_TEXT_SUBCOMMANDS.has(gitParsed.subcommand)
+  }
+  return false
+}
+
+function detectSqlMutationFromAst(
+  extractedCommands: readonly (readonly string[])[],
+  astCommands: readonly ExtractedShellCommand[],
+  effectiveRawText: string,
+  astParsedCleanly: boolean,
+): 'drop' | 'truncate' | null {
+  if (!astParsedCleanly) {
+    if (DROP_SQL_RE.test(effectiveRawText)) return 'drop'
+    if (TRUNCATE_SQL_RE.test(effectiveRawText)) return 'truncate'
+    return null
+  }
+
+  for (const argv of extractedCommands) {
+    if (argv.length <= 1 || isInertTextArgCommand(argv)) continue
+    const argText = argv.slice(1).join(' ')
+    if (DROP_SQL_RE.test(argText)) return 'drop'
+    if (TRUNCATE_SQL_RE.test(argText)) return 'truncate'
+  }
+
+  for (const cmdObj of astCommands) {
+    if (!cmdObj.upstreamPipeLiteral || cmdObj.argv.length === 0) continue
+    const unwrapped = unwrapTokensAggressive(cmdObj.argv, 0, cmdObj.upstreamPipeLiteral).argv
+    if (unwrapped.length === 0 || isInertTextArgCommand(unwrapped)) continue
+    if (DROP_SQL_RE.test(cmdObj.upstreamPipeLiteral)) return 'drop'
+    if (TRUNCATE_SQL_RE.test(cmdObj.upstreamPipeLiteral)) return 'truncate'
+  }
+
+  return null
+}
+
+function hasDynamicOutsidePathFromAst(
+  extractedCommands: readonly (readonly string[])[],
+  astCommands: readonly ExtractedShellCommand[],
+  allRedirections: readonly ExtractedShellRedirection[],
+  effectiveRawText: string,
+  astParsedCleanly: boolean,
+): boolean {
+  if (!astParsedCleanly) {
+    return DYNAMIC_OUTSIDE_PATH_RE.test(effectiveRawText)
+  }
+
+  if (allRedirections.some(r => DYNAMIC_OUTSIDE_PATH_RE.test(r.target))) {
+    return true
+  }
+
+  for (const cmdObj of astCommands) {
+    const argv = unwrapTokensAggressive(cmdObj.argv, 0, cmdObj.upstreamPipeLiteral).argv
+    if (argv.length <= 1) continue
+    const cmd = normalizeHeadBinary(argv[0]!)
+    if (INERT_TEXT_PRINT_COMMANDS.has(cmd)) continue
+    if (cmd === 'git') {
+      const gitParsed = parseGitCliInvocation(argv.slice(1))
+      if (INERT_GIT_TEXT_SUBCOMMANDS.has(gitParsed.subcommand)) continue
+    }
+    if (INERT_TEXT_SEARCH_COMMANDS.has(cmd)) {
+      // Only flag search commands when an argument actually expands a home var or targets ~/...
+      const args = argv.slice(1)
+      if (args.some(arg => TILDE_PATH_TOKEN_RE.test(arg))) return true
+      if (cmdObj.hasAnyVarExpansion && args.some(arg => DYNAMIC_OUTSIDE_PATH_RE.test(arg))) return true
+      continue
+    }
+    if (argv.slice(1).some(arg => DYNAMIC_OUTSIDE_PATH_RE.test(arg))) {
+      return true
+    }
+  }
+
+  for (const argv of extractedCommands) {
+    if (argv.length <= 1 || isInertTextArgCommand(argv)) continue
+    if (argv.slice(1).some(arg => DYNAMIC_OUTSIDE_PATH_RE.test(arg))) {
+      return true
+    }
+  }
+
+  return false
+}
 
 export * from './shellAst'
 export * from './shellSecurity/catalogs'
@@ -139,25 +259,70 @@ function analyzeSingleShellCommandView(
     && hasDangerousExecEnvOverride(Object.fromEntries(c.envAssignments.map(a => [a.name, a.value]))),
   )
 
-  const rawDeny = checkDestructiveDenyTokens([], effectiveRawText)
-  if (rawDeny) {
-    return {
-      verdict: 'deny',
-      reason: rawDeny,
-      isReadOnly: false,
-      misparsingSuspected: false,
-      hasDangerousEnv,
-      extractedCommands,
+  const astParsedCleanly = rootAst.kind === 'ok'
+    && !nestedTooComplexReason
+    && extractedCommands.length > 0
+
+  const allInertTextCommands = extractedCommands.length > 0
+    && extractedCommands.every(argv => isInertTextArgCommand(argv))
+
+  if (!astParsedCleanly || astCommands.some(c => c.inFunctionDef) || !allInertTextCommands) {
+    if (!astParsedCleanly || astCommands.some(c => c.inFunctionDef)) {
+      const rawDeny = checkDestructiveDenyTokens([], effectiveRawText)
+      if (rawDeny) {
+        return {
+          verdict: 'deny',
+          reason: rawDeny,
+          isReadOnly: false,
+          misparsingSuspected: false,
+          hasDangerousEnv,
+          extractedCommands,
+        }
+      }
+    } else if (/:\(\)\s*\{.*:\|:.*&\s*\}\s*;?\s*:/.test(effectiveRawText)) {
+      return {
+        verdict: 'deny',
+        reason: 'Destructive: fork bomb',
+        isReadOnly: false,
+        misparsingSuspected: false,
+        hasDangerousEnv,
+        extractedCommands,
+      }
     }
   }
-  if (
+
+  // On POSIX hosts, Bash AST treats trailing backslash before space (e.g. `Remove-Item C:\ -Recurse`)
+  // as an escaped space rather than a Windows path separator. Re-check Windows deletion commands with
+  // the PowerShell AST so Windows-targeted destructive commands are denied consistently cross-platform.
+  if (platform !== 'win32' && extractedCommands.some(argv => {
+    const bin = argv[0] ? normalizeHeadBinary(argv[0]) : ''
+    return bin === 'remove-item' || bin === 'ri' || bin === 'del' || bin === 'erase' || bin === 'rmdir' || bin === 'rd'
+  })) {
+    const psAst = parsePowerShellAst(trimmed, options.astBudgets)
+    const psCommands = psAst.kind === 'ok' ? psAst.commands : psAst.partialCommands
+    for (const psCmd of psCommands) {
+      const denyReason = checkDestructiveDenyTokens(psCmd.argv, '')
+      if (denyReason) {
+        return {
+          verdict: 'deny',
+          reason: denyReason,
+          isReadOnly: false,
+          misparsingSuspected: false,
+          hasDangerousEnv,
+          extractedCommands,
+        }
+      }
+    }
+  }
+
+  if (!astParsedCleanly && (
     /\brm\s+(?:(?:--|--[a-z-]+|-[a-z]+)\s+)*(?:"\/"|'\/'|\/)(?:\*|(?=\s|$|[;&|]))/i.test(effectiveRawText)
     || /\b(?:del|erase|rmdir|rd)\s+(?:(?:\/[a-z]+|-[a-z]+)\s+)*(?:"[A-Z]:\\(?:\*)?"|'[A-Z]:\\(?:\*)?'|[A-Z]:\\(?:\*)?)(?:\s|$|[;&|])/i.test(effectiveRawText)
     || /\b(?:Remove-Item|ri)\b(?=[^\r\n;&|]*-(?:Recurse|r)\b)[^\r\n;&|]*(?:"[A-Z]:\\(?:\*)?"|'[A-Z]:\\(?:\*)?'|[A-Z]:\\(?:\*)?|"\/(?:\*)?"|'\/(?:\*)?'|\/(?:\*)?)(?:\s|$|[;&|])/i.test(effectiveRawText)
     || /\bformat\s+[A-Z]:/i.test(effectiveRawText)
     || /\bmkfs(?:\.[A-Za-z0-9_-]+)?\b/.test(effectiveRawText)
     || /\bdd\s+if=.*\s+of=\/dev\/(?:r?disk|[sh]d|nvme)/i.test(effectiveRawText)
-  ) {
+  )) {
     return {
       verdict: 'deny',
       reason: 'Destructive root or raw disk operation blocked by kernel safety policy',
@@ -182,7 +347,7 @@ function analyzeSingleShellCommandView(
   }
 
   for (const argv of extractedCommands) {
-    const denyReason = checkDestructiveDenyTokens(argv, effectiveRawText)
+    const denyReason = checkDestructiveDenyTokens(argv, astParsedCleanly ? '' : effectiveRawText)
     if (denyReason) {
       return {
         verdict: 'deny',
@@ -315,7 +480,8 @@ function analyzeSingleShellCommandView(
     }
   }
 
-  if (/\bDROP\s+(?:TABLE|DATABASE)\b/i.test(effectiveRawText)) {
+  const sqlMutation = detectSqlMutationFromAst(extractedCommands, astCommands, effectiveRawText, astParsedCleanly)
+  if (sqlMutation === 'drop') {
     return {
       verdict: 'ask',
       reason: 'High-risk: drops database objects',
@@ -327,7 +493,7 @@ function analyzeSingleShellCommandView(
       extractedCommands,
     }
   }
-  if (/\bTRUNCATE\s+TABLE\b/i.test(effectiveRawText)) {
+  if (sqlMutation === 'truncate') {
     return {
       verdict: 'ask',
       reason: 'High-risk: truncates table data',
@@ -437,7 +603,7 @@ function analyzeSingleShellCommandView(
     }
   }
 
-  if (DYNAMIC_OUTSIDE_PATH_RE.test(effectiveRawText)) {
+  if (hasDynamicOutsidePathFromAst(extractedCommands, astCommands, allRedirections, effectiveRawText, astParsedCleanly)) {
     return {
       verdict: 'ask',
       reason: 'Dynamic path: command may access files outside the active workspace',

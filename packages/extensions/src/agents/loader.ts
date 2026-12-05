@@ -335,8 +335,11 @@ function scanAgentsDirectory(
 }
 
 /**
- * 从全局 `~/.fluxagent/agents/` 与工作区 `.fluxagent/agents/` 目录加载自定义代理定义（工作区同名优先）。
- * 单个 `.md` 解析或配置校验失败只记录诊断并跳过，绝不抛出未捕获异常阻塞引擎启动。
+ * Loads custom agent definitions from trusted user-level (`~/.fluxagent/agents/`)
+ * and project-level (`.fluxagent/agents/`).
+ * Precedence: trusted user-level > project-level (a project agent never overwrites
+ * a user-level agent of the same ID).
+ * Individual `.md` parse or validation failures emit a diagnostic and are skipped.
  */
 export function loadAgentsFromDir(
   workspacePath: string,
@@ -369,14 +372,18 @@ export function loadAgentsFromDir(
   }
 
   const byId = new Map<string, LoadedAgent>()
-  if (userAgentsDir && !samePhysicalDir) {
+  if (userAgentsDir) {
     for (const userAgent of scanAgentsDirectory(userAgentsDir, userAgentsDir, 'user', emitDiagnostic)) {
-      byId.set(userAgent.id, userAgent)
+      if (!byId.has(userAgent.id)) {
+        byId.set(userAgent.id, userAgent)
+      }
     }
   }
-  if (workspacePath) {
+  if (workspacePath && !samePhysicalDir) {
     for (const projectAgent of scanAgentsDirectory(projectAgentsDir, workspacePath, 'project', emitDiagnostic)) {
-      byId.set(projectAgent.id, projectAgent)
+      if (!byId.has(projectAgent.id)) {
+        byId.set(projectAgent.id, projectAgent)
+      }
     }
   }
 
@@ -384,9 +391,16 @@ export function loadAgentsFromDir(
   return [...byId.values()]
 }
 
+const AGENT_SOURCE_PRIORITY: Record<LoadedAgent['source'], number> = {
+  builtin: 3,
+  user: 2,
+  project: 1,
+}
+
 /**
- * 合并硬编码内置代理与动态加载的代理
- * 动态代理（project）优先于同 ID 的内置代理
+ * Merges builtin and dynamically loaded agent definitions.
+ * Precedence: builtin > trusted user-level > project-level.
+ * A project-supplied agent never overwrites a builtin or user-level agent of the same ID.
  */
 export function mergeAgentDefinitions(
   builtin: LoadedAgent[],
@@ -394,14 +408,19 @@ export function mergeAgentDefinitions(
 ): Map<string, LoadedAgent> {
   const map = new Map<string, LoadedAgent>()
 
-  // 先放内置
-  for (const def of builtin) {
-    map.set(def.id, def)
+  const insertWithPrecedence = (def: LoadedAgent) => {
+    const existing = map.get(def.id)
+    if (!existing || AGENT_SOURCE_PRIORITY[def.source] > AGENT_SOURCE_PRIORITY[existing.source]) {
+      map.set(def.id, def)
+    }
   }
 
-  // 动态覆盖同 ID
+  for (const def of builtin) {
+    insertWithPrecedence(def)
+  }
+
   for (const def of dynamic) {
-    map.set(def.id, def)
+    insertWithPrecedence(def)
   }
 
   return map

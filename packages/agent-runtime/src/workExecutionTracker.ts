@@ -1,7 +1,5 @@
 import { toolInvocationKey, toolResultExecutionStatus } from '@fluxos/contracts/toolResultData'
 import type { AgentRunPhase, AgentTurn, TaskNode, ToolCall, ToolResult } from '@fluxos/contracts/agentTypes'
-import { isBuiltInBrowserTool } from '@fluxos/contracts/browserToolPresentation'
-import { isBuiltInComputerTool } from '@fluxos/contracts/computerToolPresentation'
 import {
   WORK_EXECUTION_SCHEMA_VERSION,
   type WorkActivity,
@@ -38,9 +36,7 @@ function cloneRun(run: WorkRun): WorkRun {
   }
 }
 
-function activityKind(toolName: string): WorkActivityKind {
-  if (isBuiltInBrowserTool(toolName)) return 'browser'
-  if (isBuiltInComputerTool(toolName)) return 'computer'
+function activityKind(_toolName: string): WorkActivityKind {
   return 'tool'
 }
 
@@ -344,11 +340,6 @@ export class WorkExecutionTracker {
       }
       if (!run) continue
       for (const call of turn.toolCalls || []) {
-        if (call.name === 'set_response_mode') {
-          const mode = call.arguments.mode
-          if (mode === 'chat' || mode === 'task') this.setResponseMode(mode)
-          continue
-        }
         if (run.responseMode !== 'task') this.setResponseMode('task')
         this.startTool(call)
       }

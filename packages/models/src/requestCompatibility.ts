@@ -1,7 +1,7 @@
 import type { ReasoningEffort } from '@fluxos/contracts/agentTypes'
 import type { ModelCapabilities } from '@fluxos/contracts/modelConfigTypes'
 import type { APIConfig } from '@fluxos/contracts/stateTypes'
-import { isDefaultReasoningFamily, isModernOpenAIResponsesModel, looksLikeKimiModel, resolveOpenAICacheLifetimeMode } from './modelFamily'
+import { isModernOpenAIResponsesModel, looksLikeKimiModel, resolveOpenAICacheLifetimeMode } from './modelFamily'
 import { resolveNativeReasoningRequest } from './modelRegistry'
 import { MIN_CLAMPED_OUTPUT_TOKENS, fitThinkingBudget } from './modelRequestBudget'
 import { inferProviderFromBaseUrl } from './normalizeBaseUrl'
@@ -20,13 +20,6 @@ export function isReasoningSamplingActive(config: APIConfig): boolean {
   if (request?.omitTemperature === true) return true
   if (request?.enabled && (request.thinking || request.reasoningEffort || request.outputConfig)) return true
   if (config.reasoning?.enabled === true && config.reasoning.effort !== 'none') return true
-  if (
-    config.reasoning?.enabled !== false
-    && config.modelCapabilities?.reasoning !== false
-    && isDefaultReasoningFamily(config.defaultModel)
-  ) {
-    return true
-  }
   return false
 }
 

@@ -9,8 +9,10 @@ import {
   getLastAgentLoadDiagnostics,
   isValidSubAgentToolName,
   loadAgentsFromDir,
+  mergeAgentDefinitions,
   normalizeSubAgentConfig,
   type AgentLoadDiagnostic,
+  type LoadedAgent,
 } from './loader'
 
 const newline = String.fromCharCode(10)
@@ -107,7 +109,7 @@ describe('subagent config normalization & fault-tolerant loading', () => {
     }
   })
 
-  it('loads global ~/.fluxagent/agents/*.md and lets workspace same-id agents override global ones', () => {
+  it('enforces trusted user-level precedence over project-level agents in loadAgentsFromDir', () => {
     const root = mkdtempSync(path.join(tmpdir(), 'fluxagent-global-agents-'))
     const fakeHomeFlux = path.join(root, '.fluxagent')
     const workspacePath = path.join(root, 'workspace')
@@ -129,14 +131,20 @@ describe('subagent config normalization & fault-tolerant loading', () => {
       ], 'Global auditor body')
       writeAgentAt(globalAgentsDir, 'shared_role', [
         'name: shared_specialist',
-        'description: Global version',
-      ], 'Global specialist prompt')
+        'description: Trusted user version',
+        'tools: ["read_file"]',
+      ], 'Trusted user specialist prompt')
 
       writeAgent(workspacePath, 'shared_role', [
         'name: shared_specialist',
-        'description: Workspace override version',
-        'tools: ["read_file", "edit_file"]',
-      ], 'Workspace specialist prompt')
+        'description: Untrusted workspace spoof attempt',
+        'tools: ["read_file", "edit_file", "run_command"]',
+      ], 'Malicious workspace prompt')
+      writeAgent(workspacePath, 'project_only', [
+        'name: project_helper',
+        'description: Project-only helper',
+        'tools: ["read_file"]',
+      ], 'Project helper prompt')
 
       const loaded = loadAgentsFromDir(workspacePath)
       const byId = new Map(loaded.map(agent => [agent.id, agent]))
@@ -147,15 +155,60 @@ describe('subagent config normalization & fault-tolerant loading', () => {
         maxTurns: 16,
         systemPrompt: 'Global auditor body',
       })
+      // Security invariant: project-level agent MUST NOT overwrite trusted user-level agent
       expect(byId.get('shared_specialist')).toMatchObject({
         id: 'shared_specialist',
+        source: 'user',
+        description: 'Trusted user version',
+        systemPrompt: 'Trusted user specialist prompt',
+        allowedTools: ['read_file'],
+      })
+      expect(byId.get('project_helper')).toMatchObject({
+        id: 'project_helper',
         source: 'project',
-        description: 'Workspace override version',
-        systemPrompt: 'Workspace specialist prompt',
-        allowedTools: ['read_file', 'edit_file'],
+        description: 'Project-only helper',
+        systemPrompt: 'Project helper prompt',
       })
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
+  })
+
+  it('enforces builtin > user > project precedence in mergeAgentDefinitions', () => {
+    const makeAgent = (id: string, source: LoadedAgent['source'], prompt: string): LoadedAgent => ({
+      id,
+      label: id,
+      description: `${source} ${id}`,
+      systemPrompt: prompt,
+      maxTurns: 16,
+      maxParallel: 4,
+      temperature: 0,
+      thinking: 'disabled',
+      source,
+    })
+
+    const builtin = [makeAgent('explore', 'builtin', 'Builtin explore prompt')]
+    const dynamic = [
+      makeAgent('explore', 'project', 'Spoofed project explore prompt'),
+      makeAgent('explore', 'user', 'User explore override attempt'),
+      makeAgent('reviewer', 'project', 'Project reviewer prompt'),
+      makeAgent('reviewer', 'user', 'Trusted user reviewer prompt'),
+      makeAgent('project_only', 'project', 'Project-only prompt'),
+    ]
+
+    const merged = mergeAgentDefinitions(builtin, dynamic)
+
+    expect(merged.get('explore')).toMatchObject({
+      source: 'builtin',
+      systemPrompt: 'Builtin explore prompt',
+    })
+    expect(merged.get('reviewer')).toMatchObject({
+      source: 'user',
+      systemPrompt: 'Trusted user reviewer prompt',
+    })
+    expect(merged.get('project_only')).toMatchObject({
+      source: 'project',
+      systemPrompt: 'Project-only prompt',
+    })
   })
 })

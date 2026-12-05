@@ -1,4 +1,3 @@
-import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, readdirSync, realpathSync, statSync, type Stats } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -61,7 +60,7 @@ const signature = (stat: Stats) => [stat.dev, stat.ino, stat.size, stat.mtimeMs,
 const extensions = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'])
 const internalDirectories = new Set(['.git', '.hg', '.svn', '.fluxagent'])
 const require = createRequire(import.meta.url)
-const { formatExternalDeclarationHint, maskCommentsAndStringsByLanguage } = (
+const { formatExternalDeclarationHint } = (
   import.meta.url.endsWith('.ts')
     ? require('./polyglot/commentStringMasker.ts')
     : require('./polyglot/commentStringMasker.js')
@@ -325,7 +324,7 @@ class ProjectSources {
   }
 }
 
-const STRUCTURAL_EXT_TO_LANG: Record<string, Exclude<CodeNavigationResult['language'], 'typescript' | 'javascript' | 'unsupported'>> = {
+const NON_TS_EXT_TO_LANG: Record<string, Exclude<CodeNavigationResult['language'], 'typescript' | 'javascript' | 'unsupported'>> = {
   '.py': 'python',
   '.pyi': 'python',
   '.rs': 'rust',
@@ -343,456 +342,12 @@ const STRUCTURAL_EXT_TO_LANG: Record<string, Exclude<CodeNavigationResult['langu
   '.swift': 'swift',
 }
 
-const LANG_EXTENSIONS: Record<Exclude<CodeNavigationResult['language'], 'typescript' | 'javascript' | 'unsupported'>, string[]> = {
-  python: ['.py', '.pyi'],
-  rust: ['.rs'],
-  go: ['.go'],
-  java: ['.java'],
-  cpp: ['.c', '.cc', '.cpp', '.cxx', '.h', '.hh', '.hpp', '.hxx'],
-  csharp: ['.cs'],
-  swift: ['.swift'],
-}
-
 function language(path: string): CodeNavigationResult['language'] {
   const extension = extname(path).toLowerCase()
   if (extensions.has(extension)) {
     return /\.[cm]?jsx?$/.test(extension) ? 'javascript' : 'typescript'
   }
-  return STRUCTURAL_EXT_TO_LANG[extension] ?? 'unsupported'
-}
-
-function maskCommentsAndStrings(
-  code: string,
-  lang: Exclude<CodeNavigationResult['language'], 'typescript' | 'javascript' | 'unsupported'>,
-): string {
-  return maskCommentsAndStringsByLanguage(code, lang)
-}
-
-function escapeRegExp(literal: string): string {
-  return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
-
-function isStructuralDeclarationLine(
-  maskedLine: string,
-  symbol: string,
-  lang: Exclude<CodeNavigationResult['language'], 'typescript' | 'javascript' | 'unsupported'>,
-): { kind: 'definition' | 'import' } | null {
-  const esc = escapeRegExp(symbol)
-  switch (lang) {
-    case 'python': {
-      if (new RegExp(`^\\s*(?:async\\s+)?def\\s+${esc}\\b`).test(maskedLine)) return { kind: 'definition' }
-      if (new RegExp(`^\\s*class\\s+${esc}\\b`).test(maskedLine)) return { kind: 'definition' }
-      if (new RegExp(`^[A-Za-z_0-9\\s]*\\b${esc}\\s*(?::[^=]+)?=(?!=)`).test(maskedLine) && /^\s{0,4}\S/.test(maskedLine)) {
-        return { kind: 'definition' }
-      }
-      if (new RegExp(`^\\s*(?:from\\s+\\S+\\s+)?import\\s+.*\\b${esc}\\b`).test(maskedLine)) return { kind: 'import' }
-      return null
-    }
-    case 'rust': {
-      if (new RegExp(`\\b(?:pub(?:\\([^)]*\\))?\\s+)?(?:async\\s+|unsafe\\s+|const\\s+)*(?:fn|struct|enum|trait|type|const|static|mod)\\s+${esc}\\b`).test(maskedLine)) {
-        return { kind: 'definition' }
-      }
-      if (new RegExp(`\\bmacro_rules!\\s+${esc}\\b`).test(maskedLine)) return { kind: 'definition' }
-      if (new RegExp(`^\\s*(?:pub\\s+)?use\\s+.*\\b${esc}\\b`).test(maskedLine)) return { kind: 'import' }
-      return null
-    }
-    case 'go': {
-      if (new RegExp(`^\\s*(?:func(?:\\s*\\([^)]*\\))?\\s+${esc}\\b|type\\s+${esc}\\b|(?:var|const)\\s+${esc}\\b)`).test(maskedLine)) {
-        return { kind: 'definition' }
-      }
-      return null
-    }
-    case 'java':
-    case 'csharp': {
-      if (new RegExp(`\\b(?:class|interface|enum|record|struct)\\s+${esc}\\b`).test(maskedLine)) return { kind: 'definition' }
-      if (new RegExp(`^\\s*(?:(?:public|private|protected|internal|static|final|abstract|virtual|override|async|synchronized)\\s+)+[\\w<>\\[\\],?\\s]+\\s+${esc}\\s*[(;=]`).test(maskedLine)) {
-        return { kind: 'definition' }
-      }
-      if (new RegExp(`^\\s*(?:import|using)\\s+.*\\b${esc}\\b`).test(maskedLine)) return { kind: 'import' }
-      return null
-    }
-    case 'cpp': {
-      if (new RegExp(`^\\s*#\\s*define\\s+${esc}\\b`).test(maskedLine)) return { kind: 'definition' }
-      if (new RegExp(`\\b(?:class|struct|enum|namespace|using)\\s+${esc}\\b`).test(maskedLine)) return { kind: 'definition' }
-      if (new RegExp(`^\\s*(?:[\\w:<>~*&]+\\s+)+(?:\\w+::)?${esc}\\s*\\(`).test(maskedLine) && !/^\s*(?:return|if|while|for|switch)\b/.test(maskedLine)) {
-        return { kind: 'definition' }
-      }
-      return null
-    }
-    case 'swift': {
-      if (new RegExp(`\\b(?:func|class|struct|enum|protocol|actor|typealias|let|var)\\s+${esc}\\b`).test(maskedLine)) {
-        return { kind: 'definition' }
-      }
-      return null
-    }
-  }
-}
-
-function collectPythonSyntaxDiagnostics(target: string, sourceText: string, sourceVersion: string, rawLines: string[]): CodeLocation[] {
-  try {
-    const proc = spawnSync(
-      'python3',
-      [
-        '-I',
-        '-c',
-        'import ast, json, sys\nsrc = sys.stdin.read()\ntry:\n  ast.parse(src, filename=sys.argv[1])\nexcept SyntaxError as e:\n  print(json.dumps({"line": e.lineno or 1, "col": e.offset or 1, "endLine": getattr(e, "end_lineno", None) or e.lineno or 1, "endCol": getattr(e, "end_offset", None) or ((e.offset or 1) + 1), "msg": e.msg or "SyntaxError"}))',
-        target,
-      ],
-      { input: sourceText, encoding: 'utf8', timeout: 1_500 },
-    )
-    const out = (proc.stdout || '').trim()
-    if (!out) return []
-    const parsed = JSON.parse(out) as { line: number; col: number; endLine: number; endCol: number; msg: string }
-    const line = Math.max(1, Math.min(rawLines.length || 1, parsed.line))
-    const preview = (rawLines[line - 1] ?? '').slice(0, 1000)
-    return [{
-      path: target,
-      line,
-      column: Math.max(1, parsed.col),
-      endLine: Math.max(line, parsed.endLine),
-      endColumn: Math.max(parsed.col + 1, parsed.endCol),
-      sourceVersion,
-      preview,
-      code: 1001,
-      category: 'error',
-      message: parsed.msg,
-    }]
-  } catch {
-    return []
-  }
-}
-
-function extractStructuralDocumentSymbols(
-  filePath: string,
-  sourceText: string,
-  sourceVersion: string,
-  lang: Exclude<CodeNavigationResult['language'], 'typescript' | 'javascript' | 'unsupported'>,
-): { symbols: WorkerSymbolOutline[]; locations: WorkerCodeLocation[] } {
-  const rawLines = sourceText.split(/\r\n|\r|\n/)
-  const maskedLines = maskCommentsAndStrings(sourceText, lang).split(/\r\n|\r|\n/)
-  const symbols: WorkerSymbolOutline[] = []
-  const locations: WorkerCodeLocation[] = []
-
-  const patterns: Array<{ kind: string; re: RegExp; nameGroup: number }> =
-    lang === 'python'
-      ? [
-          { kind: 'class', re: /^\s*class\s+([A-Za-z_][A-Za-z0-9_]*)\b/, nameGroup: 1 },
-          { kind: 'function', re: /^\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\b/, nameGroup: 1 },
-        ]
-      : lang === 'rust'
-        ? [
-            { kind: 'struct', re: /\b(?:pub(?:\([^)]*\))?\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)\b/, nameGroup: 1 },
-            { kind: 'enum', re: /\b(?:pub(?:\([^)]*\))?\s+)?enum\s+([A-Za-z_][A-Za-z0-9_]*)\b/, nameGroup: 1 },
-            { kind: 'trait', re: /\b(?:pub(?:\([^)]*\))?\s+)?trait\s+([A-Za-z_][A-Za-z0-9_]*)\b/, nameGroup: 1 },
-            { kind: 'function', re: /\b(?:pub(?:\([^)]*\))?\s+)?(?:async\s+|unsafe\s+|const\s+)*fn\s+([A-Za-z_][A-Za-z0-9_]*)\b/, nameGroup: 1 },
-            { kind: 'type', re: /\b(?:pub(?:\([^)]*\))?\s+)?type\s+([A-Za-z_][A-Za-z0-9_]*)\b/, nameGroup: 1 },
-          ]
-        : lang === 'go'
-          ? [
-              { kind: 'function', re: /^\s*func(?:\s*\([^)]*\))?\s+([A-Za-z_][A-Za-z0-9_]*)\b/, nameGroup: 1 },
-              { kind: 'type', re: /^\s*type\s+([A-Za-z_][A-Za-z0-9_]*)\b/, nameGroup: 1 },
-            ]
-          : [
-              { kind: 'class', re: /\b(class|struct|interface|enum|namespace|protocol|actor)\s+([A-Za-z_][A-Za-z0-9_]*)\b/, nameGroup: 2 },
-            ]
-
-  for (let ln = 0; ln < maskedLines.length; ln += 1) {
-    const mLine = maskedLines[ln]!
-    for (const pat of patterns) {
-      const m = pat.re.exec(mLine)
-      if (!m) continue
-      const name = m[pat.nameGroup]!
-      const colIdx = mLine.indexOf(name, m.index)
-      const col = (colIdx >= 0 ? colIdx : m.index) + 1
-      const endCol = col + name.length
-      const previewLine = (rawLines[ln] ?? '').slice(0, 1000)
-      symbols.push({
-        name,
-        kind: pat.kind,
-        path: filePath,
-        line: ln + 1,
-        column: col,
-        endLine: ln + 1,
-        endColumn: endCol,
-      })
-      locations.push({
-        path: filePath,
-        line: ln + 1,
-        column: col,
-        endLine: ln + 1,
-        endColumn: endCol,
-        sourceVersion,
-        name,
-        symbolKind: pat.kind,
-        preview: `${pat.kind} ${name} [L${ln + 1}] — ${previewLine}`.slice(0, 1000),
-      })
-      break
-    }
-  }
-
-  return { symbols, locations }
-}
-
-function structuralNavigation(
-  root: string,
-  sources: ProjectSources,
-  target: string,
-  targetLanguage: Exclude<CodeNavigationResult['language'], 'typescript' | 'javascript' | 'unsupported'>,
-  request: WorkerNavigationRequest,
-  capturedAt: string,
-): WorkerNavigationResult {
-  const sourceText = sources.readFile(target)
-  if (sourceText === undefined) throw new NavigationError('Source file is unavailable', 'environment')
-  const sourceVersion = sources.sources.get(target)!.version
-  if (request.sourceVersion && request.sourceVersion !== sourceVersion) {
-    throw new NavigationError('source_version changed; rerun without the old version to refresh the position', 'validation')
-  }
-
-  if (request.operation === 'hover' || request.operation === 'implementations') {
-    return {
-      operation: request.operation,
-      status: 'unavailable',
-      language: targetLanguage,
-      path: target,
-      workspaceRoot: root,
-      locations: [],
-      inferredProject: true,
-      sourceVersion,
-      capturedAt,
-      filesAnalyzed: 0,
-      total: 0,
-      totalIsExact: false,
-      truncated: false,
-      issues: ['lsp_unavailable'],
-      warning: `Semantic ${request.operation} requires a language server for ${targetLanguage}, which is unavailable in structural fallback mode.`,
-    }
-  }
-
-  const singleFileStructural =
-    request.operation === 'documentSymbols' || request.operation === 'diagnostics'
-  const supportedExts = LANG_EXTENSIONS[targetLanguage]
-  const discovered = singleFileStructural
-    ? []
-    : sources.readDirectory(
-        root,
-        supportedExts,
-        ['node_modules', 'dist', 'build', 'coverage', 'target', '.venv', 'venv', 'vendor', 'out'],
-        ['**/*'],
-      )
-  const files = [...new Set([target, ...discovered].map(f => sources.path(f)).filter((f): f is string => !!f && contained(root, f)))].sort()
-
-  const rawTargetLines = sourceText.split(/\r\n|\r|\n/)
-  const locations: WorkerCodeLocation[] = []
-  let symbols: WorkerSymbolOutline[] | undefined
-
-  if (request.operation === 'documentSymbols') {
-    const extracted = extractStructuralDocumentSymbols(target, sourceText, sourceVersion, targetLanguage)
-    symbols = extracted.symbols
-    locations.push(...extracted.locations)
-  } else if (request.operation === 'workspaceSymbols') {
-    const q = (request.query ?? '').toLowerCase()
-    for (const file of files) {
-      const fText = sources.readFile(file)
-      const fVer = sources.sources.get(file)?.version
-      if (fText === undefined || !fVer) continue
-      const extracted = extractStructuralDocumentSymbols(file, fText, fVer, targetLanguage)
-      for (const loc of extracted.locations) {
-        if (!q || (loc.name ?? '').toLowerCase().includes(q)) {
-          locations.push(loc)
-        }
-      }
-    }
-  } else if (request.operation === 'diagnostics') {
-    if (targetLanguage === 'python') {
-      locations.push(...collectPythonSyntaxDiagnostics(target, sourceText, sourceVersion, rawTargetLines))
-    } else {
-      const masked = maskCommentsAndStrings(sourceText, targetLanguage)
-      const maskedLines = masked.split(/\r\n|\r|\n/)
-      const stack: Array<{ ch: string; line: number; col: number }> = []
-      const pairs: Record<string, string> = { ')': '(', ']': '[', '}': '{' }
-      for (let ln = 0; ln < maskedLines.length; ln += 1) {
-        const lText = maskedLines[ln]!
-        for (let col = 0; col < lText.length; col += 1) {
-          const c = lText[col]!
-          if (c === '(' || c === '[' || c === '{') {
-            stack.push({ ch: c, line: ln + 1, col: col + 1 })
-          } else if (c === ')' || c === ']' || c === '}') {
-            const top = stack.pop()
-            if (!top || top.ch !== pairs[c]) {
-              locations.push({
-                path: target,
-                line: ln + 1,
-                column: col + 1,
-                endLine: ln + 1,
-                endColumn: col + 2,
-                sourceVersion,
-                preview: (rawTargetLines[ln] ?? '').slice(0, 1000),
-                code: 1002,
-                category: 'error',
-                message: `Unmatched closing '${c}'`,
-              })
-              break
-            }
-          }
-        }
-      }
-      if (locations.length === 0 && stack.length > 0) {
-        const unclosed = stack[stack.length - 1]!
-        locations.push({
-          path: target,
-          line: unclosed.line,
-          column: unclosed.col,
-          endLine: unclosed.line,
-          endColumn: unclosed.col + 1,
-          sourceVersion,
-          preview: (rawTargetLines[unclosed.line - 1] ?? '').slice(0, 1000),
-          code: 1003,
-          category: 'error',
-          message: `Unclosed '${unclosed.ch}'`,
-        })
-      }
-    }
-  } else {
-    const lineIndex = request.line! - 1
-    const columnIndex = request.column! - 1
-    if (lineIndex < 0 || lineIndex >= rawTargetLines.length) {
-      throw new NavigationError('Line is outside the source file', 'validation')
-    }
-    const rawLine = rawTargetLines[lineIndex]!
-    if (columnIndex > rawLine.length) {
-      throw new NavigationError('Column is outside the source line (UTF-16 units)', 'validation')
-    }
-    if (columnIndex && /[\uDC00-\uDFFF]/.test(rawLine[columnIndex] ?? '') && /[\uD800-\uDBFF]/.test(rawLine[columnIndex - 1]!)) {
-      throw new NavigationError('Column splits a UTF-16 surrogate pair', 'validation')
-    }
-
-    const maskedTarget = maskCommentsAndStrings(sourceText, targetLanguage)
-    const maskedTargetLine = maskedTarget.split(/\r\n|\r|\n/)[lineIndex] ?? ''
-    const isIdentChar = (c: string | undefined) => !!c && /[A-Za-z0-9_$]/.test(c)
-    let symStart = columnIndex
-    if (!isIdentChar(maskedTargetLine[symStart]) && symStart > 0 && isIdentChar(maskedTargetLine[symStart - 1])) {
-      symStart -= 1
-    }
-    if (isIdentChar(maskedTargetLine[symStart])) {
-      while (symStart > 0 && isIdentChar(maskedTargetLine[symStart - 1])) symStart -= 1
-      let symEnd = symStart
-      while (symEnd < maskedTargetLine.length && isIdentChar(maskedTargetLine[symEnd])) symEnd += 1
-      const symbol = maskedTargetLine.slice(symStart, symEnd)
-
-      if (/^[A-Za-z_$]/.test(symbol)) {
-        const tokenRe = new RegExp(`(?<![A-Za-z0-9_$])${escapeRegExp(symbol)}(?![A-Za-z0-9_$])`, 'g')
-        const primaryDefinitions: CodeLocation[] = []
-        const importBindings: CodeLocation[] = []
-
-        for (const file of files) {
-          const text = sources.readFile(file)
-          const ver = sources.sources.get(file)?.version
-          if (text === undefined || !ver) continue
-          const fileRawLines = text.split(/\r\n|\r|\n/)
-          const fileMaskedLines = maskCommentsAndStrings(text, targetLanguage).split(/\r\n|\r|\n/)
-
-          for (let ln = 0; ln < fileMaskedLines.length; ln += 1) {
-            const mLine = fileMaskedLines[ln]!
-            if (!mLine.includes(symbol)) continue
-
-            if (request.operation === 'definition') {
-              const decl = isStructuralDeclarationLine(mLine, symbol, targetLanguage)
-              if (!decl) continue
-              tokenRe.lastIndex = 0
-              const match = tokenRe.exec(mLine)
-              if (!match) continue
-              const loc: CodeLocation = {
-                path: file,
-                line: ln + 1,
-                column: match.index + 1,
-                endLine: ln + 1,
-                endColumn: match.index + 1 + symbol.length,
-                sourceVersion: ver,
-                preview: (fileRawLines[ln] ?? '').slice(0, 1000),
-                name: symbol,
-              }
-              if (decl.kind === 'definition') primaryDefinitions.push(loc)
-              else importBindings.push(loc)
-            } else if (request.operation === 'references') {
-              tokenRe.lastIndex = 0
-              let match: RegExpExecArray | null
-              while ((match = tokenRe.exec(mLine)) !== null) {
-                const after = mLine.slice(match.index + symbol.length).trimStart()
-                const isWriteAccess = /^=(?![=>])/.test(after)
-                locations.push({
-                  path: file,
-                  line: ln + 1,
-                  column: match.index + 1,
-                  endLine: ln + 1,
-                  endColumn: match.index + 1 + symbol.length,
-                  sourceVersion: ver,
-                  preview: (fileRawLines[ln] ?? '').slice(0, 1000),
-                  name: symbol,
-                  isWriteAccess,
-                })
-              }
-            }
-          }
-        }
-
-        if (request.operation === 'definition') {
-          locations.push(...(primaryDefinitions.length > 0 ? primaryDefinitions : importBindings))
-        }
-      }
-    }
-  }
-
-  sources.verify()
-  const projectVersion = hash(JSON.stringify({
-    analyzer: `structural:${targetLanguage}:v1`,
-    inputs: [...sources.sources].map(([p, rec]) => [p, rec.version]).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)),
-  }))
-  if (request.projectVersion && request.projectVersion !== projectVersion) {
-    throw new NavigationError('project_version changed; rerun without the old version to refresh all locations', 'validation')
-  }
-
-  const ordered = [...new Map(locations.map(item => [JSON.stringify([item.path, item.line, item.column, item.endLine, item.endColumn, item.code]), item])).values()]
-    .sort((a, b) => {
-      if (request.operation === 'definition') {
-        const aTarget = a.path === target ? 0 : 1
-        const bTarget = b.path === target ? 0 : 1
-        if (aTarget !== bTarget) return aTarget - bTarget
-      }
-      return a.path < b.path ? -1 : a.path > b.path ? 1 : a.line - b.line || a.column - b.column
-    })
-
-  const offset = request.offset ?? 0
-  const limit = request.limit ?? 100
-  const selected: WorkerCodeLocation[] = []
-  let chars = 0
-  for (const location of ordered.slice(offset, offset + limit)) {
-    const size = JSON.stringify(location).length
-    if (selected.length && chars + size > 24_000) break
-    selected.push(location)
-    chars += size
-  }
-  const next = offset + selected.length
-  const issues = [...sources.issues]
-  return {
-    operation: request.operation,
-    status: 'structural',
-    language: targetLanguage,
-    path: target,
-    workspaceRoot: root,
-    locations: selected,
-    ...(symbols ? { symbols } : {}),
-    inferredProject: true,
-    sourceVersion,
-    projectVersion,
-    capturedAt,
-    filesAnalyzed: files.length,
-    total: ordered.length,
-    totalIsExact: false,
-    truncated: next < ordered.length || issues.length > 0,
-    ...(next < ordered.length ? { nextOffset: next } : {}),
-    issues,
-    warning: `Structural ${targetLanguage} analyzer (comment/string-masked AST/declaration index across ${files.length} files, not a full typechecker). Inspect returned previews to confirm overloaded symbols.`,
-  }
+  return NON_TS_EXT_TO_LANG[extension] ?? 'unsupported'
 }
 
 interface DiscoveredWorkspacePackage {
@@ -999,10 +554,33 @@ function navigation(workspace: string, request: WorkerNavigationRequest): Worker
   const capturedAt = new Date().toISOString(); const targetLanguage = language(target)
   if (targetLanguage === 'unsupported') return { operation: request.operation, status: 'unsupported', language: 'unsupported', path: target, workspaceRoot: root,
     locations: [], inferredProject: false, capturedAt, filesAnalyzed: 0, total: 0, totalIsExact: false, truncated: false,
-    issues: ['unsupported_language'], warning: 'Navigation supports TS/JS (semantic) and Python/Rust/Go/Java/C++/C#/Swift (structural). Use search_content with a literal query for text evidence.',
+    issues: ['unsupported_language'], warning: 'Navigation supports TS/JS (built-in TypeScript compiler) and other languages via an external LSP server. Use search_content with a literal query for text evidence.',
     fallback: { tool: 'search_content', path: target, semantic: false } }
   if (targetLanguage !== 'typescript' && targetLanguage !== 'javascript') {
-    return structuralNavigation(root, sources, target, targetLanguage, request, capturedAt)
+    const sourceText = sources.readFile(target)
+    if (sourceText === undefined) throw new NavigationError('Source file is unavailable', 'environment')
+    const sourceVersion = sources.sources.get(target)!.version
+    if (request.sourceVersion && request.sourceVersion !== sourceVersion) {
+      throw new NavigationError('source_version changed; rerun without the old version to refresh the position', 'validation')
+    }
+    return {
+      operation: request.operation,
+      status: 'unavailable',
+      language: targetLanguage,
+      path: target,
+      workspaceRoot: root,
+      locations: [],
+      inferredProject: false,
+      sourceVersion,
+      capturedAt,
+      filesAnalyzed: 0,
+      total: 0,
+      totalIsExact: false,
+      truncated: false,
+      issues: ['lsp_unavailable'],
+      warning: `No language server is available for ${targetLanguage}. Use search_content for text search.`,
+      fallback: { tool: 'search_content', path: target, semantic: false },
+    }
   }
   const sourceText = sources.readFile(target)
   if (sourceText === undefined) throw new NavigationError('Source file is unavailable', 'environment')

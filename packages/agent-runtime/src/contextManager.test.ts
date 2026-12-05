@@ -673,4 +673,47 @@ describe('ContextManager', () => {
     expect(messages.some(message => String(message.content).includes('<windowed_history_summary>'))).toBe(true)
     expect(messages.some(message => String(message.content).includes('recent user request'))).toBe(true)
   })
+
+  it('iteratively shrinks oversized tool messages to fit inputBudget using surrogate-safe head+tail truncation', async () => {
+    const manager = new ContextManager()
+    // Two huge tool results whose individual char lengths would have bypassed the old `inputBudget * 2` cap
+    const makePayload = (tag: string) =>
+      `${tag}-HEAD\n${Array.from({ length: 1_500 }, (_, i) => `${tag}-row-${i} 🚀 ${'alpha '.repeat(8)}`).join('\n')}\n${tag}-TAIL`
+    const turns: AgentTurn[] = [
+      userTurn('u1', 'inspect logs'),
+      {
+        id: 'a1',
+        role: 'assistant',
+        content: 'reading both logs',
+        timestamp: 2,
+        toolCalls: [
+          { id: 'c1', name: 'read_file', arguments: { path: 'a.log' } },
+          { id: 'c2', name: 'read_file', arguments: { path: 'b.log' } },
+        ],
+      },
+      {
+        id: 't1',
+        role: 'tool_result',
+        content: '',
+        timestamp: 3,
+        toolResults: [
+          { toolCallId: 'c1', name: 'read_file', output: makePayload('LOGA'), isError: false },
+          { toolCallId: 'c2', name: 'read_file', output: makePayload('LOGB'), isError: false },
+        ],
+      },
+    ]
+
+    const messages = await manager.buildMessages(turns, 'system prompt', 24_000, 'openai', 4_000, undefined, undefined, 'gpt-4o')
+    const toolMessages = messages.filter(m => m.role === 'tool')
+    expect(toolMessages).toHaveLength(2)
+    for (const msg of toolMessages) {
+      const text = String(msg.content)
+      expect(text).toContain('<truncated_for_active_context_window />')
+      expect(text).toContain('omitted')
+      // Verify no lone UTF-16 surrogates were introduced
+      expect(text.isWellFormed()).toBe(true)
+    }
+    expect(String(toolMessages[0]!.content)).toContain('LOGA-HEAD')
+    expect(String(toolMessages[0]!.content)).toContain('LOGA-TAIL')
+  })
 })

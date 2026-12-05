@@ -97,26 +97,13 @@ export function parseHandlerFromJson(
   }
 
   if (raw.type === 'flux_script') {
-    const code = typeof raw.code === 'string' && raw.code.trim() ? raw.code : undefined
-    const scriptPath = typeof raw.scriptPath === 'string' && raw.scriptPath.trim() ? raw.scriptPath.trim() : undefined
-    if (!code && !scriptPath) {
-      warnings.push({
-        code: 'INVALID_HOOK_CONFIG',
-        message: `flux_script hook handler in ${sourcePath} requires non-empty "code" or "scriptPath"`,
-        sourcePath,
-        event,
-      })
-      return null
-    }
-    return {
-      type: 'flux_script',
-      ...(code ? { code } : {}),
-      ...(scriptPath ? { scriptPath } : {}),
-      ...(ifFilter ? { if: ifFilter } : {}),
-      ...(once !== undefined ? { once } : {}),
-      ...(onFailure ? { onFailure } : {}),
-      ...(typeof raw.timeoutMs === 'number' ? { timeoutMs: raw.timeoutMs } : {}),
-    }
+    warnings.push({
+      code: 'INVALID_HOOK_CONFIG',
+      message: `flux_script hook handler in ${sourcePath} is unsupported; use "command" or "http" hooks instead`,
+      sourcePath,
+      event,
+    })
+    return null
   }
 
   warnings.push({

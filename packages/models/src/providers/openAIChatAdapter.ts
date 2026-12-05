@@ -78,7 +78,10 @@ function prepare(input: ModelRequestInput): PreparedModelRequest {
     messages: requestMessages,
     stream: true,
   }
-  const reasoningActive = isReasoningSamplingActive(config)
+  const hasActiveWireReasoning = pairedMessages.some(
+    message => message.role === 'assistant' && Object.prototype.hasOwnProperty.call(message, 'reasoning_content'),
+  )
+  const reasoningActive = isReasoningSamplingActive(config) || hasActiveWireReasoning
   const candidateTemperature = reasoningActive
     ? config.temperature
     : (config.temperature ?? settings.temperature)

@@ -8,16 +8,6 @@ export type LinearToolGroupKind = 'inspection' | 'keyboard' | 'scroll' | 'repeat
 
 export type LinearFlowGap = 'none' | 'content' | 'turn'
 
-const PASSIVE_BROWSER_OPERATIONS = new Set([
-  'browser__observe',
-  'browser__visual_observe',
-  'browser__diagnostics',
-  'browser__wait',
-  'browser__screenshot',
-  'browser__assert',
-  'browser__find',
-  'browser__tabs',
-])
 const RETRIEVAL_OPERATIONS = new Set(['read_file', 'search_content', 'search_files', 'list_directory'])
 
 function orderedPresentationNodes(state: TaskFlowProjectionState): { nodes: TaskFlowNode[]; phase?: TaskFlowNode } {
@@ -67,15 +57,6 @@ function orderedPresentationNodes(state: TaskFlowProjectionState): { nodes: Task
   return { nodes: ordered, phase }
 }
 
-export function browserToolGroupKind(node: TaskFlowNode): Exclude<LinearToolGroupKind, 'repeat'> | null {
-  if (node.kind !== 'tool') return null
-  const name = node.toolName || node.content
-  if (PASSIVE_BROWSER_OPERATIONS.has(name)) return 'inspection'
-  if (name === 'browser__press') return 'keyboard'
-  if (name === 'browser__scroll') return 'scroll'
-  return null
-}
-
 function repeatToolFingerprint(node: TaskFlowNode): string | null {
   if (node.kind !== 'tool' || !node.settled || !node.detail) return null
   const name = node.toolName || node.content
@@ -84,40 +65,19 @@ function repeatToolFingerprint(node: TaskFlowNode): string | null {
 
 export function linearTaskFlowItems(state: TaskFlowProjectionState, groupBoundary?: (node: TaskFlowNode) => string): LinearTaskFlowItem[] {
   const items: LinearTaskFlowItem[] = []
-  const inspectionGroups = new Map<string, Extract<LinearTaskFlowItem, { kind: 'tool-group' }>>()
   const { nodes, phase } = orderedPresentationNodes(state)
   const runPaused = state.nodes[`phase:${state.activeRunId}`]?.status === 'paused'
   for (const node of nodes) {
     if (node.kind === 'input') {
       items.push({ key: `node:${node.id}`, kind: 'node', node })
-      inspectionGroups.clear()
       continue
     }
-    const group = node.kind === 'tool' && RETRIEVAL_OPERATIONS.has(node.toolName || node.content)
+    const group: LinearToolGroupKind | null = node.kind === 'tool' && RETRIEVAL_OPERATIONS.has(node.toolName || node.content)
       ? 'retrieval'
-      : browserToolGroupKind(node)
+      : null
     const previous = items.at(-1)
     const previousNode = previous?.kind === 'node' ? previous.node : previous?.nodes.at(-1)
     const sameBoundary = !groupBoundary || !previousNode || groupBoundary(previousNode) === groupBoundary(node)
-    if (group === 'inspection') {
-      const groupKey = `${node.runId || state.conversationId}:inspection:${groupBoundary?.(node) || ''}`
-      const existing = inspectionGroups.get(groupKey)
-      if (existing) {
-        existing.nodes.push(node)
-      } else {
-        const item: Extract<LinearTaskFlowItem, { kind: 'tool-group' }> = {
-          key: `tool-group:${node.id}`,
-          kind: 'tool-group',
-          runId: node.runId,
-          group,
-          nodes: [node],
-          active: Boolean(node.runId && node.runId === state.activeRunId && !runPaused),
-        }
-        inspectionGroups.set(groupKey, item)
-        items.push(item)
-      }
-      continue
-    }
     if (group && sameBoundary && previous?.kind === 'tool-group' && previous.group === group && previous.runId === node.runId) {
       previous.nodes.push(node)
     } else if (group) {

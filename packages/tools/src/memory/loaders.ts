@@ -10,7 +10,7 @@
 import * as fs from 'fs'
 import * as path from 'path'
 import type { Memory, MemoryFileAnchor, MemoryGroup } from '@fluxos/contracts/memoryTypes'
-import { sanitizeMemoryText } from './sanitizer'
+import { CONTROL_TOKEN_PATTERNS, INVISIBLE_CODEPOINTS, sanitizeMemoryText } from './sanitizer'
 
 interface LoaderContext {
   workspacePath: string
@@ -33,32 +33,6 @@ export const FLUXAGENT_RULE_FILES = [
   '.fluxagent/FLUXAGENT.md',
   '.fluxagent/instructions.md',
 ]
-
-const MARKDOWN_CONTROL_PATTERNS: RegExp[] = [
-  /<\|im_start\|>/gi,
-  /<\|im_end\|>/gi,
-  /<\|begin_of_text\|>/gi,
-  /<\|end_of_text\|>/gi,
-  /<\|eot_id\|>/gi,
-  /<\|start_header_id\|>/gi,
-  /<\|end_header_id\|>/gi,
-  /<\|fim_(prefix|middle|suffix)\|>/gi,
-  /<\/?antml:[^>]+>/gi,
-  /<\/?anthropic[^>]*>/gi,
-  /<\/?human>/gi,
-  /<\/?assistant>/gi,
-  /<\/?thinking>/gi,
-  /\[INST\]/gi,
-  /\[\/INST\]/gi,
-  /<\|tool_call_(start|end)\|>/gi,
-  /<workspace_memory[^>]*>/gi,
-  /<\/workspace_memory>/gi,
-  /<\/?system-reminder[^>]*>/gi,
-  /<\/?tool_retry_hint>/gi,
-  /<\/?evidence_policy>/gi,
-]
-
-const INVISIBLE_CODEPOINTS = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g
 
 function memoryId(absPath: string, index: number): string {
   let hash = 5381
@@ -141,7 +115,7 @@ export function sanitizeInstructionMarkdown(
     .replace(INVISIBLE_CODEPOINTS, '')
     .replace(/\r\n?/g, '\n')
 
-  for (const pattern of MARKDOWN_CONTROL_PATTERNS) {
+  for (const pattern of CONTROL_TOKEN_PATTERNS) {
     cleaned = cleaned.replace(pattern, '')
   }
 

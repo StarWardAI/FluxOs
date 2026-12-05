@@ -152,12 +152,12 @@ export class CommandTerminalTools {
         }
         const displayKind = (args.display_kind as RuntimeTaskPresentationKind | undefined) || (previewUrl ? 'service' : 'work')
         const defaultTitles: Record<RuntimeTaskPresentationKind, string> = {
-          work: '执行工作步骤',
-          install: '安装项目依赖',
-          build: '构建项目',
-          check: '检查执行结果',
-          service: '运行本地服务',
-          export: '导出工作结果',
+          work: 'Run task step',
+          install: 'Install project dependencies',
+          build: 'Build project',
+          check: 'Verify execution result',
+          service: 'Run local service',
+          export: 'Export output',
         }
         const presentation: RuntimeTaskPresentation = {
           kind: displayKind,

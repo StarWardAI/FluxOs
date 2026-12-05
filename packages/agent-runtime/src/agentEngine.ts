@@ -15,16 +15,7 @@ import type {
   ToolResult,
 } from '@fluxos/contracts/agentTypes'
 import { generateSessionId, generateTurnId } from '@fluxos/contracts/agentTypes'
-import { isBuiltInBrowserTool } from '@fluxos/contracts/browserToolPresentation'
 import type { ChildAgentSnapshot } from '@fluxos/contracts/childAgentTypes'
-import {
-  COMPUTER_ERROR_REDACTED,
-  COMPUTER_RESULT_REDACTED,
-  redactComputerContextSegments,
-  redactComputerReservoir,
-  redactComputerTurns,
-} from '@fluxos/contracts/computerPrivacy'
-import { isBuiltInComputerTool } from '@fluxos/contracts/computerToolPresentation'
 import type { HookEventName } from '@fluxos/contracts/hookTypes'
 import type {
   ModelSurfaceSnapshotPlacement,
@@ -93,11 +84,7 @@ import { ToolCallLifecycle } from './runtime/toolCallLifecycle'
 import type { ToolDispatchOutput } from './runtime/toolDispatchResult'
 import { ToolExecutionCoordinator } from './runtime/toolExecutionCoordinator'
 import { getFluxOsSpillRoot, ToolOutputStore } from './runtime/toolOutputStore'
-import {
-  describeSemanticToolActivity,
-  describeSemanticToolPermission,
-  ToolPermissionAndHookGate,
-} from './runtime/toolPermissionAndHookGate'
+import { ToolPermissionAndHookGate } from './runtime/toolPermissionAndHookGate'
 import type {
   RuntimeFilesystemRewindReceipt,
   RuntimeRewindOptions,
@@ -353,12 +340,9 @@ export class AgentEngine {
     })
     this.interactiveRequests = new ApprovalCoordinator(
       (request, queuedCount) => {
-        const semanticPermission = request.event.toolName
-          ? describeSemanticToolPermission(request.event.toolName, {})
-          : null
         this.setRunStateAfterPause(request.kind === 'permission' ? 'awaiting_approval' : 'awaiting_input', {
           detail: request.kind === 'permission'
-            ? semanticPermission ? `等待确认：${semanticPermission.title}` : `Reviewing ${request.event.toolName || 'tool'}`
+            ? `Reviewing ${request.event.toolName || 'tool'}`
             : 'Waiting for your answer',
           activeTool: request.event.toolName,
         })
@@ -992,17 +976,6 @@ export class AgentEngine {
     }
   }
 
-  expireComputerToolPayloads(): void {
-    const reservoir = this.stateProvider.getContextReservoir()
-    const reservoirTurns = reservoir.flatMap(entry => entry.turns)
-    const allTurns = [...this.session.turns, ...reservoirTurns]
-    this.stateProvider.setContextSegments(
-      redactComputerContextSegments(this.stateProvider.getContextSegments(), allTurns),
-    )
-    this.stateProvider.setContextReservoir(redactComputerReservoir(reservoir))
-    this.session.turns = redactComputerTurns(this.session.turns)
-  }
-
   getContextCompactionState(): ContextCompactionState | null { return this.contextCoordinator.getCompactionState() }
 
   setContextCompactionState(state: ContextCompactionState | null): void {
@@ -1458,7 +1431,6 @@ export class AgentEngine {
     if (!failure.aborted && !failure.alreadyReported) {
       try { this.emit({ type: 'error', error: failure.message }) } catch {}
     }
-    try { this.expireComputerToolPayloads() } catch {}
     if (workRunStarted) {
       const runError = error instanceof Error ? error.message : String(error)
       try {
@@ -1614,7 +1586,7 @@ export class AgentEngine {
             this.workExecution.finishRun('cancelled', blockedMessage, promptBlockedReason)
             this.setRunState('completed', { detail: blockedMessage })
             this.emit({ type: 'session:complete', session: this.session })
-            return redactComputerTurns(newTurns)
+            return newTurns
           }
         } else {
           if (options?.ephemeralBoot === true) {
@@ -1923,20 +1895,8 @@ export class AgentEngine {
             break
           }
 
-          const semanticActivities = assistantTurn.toolCalls
-            .map(toolCall => describeSemanticToolActivity(toolCall.name, toolCall.arguments, 'running'))
-          const allSemanticActivities = semanticActivities.every(Boolean)
-          const semanticGroup = assistantTurn.toolCalls.every(toolCall => isBuiltInBrowserTool(toolCall.name))
-            ? '网页'
-            : assistantTurn.toolCalls.every(toolCall => isBuiltInComputerTool(toolCall.name))
-              ? '电脑'
-              : '操作'
           this.setRunState('tool_running', {
-            detail: allSemanticActivities
-              ? semanticActivities.length === 1
-                ? semanticActivities[0]!.detail
-                : `正在处理 ${semanticActivities.length} 个${semanticGroup}步骤`
-              : `Running ${assistantTurn.toolCalls.length} tool${assistantTurn.toolCalls.length === 1 ? '' : 's'}`,
+            detail: `Running ${assistantTurn.toolCalls.length} tool${assistantTurn.toolCalls.length === 1 ? '' : 's'}`,
             activeTool: assistantTurn.toolCalls[0]?.name,
           })
           const interactiveCalls = assistantTurn.toolCalls.filter(
@@ -2054,7 +2014,6 @@ export class AgentEngine {
         if (finalized.length > 0) {
           this.emit({ type: 'active:task', context: this.taskManager.getActiveTaskContext() })
         }
-        this.expireComputerToolPayloads()
         const tasks = this.taskManager.getTasksForWorkRun(workRunId)
         const cancelledTasks = tasks.filter(task => task.metadata?.workControlOutcome === 'cancel')
         const failedTasks = tasks.filter(task => task.status === 'failed' && task.metadata?.workControlOutcome !== 'cancel')
@@ -2072,7 +2031,7 @@ export class AgentEngine {
         this.subAgentTaskManager.setExecutionContext(null)
         this.setRunState('completed', { detail: stopped ? 'Run stopped' : 'Run completed' })
         this.emit({ type: 'session:complete', session: this.session })
-        return redactComputerTurns(newTurns)
+        return newTurns
       } catch (error) {
         if (
           (runAbortController.signal.aborted || (error as { aborted?: boolean })?.aborted === true)
@@ -2322,9 +2281,7 @@ export class AgentEngine {
     const toolCallId = toolInvocationKey(result.toolCallId, result.operationIdentity)
     const executionStatus = toolResultExecutionStatus(result)
     const status = executionStatus === 'failed' ? 'error' : executionStatus
-    const safeResult = isBuiltInComputerTool(toolName)
-      ? status === 'completed' ? COMPUTER_RESULT_REDACTED : COMPUTER_ERROR_REDACTED
-      : result.output
+    const safeResult = result.output
     const taskId = this.toolCallTaskMap.get(toolCallId)
     if (result.data?.kind === 'command' && result.data.sessionId) {
       this.commandToolCallSessions.set(toolCallId, result.data.sessionId)
@@ -2449,7 +2406,7 @@ export class AgentEngine {
 
   private createMockTurn(): AgentTurn {
     return this.createAssistantTurn(
-      '**Mock Response** (No API key configured)\n\nPlease configure your API key in the bottom-left corner to enable AI features.',
+      'API key is not configured for the selected provider.',
       undefined,
       { mode: this.config.mode },
     )

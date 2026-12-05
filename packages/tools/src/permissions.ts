@@ -1,8 +1,6 @@
 import type { ApprovalPolicy, CapabilityProfile } from '@fluxos/contracts/agentTypes'
-import { browserPermissionGrantGroup, browserToolNeedsApproval } from '@fluxos/contracts/browserToolPresentation'
 import { canExecuteUnsandboxed, DEFAULT_SANDBOX_CONFIG, normalizeSandboxConfig } from '@fluxos/contracts/sandboxTypes'
 import type { ToolPermissionContext } from '@fluxos/contracts/toolAccess'
-import { computerPermissionGrantGroup, computerToolApprovalLevel } from '@fluxos/contracts/computerToolPresentation'
 import type {
   ExecPolicyCommandRule,
   ExecPolicyDiagnostic,
@@ -267,25 +265,7 @@ export class PermissionPipeline {
       }
     }
 
-    // 3. Computer Use safety contract (runs BEFORE grants!)
-    const computerApprovalLevel = context.trustedHostTool ? computerToolApprovalLevel(toolCallName(toolName), args) : null
-    if (computerApprovalLevel === 'deny') {
-      return decide({ verdict: 'deny', reason: 'Computer action is blocked by the built-in safety policy', bypassImmune: true })
-    }
-    if (computerApprovalLevel === 'always') {
-      return decide({ verdict: 'ask', reason: 'High-impact computer actions require confirmation every time', bypassImmune: true })
-    }
-    if (computerApprovalLevel === 'none') {
-      return decide({ verdict: 'allow' })
-    }
-    if (computerApprovalLevel === 'policy') {
-      return decide({ verdict: 'ask', reason: 'Computer actions require a fresh one-time approval before changing an application', bypassImmune: true })
-    }
-
-    // 4. Trusted host read-only tools (browser observations, VPS read_file / list_directory)
-    if (context.trustedHostTool && browserToolNeedsApproval(toolName) === false) {
-      return decide({ verdict: 'allow' })
-    }
+    // 3. Trusted host read-only tools (e.g. VPS read_file / list_directory)
     if (context.trustedHostTool && context.isReadOnly === true) {
       return decide({ verdict: 'allow' })
     }
@@ -293,7 +273,7 @@ export class PermissionPipeline {
     // 5. Protected path & credential safety checks (bypass-immune to blanket group:file-write grants!)
     const targetPath = extractTargetPathFromArgs(args)
     if (targetPath) {
-      const isReadTool = toolName === 'read_file' || toolName === 'read_file_range' || toolName === 'read_file_bytes'
+      const isReadTool = toolName === 'read_file'
       if (isReadTool && SENSITIVE_READ_TOOL_PATH_RE.test(targetPath)) {
         return decide({
           verdict: 'deny',
@@ -483,11 +463,9 @@ export class PermissionPipeline {
   }
 
   grantSession(toolName: string, args: Record<string, unknown>, context: ToolPermissionContext = {}): void {
-    const computerApprovalLevel = context.trustedHostTool ? computerToolApprovalLevel(toolName, args) : null
     const targetPath = extractTargetPathFromArgs(args)
     const isProtectedTarget = Boolean(targetPath && PROTECTED_FILE_TOOL_PATH_RE.test(targetPath))
-    const group = isProtectedTarget ? undefined : permissionGrantGroup(toolName, args, context)
-    if (computerApprovalLevel !== null && (computerApprovalLevel !== 'policy' || !group)) return
+    const group = isProtectedTarget ? undefined : permissionGrantGroup(toolName)
     if (group) {
       this.sessionGrants.set(`group:${group}`, Date.now())
       return
@@ -496,11 +474,9 @@ export class PermissionPipeline {
   }
 
   grantRun(toolName: string, args: Record<string, unknown>, context: ToolPermissionContext = {}): void {
-    const computerApprovalLevel = context.trustedHostTool ? computerToolApprovalLevel(toolName, args) : null
     const targetPath = extractTargetPathFromArgs(args)
     const isProtectedTarget = Boolean(targetPath && PROTECTED_FILE_TOOL_PATH_RE.test(targetPath))
-    const group = isProtectedTarget ? undefined : permissionGrantGroup(toolName, args, context)
-    if (computerApprovalLevel !== null && (computerApprovalLevel !== 'policy' || !group)) return
+    const group = isProtectedTarget ? undefined : permissionGrantGroup(toolName)
     if (group) {
       this.runGrants.set(`group:${group}`, Date.now())
       return
@@ -560,21 +536,13 @@ export class PermissionPipeline {
   }
 
   private hasSessionGrant(toolName: string, args: Record<string, unknown>, context: ToolPermissionContext): boolean {
-    const computerApprovalLevel = context.trustedHostTool ? computerToolApprovalLevel(toolName, args) : null
-    const group = permissionGrantGroup(toolName, args, context)
-    if (computerApprovalLevel !== null) {
-      return computerApprovalLevel === 'policy' && Boolean(group && this.sessionGrants.has(`group:${group}`))
-    }
+    const group = permissionGrantGroup(toolName)
     if (group && this.sessionGrants.has(`group:${group}`)) return true
     return this.sessionGrants.has(this.grantKey(toolName, args, context))
   }
 
   private hasRunGrant(toolName: string, args: Record<string, unknown>, context: ToolPermissionContext): boolean {
-    const computerApprovalLevel = context.trustedHostTool ? computerToolApprovalLevel(toolName, args) : null
-    const group = permissionGrantGroup(toolName, args, context)
-    if (computerApprovalLevel !== null) {
-      return computerApprovalLevel === 'policy' && Boolean(group && this.runGrants.has(`group:${group}`))
-    }
+    const group = permissionGrantGroup(toolName)
     if (group && this.runGrants.has(`group:${group}`)) return true
     return this.runGrants.has(this.grantKey(toolName, args, context))
   }
@@ -633,13 +601,8 @@ export class PermissionPipeline {
   }
 }
 
-function toolCallName(name: string): string {
-  return name
-}
-
-function permissionGrantGroup(toolName: string, args: Record<string, unknown>, context: ToolPermissionContext): string | undefined {
-  return (context.trustedHostTool ? computerPermissionGrantGroup(toolName, args) || browserPermissionGrantGroup(toolName) : undefined)
-    || SESSION_GRANT_GROUPS.get(toolName)
+function permissionGrantGroup(toolName: string): string | undefined {
+  return SESSION_GRANT_GROUPS.get(toolName)
 }
 
 function stableSerialize(value: unknown): string {

@@ -3,7 +3,6 @@ import { resolve } from 'node:path'
 import type {
   CallbackHookHandlerConfig,
   CommandHookHandlerConfig,
-  FluxScriptHookHandlerConfig,
   HookDecision,
   HookEvaluationResult,
   HookEventName,
@@ -21,15 +20,12 @@ import {
   type PlatformSandboxConfig,
   type SandboxManager,
 } from '@fluxos/platform/sandbox'
-import { runFluxScriptHook } from './fluxScriptHookRunner'
 import {
   cloneHookPayload,
   defaultBlockingDecisionForEvent,
-  isTeardownHookEvent,
   normalizeHookTimeoutMs,
   parseStructuredHookOutput,
   substituteHookTemplateVars,
-  TEARDOWN_MAX_HOOK_TIMEOUT_MS,
 } from './hookMatcher'
 import {
   createPinnedHttpAgent,
@@ -70,40 +66,6 @@ export function applyFailurePolicy(
     }
   }
   return {}
-}
-
-export async function runFluxScriptHookHandler(
-  context: HookHandlerRunnerContext,
-  handler: FluxScriptHookHandlerConfig,
-  payload: HookPayload,
-  signal: AbortSignal | undefined,
-  callWarnings: HookSecurityWarning[],
-  pluginRoot?: string,
-): Promise<HookEvaluationResult> {
-  const maxTimeoutCapMs = isTeardownHookEvent(payload.event) ? TEARDOWN_MAX_HOOK_TIMEOUT_MS : undefined
-  try {
-    return await runFluxScriptHook(handler, payload, {
-      workspacePath: payload.workspacePath ?? context.workspacePath,
-      pluginRoot,
-      signal,
-      maxTimeoutCapMs,
-    })
-  } catch (error) {
-    const isTimeout = Boolean(
-      error
-      && typeof error === 'object'
-      && (error as { code?: string }).code === 'HOOK_TIMEOUT',
-    )
-    const message = error instanceof Error ? error.message : String(error)
-    const warning: HookSecurityWarning = {
-      code: isTimeout ? 'HOOK_TIMEOUT' : 'HOOK_EXECUTION_ERROR',
-      message,
-      event: payload.event,
-    }
-    context.recordWarning(warning)
-    callWarnings.push(warning)
-    return applyFailurePolicy(handler.onFailure, payload.event, message)
-  }
 }
 
 export async function runCommandHook(
@@ -523,9 +485,18 @@ export async function executeHookHandler(
       return runCommandHook(context, handler, payload, signal, callWarnings, pluginRoot)
     case 'http':
       return runHttpHook(context, handler, payload, signal, callWarnings)
-    case 'flux_script':
-      return runFluxScriptHookHandler(context, handler, payload, signal, callWarnings, pluginRoot)
     case 'callback':
       return runCallbackHook(context, handler, payload, signal, callWarnings)
+    default: {
+      const message = `Unsupported hook handler type "${String((handler as { type?: unknown }).type)}" for "${payload.event}"`
+      const warning: HookSecurityWarning = {
+        code: 'HOOK_EXECUTION_ERROR',
+        message,
+        event: payload.event,
+      }
+      context.recordWarning(warning)
+      callWarnings.push(warning)
+      return applyFailurePolicy((handler as { onFailure?: HookFailurePolicy }).onFailure, payload.event, message)
+    }
   }
 }
