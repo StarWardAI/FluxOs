@@ -1,13 +1,13 @@
 function sanitizeProviderMessage(value: string): string {
   return value
-    .replace(/Bearer\s+[A-Za-z0-9._~+/-]+/gi, 'Bearer [已隐藏]')
-    .replace(/\b(?:sk|ant)-[A-Za-z0-9_-]{8,}\b/g, '[已隐藏]')
-    .replace(/\bAIza[A-Za-z0-9_-]{20,}\b/g, '[已隐藏]')
-    .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,})\b/g, '[已隐藏]')
-    .replace(/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, '[已隐藏]')
-    .replace(/([?&](?:api[_-]?key|key|token|access_token|secret)=)[^&\s"']+/gi, '$1[已隐藏]')
-    .replace(/(["']?(?:api[_-]?key|authorization|token|secret)["']?\s*[:=]\s*["']?)[^\s,"'}]+/gi, '$1[已隐藏]')
-    .replace(/(?:https?|wss?):\/\/[^\s—–]+/gi, '[上游地址]')
+    .replace(/Bearer\s+[A-Za-z0-9._~+/-]+/gi, 'Bearer [redacted]')
+    .replace(/\b(?:sk|ant)-[A-Za-z0-9_-]{8,}\b/g, '[redacted]')
+    .replace(/\bAIza[A-Za-z0-9_-]{20,}\b/g, '[redacted]')
+    .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,})\b/g, '[redacted]')
+    .replace(/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, '[redacted]')
+    .replace(/([?&](?:api[_-]?key|key|token|access_token|secret)=)[^&\s"']+/gi, '$1[redacted]')
+    .replace(/(["']?(?:api[_-]?key|authorization|token|secret)["']?\s*[:=]\s*["']?)[^\s,"'}]+/gi, '$1[redacted]')
+    .replace(/(?:https?|wss?):\/\/[^\s—–]+/gi, '[upstream]')
     .replace(/[\u0000-\u001f\u007f]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
@@ -23,7 +23,7 @@ function decodeJsonString(value: string): string {
 }
 
 export function extractProviderErrorDetail(error: string): string | undefined {
-  const explicit = error.match(/(?:^|\n)上游返回：\s*(.+)$/i)?.[1]
+  const explicit = error.match(/(?:^|\n)(?:Upstream response:|上游返回：)\s*(.+)$/i)?.[1]
   if (explicit) return sanitizeProviderMessage(explicit) || undefined
 
   const messages = [...error.matchAll(/["']message["']\s*:\s*"((?:\\.|[^"\\])*)"/gi)]
@@ -48,7 +48,7 @@ export function extractProviderErrorDetail(error: string): string | undefined {
     && !/^[\u3400-\u9fff]/.test(line)
   ))
   if (fallback) {
-    const detail = sanitizeProviderMessage(fallback.replace(/^模型服务返回：\s*/, ''))
+    const detail = sanitizeProviderMessage(fallback.replace(/^(?:Provider response:|模型服务返回：)\s*/i, ''))
     if (detail) return detail
   }
   return undefined
@@ -57,7 +57,7 @@ export function extractProviderErrorDetail(error: string): string | undefined {
 export function presentRequestError(error: string): string {
   const detail = extractProviderErrorDetail(error)
   const message = requestErrorSummary(error)
-  return detail ? `${message}\n上游返回：${detail}` : message
+  return detail ? `${message}\nUpstream response: ${detail}` : message
 }
 
 export function requestErrorSummary(error: string): string {
@@ -66,34 +66,34 @@ export function requestErrorSummary(error: string): string {
     return 'The active model does not support image input. Switch to a vision-capable model or continue with text-only context.'
   }
   if (/\bhttp\s+402\b|"(?:code|type|error)"\s*:\s*"insufficient_(?:quota|credits?|balance)"/.test(normalized)) {
-    return '你配置的模型 API 拒绝了请求，请检查该连接的服务状态。'
+    return 'The configured model API rejected the request due to billing or quota limits. Check the provider account status.'
   }
   if (/\b(401|403)\b|invalid[_ -]?api[_ -]?key|authentication|unauthorized|forbidden|认证失败|密钥无效/.test(normalized)) {
-    return '模型服务认证失败，请检查服务配置后重试。'
+    return 'Model provider authentication failed. Check your API credentials and retry.'
   }
   if (/\b429\b|rate[_ -]?limit|too many requests|请求过于频繁/.test(normalized)) {
-    return '模型服务当前请求过多，请稍后重试。'
+    return 'Model provider rate limit exceeded. Please retry shortly.'
   }
   if (/timed? out|timeout|超时/.test(normalized)) {
-    return '模型服务响应超时，请稍后重试。'
+    return 'Model provider request timed out. Please retry.'
   }
   if (/\b(500|502|503|504)\b|service unavailable|temporarily unavailable|服务不可用/.test(normalized)) {
-    return '模型服务暂时不可用，请稍后重试。'
+    return 'Model provider is temporarily unavailable. Please retry shortly.'
   }
   if (/stop_reason:\s*refusal|finish_reason:\s*(?:refusal|content_filter|content_filtered|safety|sensitive|moderation|blocked)|model refused|content[_ -]?filter(?:ed)?|安全策略拦截/.test(normalized)) {
-    return '当前模型或上游网关触发安全策略拦截，拒绝了本次请求；请切换模型或服务连接后重试。'
+    return 'The model or upstream gateway refused the request under its safety policy. Switch models or adjust the request and retry.'
   }
   if (/\b0\s+output\s+tokens\b|empty\s+0-token\s+response|returned\s+an\s+empty\s+response/.test(normalized)) {
-    return '当前模型连续返回空响应（0 output tokens），可能被上游网关静默拦截或参数不兼容；建议切换模型/连接或关闭推理后重试。'
+    return 'The model returned empty responses (0 output tokens). Switch models/connections or disable reasoning and retry.'
   }
   if (/context.*(?:length|limit)|prompt.*too long|上下文.*超/.test(normalized)) {
-    return '对话内容超过模型的处理范围，请精简内容或新建对话。'
+    return 'The conversation exceeds the model context limit. Compact the conversation or start a new one.'
   }
   if (/model.*(?:not found|not available|does not exist|not supported)|model_not_found/.test(normalized)) {
-    return '当前模型暂不可用，请切换模型后重试。'
+    return 'The selected model is currently unavailable. Switch models and retry.'
   }
   if (/stream[_ -]?(read[_ -]?)?error|econnreset|fetch failed|socket|network|connection|连接中断/.test(normalized)) {
-    return '与模型服务的连接中断了，请重试。'
+    return 'Connection to the model provider was interrupted. Please retry.'
   }
-  return '模型服务未能完成这次请求，请重试。'
+  return 'The model provider failed to complete the request. Please retry.'
 }

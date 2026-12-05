@@ -60,11 +60,8 @@ const signature = (stat: Stats) => [stat.dev, stat.ino, stat.size, stat.mtimeMs,
 const extensions = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'])
 const internalDirectories = new Set(['.git', '.hg', '.svn', '.fluxagent'])
 const require = createRequire(import.meta.url)
-const { formatExternalDeclarationHint } = (
-  import.meta.url.endsWith('.ts')
-    ? require('./polyglot/commentStringMasker.ts')
-    : require('./polyglot/commentStringMasker.js')
-) as typeof import('./polyglot/commentStringMasker')
+const formatExternalDeclarationHint = (originRelPath: string): string =>
+  `External declaration referenced from ${originRelPath}`
 
 interface Source { text: string; version: string; signature: string; size: number }
 

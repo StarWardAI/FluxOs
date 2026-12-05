@@ -926,13 +926,13 @@ describe('AgentEngine user-controlled run length', () => {
     })
 
     try {
-      await expect(engine.run('完成这个工作')).rejects.toThrow('你配置的模型 API 拒绝了请求')
+      await expect(engine.run('完成这个工作')).rejects.toThrow('The configured model API rejected the request')
       expect(engine.getSession().turns).toHaveLength(1)
       expect(engine.getSession().turns[0]).toMatchObject({ role: 'user', content: '完成这个工作' })
       expect(engine.getWorkExecutionSnapshot().runs.at(-1)).toMatchObject({
         presentation: 'conversation',
         status: 'failed',
-        error: '你配置的模型 API 拒绝了请求，请检查该连接的服务状态。\n上游返回：insufficient balance',
+        error: 'The configured model API rejected the request due to billing or quota limits. Check the provider account status.\nUpstream response: insufficient balance',
       })
     } finally {
       engine.destroy()

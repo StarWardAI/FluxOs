@@ -56,7 +56,7 @@ Schema required fields are checked by own-property presence. An explicit null is
 
 Missing own keys or `undefined` are absent. A required string set to `null` is a type error, not a missing value. Every supplied non-null value, including `""`, passes through its field schema; optional fields cannot bypass type, enum or length constraints with an empty string.
 
-`write_file.content` and `replace_file.content` allow `""` to write exactly zero bytes. `edit_file.new_content` and `multi_edit.edits[].new_string` allow `""` to delete the exact matched text. Old text must be nonempty; every edit requires both old and new string fields. Prefix stripping rejects non-strings instead of turning missing replacements into deletions. Multi-edit still preflights all steps and writes once with the existing concurrent-change hash check.
+`write_file.content` allows `""` to write exactly zero bytes. `edit_file.new_content` and `multi_edit.edits[].new_string` allow `""` to delete the exact matched text. Old text must be nonempty; every edit requires both old and new string fields. Prefix stripping rejects non-strings instead of turning missing replacements into deletions. Multi-edit still preflights all steps and writes once with the existing concurrent-change hash check.
 
 Paths, commands, patch text, search patterns, identifiers, titles and required instructions have explicit nonempty constraints. A path is not trimmed, so legal names containing spaces keep their bytes. `list_directory` requires a path (`"."` means root). Optional search paths may be omitted/null for the workspace root; an explicit empty path is invalid. `file_pattern` is the declared search filter; no `glob` alias is accepted.
 

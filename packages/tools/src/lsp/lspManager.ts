@@ -17,8 +17,11 @@ import { DEFAULT_SANDBOX_CONFIG, normalizeSandboxConfig, type SandboxConfig } fr
 import type { CodeLocation, SupportedNavigationLanguage } from '@fluxos/contracts/toolExecutor'
 import { buildSanitizedChildEnv, createProcessTerminator, SandboxManager, type PreparedSandboxInvocation } from '@fluxos/platform'
 import { CapabilityBoundary } from '../capabilityBoundary'
-import { formatExternalDeclarationHint } from '../polyglot/commentStringMasker'
 import { JsonRpcStdioConnection } from './jsonRpcStdio'
+
+function formatExternalDeclarationHint(originRelPath: string): string {
+  return `External declaration referenced from ${originRelPath}`
+}
 
 export type PolyglotLspLanguage = 'python' | 'rust' | 'go' | 'cpp' | 'typescript'
 
