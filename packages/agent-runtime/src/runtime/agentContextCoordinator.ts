@@ -463,6 +463,7 @@ export class AgentContextCoordinator {
       if (!phase || ['completed', 'interrupted', 'failed'].includes(phase)) return
       this.updateCompactionState(phase, {}, 'context:compaction_progress')
     }, this.heartbeatMs)
+    this.compactionHeartbeat.unref?.()
   }
 
   private stopHeartbeat(): void {
